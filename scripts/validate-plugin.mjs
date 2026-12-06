@@ -28,7 +28,6 @@ const EXPECTED_MITM_HOSTS = [
   'app.biliapi.com',
   'api.bilibili.com',
   'api.biliapi.net',
-  'api.vc.bilibili.com',
 ];
 
 const VALID_PLUGIN_POLICIES = new Set([
@@ -116,40 +115,119 @@ export function parsePluginFile(content) {
   return { headers, sections };
 }
 
-function extractHostsFromPattern(pattern) {
+/**
+ * Recursively expands regex alternation groups `(?:a|b)` / `(a|b)` in a host expression
+ * into concrete hostnames without filtering against any allowlist.
+ */
+function expandHostRegexExpression(expr) {
+  let results = [''];
+  let i = 0;
+
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === '\\' && i + 1 < expr.length) {
+      const literal = expr[i + 1];
+      results = results.map((prefix) => prefix + literal);
+      i += 2;
+      continue;
+    }
+    if (ch === '(') {
+      // Find matching closing paren
+      let depth = 1;
+      let j = i + 1;
+      while (j < expr.length && depth > 0) {
+        if (expr[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (expr[j] === '(') depth += 1;
+        else if (expr[j] === ')') depth -= 1;
+        j += 1;
+      }
+      if (depth !== 0) {
+        return [];
+      }
+      let inner = expr.slice(i + 1, j - 1);
+      if (inner.startsWith('?:')) {
+        inner = inner.slice(2);
+      }
+      // Split inner by top-level '|'
+      const branches = [];
+      let cur = '';
+      let bDepth = 0;
+      for (let k = 0; k < inner.length; k += 1) {
+        const c = inner[k];
+        if (c === '\\' && k + 1 < inner.length) {
+          cur += c + inner[k + 1];
+          k += 1;
+          continue;
+        }
+        if (c === '(') bDepth += 1;
+        else if (c === ')') bDepth -= 1;
+        if (c === '|' && bDepth === 0) {
+          branches.push(cur);
+          cur = '';
+        } else {
+          cur += c;
+        }
+      }
+      branches.push(cur);
+
+      const expandedBranches = [];
+      for (const branch of branches) {
+        expandedBranches.push(...expandHostRegexExpression(branch));
+      }
+      const nextResults = [];
+      for (const prefix of results) {
+        for (const suffix of expandedBranches) {
+          nextResults.push(prefix + suffix);
+        }
+      }
+      results = nextResults;
+      i = j;
+      continue;
+    }
+    results = results.map((prefix) => prefix + ch);
+    i += 1;
+  }
+
+  return results;
+}
+
+export function extractHostsFromPattern(pattern) {
   const hosts = new Set();
-  for (const host of EXPECTED_MITM_HOSTS) {
-    const escaped = host.replace(/\./g, '\\.');
-    if (pattern.includes(escaped) || pattern.includes(host)) {
-      hosts.add(host);
+  // Match scheme `^https?:\/\/` or `^https:\/\/` followed by host regex up to first `\/`
+  const schemeMatch = /^\^?https\??:\\\/\\\//.exec(pattern);
+  if (!schemeMatch) {
+    return hosts;
+  }
+  const rest = pattern.slice(schemeMatch[0].length);
+  // Find first unescaped `\/` or `/` terminating the authority/host part
+  let endIdx = -1;
+  let depth = 0;
+  for (let i = 0; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === '\\' && i + 1 < rest.length) {
+      if (rest[i + 1] === '/' && depth === 0) {
+        endIdx = i;
+        break;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (ch === '/' && depth === 0) {
+      endIdx = i;
+      break;
     }
   }
-  if (
-    pattern.includes('(?:grpc|app)\\.(?:biliapi\\.net|bilibili\\.com|biliapi\\.com)') ||
-    pattern.includes('(grpc|app)\\.(biliapi\\.net|bilibili\\.com|biliapi\\.com)')
-  ) {
-    for (const h of [
-      'grpc.biliapi.net',
-      'grpc.bilibili.com',
-      'grpc.biliapi.com',
-      'app.biliapi.net',
-      'app.bilibili.com',
-      'app.biliapi.com',
-    ]) {
-      if (EXPECTED_MITM_HOSTS.includes(h)) hosts.add(h);
+  const hostExpr = endIdx === -1 ? rest : rest.slice(0, endIdx);
+  for (const h of expandHostRegexExpression(hostExpr)) {
+    const cleaned = h.trim();
+    if (cleaned && /^[a-z0-9.-]+$/i.test(cleaned)) {
+      hosts.add(cleaned.toLowerCase());
     }
-  }
-  if (
-    pattern.includes('(?:app|api)\\.(?:bilibili\\.com|biliapi\\.net)') ||
-    pattern.includes('(app|api)\\.(bilibili\\.com|biliapi\\.net)')
-  ) {
-    for (const h of ['app.bilibili.com', 'app.biliapi.net', 'api.bilibili.com', 'api.biliapi.net']) {
-      hosts.add(h);
-    }
-  }
-  if (pattern.includes('(?:app|api)\\.bilibili\\.com') || pattern.includes('(app|api)\\.bilibili\\.com')) {
-    hosts.add('app.bilibili.com');
-    hosts.add('api.bilibili.com');
   }
   return hosts;
 }
@@ -279,8 +357,14 @@ export function validateRuleLine(line, ctxPrefix) {
     if (!IPV4_CIDR_REGEX.test(parts[1])) {
       errors.push(`${ctxPrefix}: invalid IP-CIDR '${parts[1]}'`);
     }
-    if (!VALID_PLUGIN_POLICIES.has(parts[2].toUpperCase())) {
+    const policy = parts[2].toUpperCase();
+    if (!VALID_PLUGIN_POLICIES.has(policy)) {
       errors.push(`${ctxPrefix}: unsupported plugin rule policy '${parts[2]}'`);
+    }
+    if (policy.startsWith('REJECT')) {
+      errors.push(
+        `${ctxPrefix}: unscoped global IP-CIDR REJECT ('${parts[1]}') is forbidden in plugin [Rule] to avoid impacting unrelated apps`
+      );
     }
     if (parts[3] && parts[3].toLowerCase() !== 'no-resolve') {
       errors.push(`${ctxPrefix}: unsupported IP-CIDR option '${parts[3]}'`);
@@ -515,16 +599,26 @@ export async function validatePluginContent(content, filePath, options = {}) {
     errors.push(`${relPath}: [Rule] section is empty`);
   }
   let hasHttpdnsDomainRule = false;
-  let hasHttpdnsCidrRule = false;
+  let hasHttpdnsPathRule = false;
   let hasQuicRejectRule = false;
+  const ruleRegexHosts = new Set();
   for (const entry of ruleLines) {
     const ctxPrefix = `${relPath}:${entry.lineNumber}`;
     errors.push(...validateRuleLine(entry.line, ctxPrefix));
     if (/^DOMAIN\s*,\s*httpdns\.bilivideo\.com\s*,\s*REJECT$/i.test(entry.line)) {
       hasHttpdnsDomainRule = true;
     }
-    if (/^IP-CIDR\s*,\s*203\.107\.1\.0\/24\s*,\s*REJECT(?:\s*,\s*no-resolve)?$/i.test(entry.line)) {
-      hasHttpdnsCidrRule = true;
+    if (/^URL-REGEX\s*,/i.test(entry.line) && /\/x\\\/resource\\\/ip/i.test(entry.line) && /,\s*REJECT$/i.test(entry.line)) {
+      hasHttpdnsPathRule = true;
+    }
+    if (/^URL-REGEX\s*,/i.test(entry.line)) {
+      const { parts } = splitTopLevelCommas(entry.line);
+      if (parts.length >= 3) {
+        const rxStr = parts.slice(1, -1).join(',');
+        for (const h of extractHostsFromPattern(rxStr)) {
+          ruleRegexHosts.add(h);
+        }
+      }
     }
     if (/PROTOCOL\s*,\s*QUIC/i.test(entry.line) && /,\s*REJECT$/i.test(entry.line)) {
       hasQuicRejectRule = true;
@@ -533,8 +627,8 @@ export async function validatePluginContent(content, filePath, options = {}) {
   if (!hasHttpdnsDomainRule) {
     errors.push(`${relPath}: [Rule] missing HTTPDNS rule for httpdns.bilivideo.com`);
   }
-  if (!hasHttpdnsCidrRule) {
-    errors.push(`${relPath}: [Rule] missing HTTPDNS IP-CIDR rule for 203.107.1.0/24`);
+  if (!hasHttpdnsPathRule) {
+    errors.push(`${relPath}: [Rule] missing Bilibili /x/resource/ip URL-REGEX REJECT rule`);
   }
   if (!hasQuicRejectRule) {
     errors.push(`${relPath}: [Rule] missing QUIC REJECT rule for Bilibili domains`);
@@ -550,7 +644,7 @@ export async function validatePluginContent(content, filePath, options = {}) {
     const match = /^hostname\s*=\s*(.+)$/i.exec(entry.line);
     if (match) {
       for (const h of match[1].split(',')) {
-        const cleaned = h.trim();
+        const cleaned = h.trim().toLowerCase();
         if (cleaned) mitmHosts.add(cleaned);
       }
     }
@@ -563,9 +657,15 @@ export async function validatePluginContent(content, filePath, options = {}) {
   if (mitmHosts.has('bsb.mugendaimewtype.com')) {
     errors.push(`${relPath}: [${mitmKey}] MUST NOT include bsb.mugendaimewtype.com`);
   }
+  for (const host of ruleRegexHosts) {
+    if (!mitmHosts.has(host)) {
+      errors.push(`${relPath}: [Rule] URL-REGEX host '${host}' is not covered by [${mitmKey}]`);
+    }
+  }
 
   // 5. Parse [Script]
   const usedArgs = new Set();
+  const targetedScriptHosts = new Set();
   const scriptLines = sections.get('Script') ?? [];
   if (scriptLines.length === 0) {
     errors.push(`${relPath}: [Script] section is empty`);
@@ -591,7 +691,12 @@ export async function validatePluginContent(content, filePath, options = {}) {
       errors.push(`${ctxPrefix}: invalid URL regex '${pattern}': ${err.message}`);
     }
 
-    for (const host of extractHostsFromPattern(pattern)) {
+    const patternHosts = extractHostsFromPattern(pattern);
+    if (patternHosts.size === 0) {
+      errors.push(`${ctxPrefix}: could not extract concrete host(s) from URL regex '${pattern}'`);
+    }
+    for (const host of patternHosts) {
+      targetedScriptHosts.add(host);
       if (!mitmHosts.has(host)) {
         errors.push(`${ctxPrefix}: targeted host '${host}' is not covered by [${mitmKey}]`);
       }
@@ -639,6 +744,12 @@ export async function validatePluginContent(content, filePath, options = {}) {
 
     if (!hasArgumentParam) {
       errors.push(`${ctxPrefix}: missing argument= binding on [Script] rule`);
+    }
+  }
+
+  for (const host of mitmHosts) {
+    if (!targetedScriptHosts.has(host) && !ruleRegexHosts.has(host)) {
+      errors.push(`${relPath}: [${mitmKey}] contains redundant host '${host}' not referenced by any [Script] or [Rule]`);
     }
   }
 

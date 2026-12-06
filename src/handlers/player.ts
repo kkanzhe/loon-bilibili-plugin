@@ -3,6 +3,7 @@ import {
   encodeFields,
   filterFields,
   getLastBytes,
+  getLastString,
   getLastVarint,
   getMergedMessageFields,
   hasNonEmptyMessageField,
@@ -227,6 +228,42 @@ export function handlePlayViewUniteGrpc(payload: Uint8Array): { payload: Uint8Ar
   return res.changed ? { payload: encodeFields(res.fields), changed: true } : { payload, changed: false };
 }
 
+const COMMERCIAL_COMMAND_DM_TAGS = new Set<string>([
+  '#MALL#',
+  '#GOODS#',
+  '#SHOP#',
+  '#AD#',
+  '#CM#',
+  '#PROMO#',
+]);
+
+const COMMERCIAL_COMMAND_DM_PATTERN =
+  /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"app_package_name")/i;
+
+function isCommercialCommandDm(bytes: Uint8Array): boolean {
+  try {
+    const fields = decodeFields(bytes);
+    const command = (getLastString(fields, 4) ?? '').trim().toUpperCase();
+    // Always preserve legitimate interactive danmaku (#VOTE#, #ATTENTION#, #UP#, #GRADE#, etc.)
+    if (
+      command === '#VOTE#' ||
+      command === '#ATTENTION#' ||
+      command === '#UP#' ||
+      command === '#GRADE#'
+    ) {
+      return false;
+    }
+    if (command && COMMERCIAL_COMMAND_DM_TAGS.has(command)) {
+      return true;
+    }
+    const content = getLastString(fields, 5) ?? '';
+    const extra = getLastString(fields, 9) ?? '';
+    return COMMERCIAL_COMMAND_DM_PATTERN.test(extra) || COMMERCIAL_COMMAND_DM_PATTERN.test(content);
+  } catch {
+    return false;
+  }
+}
+
 export function handleDmViewGrpc(payload: Uint8Array): { payload: Uint8Array; changed: boolean } {
   let fields = decodeFields(payload);
   let changed = false;
@@ -238,10 +275,14 @@ export function handleDmViewGrpc(payload: Uint8Array): { payload: Uint8Array; ch
     changed = true;
   }
 
-  // Inside field 22 (command), remove subfield 1 (command_dms)
+  // Inside field 22 (command), only filter clearly commercial subfield 1 (command_dms);
+  // preserve legitimate #VOTE#, #ATTENTION#, #UP#, #GRADE# and unknown entries.
   const cmdRes = mapNestedMessageFields(fields, 22, (cmdFields) => {
-    const r = removeFields(cmdFields, [1]);
-    return { fields: r.fields, changed: r.removed > 0 };
+    const filtered = filterFields(cmdFields, 1, (f) => {
+      if (f.wireType !== WIRE_TYPE_BYTES || !f.bytes) return true;
+      return !isCommercialCommandDm(f.bytes);
+    });
+    return { fields: filtered.fields, changed: filtered.removed > 0 };
   });
   if (cmdRes.changed) {
     fields = cmdRes.fields;

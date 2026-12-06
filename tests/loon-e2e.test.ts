@@ -384,7 +384,10 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
         body: wrapGrpcFrame(
           encodeFields([
             makeBytesField(18, new Uint8Array([1])),
-            makeMessageField(22, [makeBytesField(1, new Uint8Array([9]))]),
+            makeMessageField(22, [
+              makeMessageField(1, [makeStringField(4, '#VOTE#'), makeStringField(5, '正常投票')]),
+              makeMessageField(1, [makeStringField(4, '#MALL#'), makeStringField(5, '商业推广')]),
+            ]),
             makeBytesField(25, new Uint8Array([2])),
           ]),
           0
@@ -394,7 +397,10 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const dmFields = decodeFields(unwrapGrpcFrame(dmViewRes.doneResult.body, 200)!.payload);
     expect(hasField(dmFields, 18)).toBe(false);
     expect(hasField(dmFields, 25)).toBe(false);
-    expect(hasField(decodeFields(getLastBytes(dmFields, 22)!), 1)).toBe(false);
+    const dmCmds = decodeFields(getLastBytes(dmFields, 22)!)
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => getLastString(decodeFields(f.bytes!), 4));
+    expect(dmCmds).toEqual(['#VOTE#']);
   });
 
   it('5) removes comment top ads while preserving normal UP pinned reply (gRPC and JSON)', async () => {
@@ -510,7 +516,8 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const vpOut = unwrapGrpcFrame(respRun.doneResult.body, 200)!;
     expect(vpOut.compressedFlag).toBe(1);
     const vpRoot = decodeFields(vpOut.payload);
-    expect(hasField(vpRoot, 4)).toBe(false);
+    // B2: field 4 (dm) must be preserved intact during SponsorBlock injection!
+    expect(hasField(vpRoot, 4)).toBe(true);
     const videoPoint = decodeFields(getLastBytes(decodeFields(getLastBytes(vpRoot, 1)!), 2)!);
     expect(getLastVarint(videoPoint, 3)).toBe(1n);
     const points = videoPoint.filter((f) => f.fieldNumber === 1);
@@ -719,7 +726,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(dmMismatch.doneResult).toEqual({});
   });
 
-  it('7b) correlates real iOS Loon responses (missing $request.body) strictly via x-bili-trace-id under concurrent out-of-order replay, and respects bsbNotify', async () => {
+  it('7b) correlates simulated bodyless responses strictly via x-bili-trace-id under concurrent out-of-order replay, conflict tombstones, and bsbNotify', async () => {
     const sharedStore = new Map<string, string>();
     const aidA = 170001n; // BV17x411w7KC
     const cidA1 = 1001n;
@@ -824,7 +831,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     });
     expect(rReqDmA1.doneResult).toEqual({});
 
-    // Out-of-order responses WITHOUT $request.body (real iOS Loon http-response behavior!)
+    // Out-of-order responses WITHOUT $request.body (simulated bodyless http-response)
     // 1) Resp B arrives first (with bsbNotify: false -> must NOT send notification)
     const respB = await runInLoonVm({
       script: RESPONSE_BUNDLE,
@@ -959,6 +966,156 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       httpMock,
     });
     expect(dmMismatchTrace.doneResult).toEqual({});
+
+    // 8) Conflicting identity written under same x-bili-trace-id triggers conflict tombstone -> bodyless response passes through untouched!
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-conflict-66666666' },
+        body: reqBodyA1,
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-conflict-66666666' },
+        body: reqBodyB,
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    const respConflict = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-conflict-66666666' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respConflict.doneResult).toEqual({});
+  });
+
+  it('7c) preserves normal ViewProgress business messages (viewunite dm #VOTE# and legacy video_guide Attention) under both removePauseAd=false and removePauseAd=true', async () => {
+    const aid = 114782732553975n; // BV1Yo3sz6EbG
+    const cid = 987654321n;
+    const reqBody = wrapGrpcFrame(encodeFields([makeVarintField(1, aid), makeVarintField(2, cid)]), 0);
+    const httpMock = () => ({
+      status: 200,
+      body: JSON.stringify([
+        { actionType: 'skip', category: 'sponsor', segment: [30, 46], cid: '987654321', videoDuration: 141 },
+      ]),
+    });
+
+    const viewUnitePayload = encodeFields([
+      makeMessageField(1, [makeMessageField(1, [makeStringField(1, 'material-keep')])]),
+      makeMessageField(4, [
+        makeMessageField(1, [
+          makeStringField(4, '#VOTE#'),
+          makeStringField(5, '互动投票文案'),
+          makeVarintField(6, 18000),
+          makeStringField(901, 'unknown-cmd-field'),
+        ]),
+        makeMessageField(2, [makeVarintField(1, 5000)]),
+        makeVarintField(902, 777n),
+      ]),
+    ]);
+
+    const legacyPayload = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(1, [makeVarintField(1, 4000)]), // Attention
+        makeMessageField(2, [
+          makeStringField(4, '#VOTE#'),
+          makeStringField(5, '旧版投票'),
+          makeVarintField(6, 20000),
+        ]),
+        makeStringField(903, 'legacy-guide-unknown'),
+      ]),
+      makeVarintField(904, 888n),
+    ]);
+
+    for (const removePauseAd of [false, true]) {
+      const store = new Map<string, string>();
+      const arg = {
+        enableSponsorBlock: true,
+        removePauseAd,
+        bsbServer: 'https://bsb.mugendaimewtype.com',
+        bsbCategories: 'sponsor',
+        bsbDanmakuHint: true,
+        bsbNotify: false,
+        logLevel: 'off',
+      };
+
+      // ViewUnite ViewProgress
+      const vuRes = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: {
+          url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+          body: reqBody,
+        },
+        response: { status: 200, body: wrapGrpcFrame(viewUnitePayload, 0) },
+        argument: arg,
+        store,
+        httpMock,
+      });
+      expect(extractViewProgressPoints(vuRes.doneResult.body)).toEqual([
+        { from: 0, to: 30, content: '正片' },
+        { from: 30, to: 46, content: '空降助手 · 赞助片段' },
+        { from: 46, to: 141, content: '正片' },
+      ]);
+      const vuRoot = decodeFields(unwrapGrpcFrame(vuRes.doneResult.body, 200)!.payload);
+      expect(hasField(vuRoot, 4)).toBe(true);
+      const dmResFields = decodeFields(getLastBytes(vuRoot, 4)!);
+      const voteFields = decodeFields(getLastBytes(dmResFields, 1)!);
+      expect(getLastString(voteFields, 4)).toBe('#VOTE#');
+      expect(getLastString(voteFields, 5)).toBe('互动投票文案');
+      expect(getLastVarint(voteFields, 6)).toBe(18000n);
+      expect(getLastString(voteFields, 901)).toBe('unknown-cmd-field');
+      expect(getLastVarint(dmResFields, 902)).toBe(777n);
+
+      // Legacy view.v1 ViewProgress
+      const lgRes = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: {
+          url: 'https://grpc.biliapi.net/bilibili.app.view.v1.View/ViewProgress',
+          body: reqBody,
+        },
+        response: { status: 200, body: wrapGrpcFrame(legacyPayload, 0) },
+        argument: arg,
+        store,
+        httpMock,
+      });
+      const lgRoot = decodeFields(unwrapGrpcFrame(lgRes.doneResult.body, 200)!.payload);
+      expect(hasField(lgRoot, 1)).toBe(true);
+      const lgGuide = decodeFields(getLastBytes(lgRoot, 1)!);
+      expect(getLastString(lgGuide, 903)).toBe('legacy-guide-unknown');
+      expect(getLastString(decodeFields(getLastBytes(lgGuide, 2)!), 4)).toBe('#VOTE#');
+      expect(getLastVarint(lgRoot, 904)).toBe(888n);
+      expect(getLastVarint(lgRoot, 6)).toBe(1n);
+      const lgPts = lgRoot
+        .filter((f) => f.fieldNumber === 4)
+        .map((f) => {
+          const pf = decodeFields(f.bytes!);
+          return {
+            from: Number(getLastVarint(pf, 2)),
+            to: Number(getLastVarint(pf, 3)),
+            content: getLastString(pf, 4),
+          };
+        });
+      expect(lgPts).toEqual([
+        { from: 0, to: 30, content: '正片' },
+        { from: 30, to: 46, content: '空降助手 · 赞助片段' },
+        { from: 46, to: 141, content: '正片' },
+      ]);
+    }
   });
 
   it('8) safely passes through forged 25-byte gzip bomb and real deflate bomb without OOM', async () => {

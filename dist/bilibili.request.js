@@ -1215,12 +1215,27 @@
 
   // src/handlers/sponsorblock.ts
   var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
-  var TRACE_STORE_KEY = "bsb:trace:v1";
-  var MAX_TRACE_ENTRIES = 64;
+  var TRACE_KEY_PREFIX = "bsb:t:v2:";
+  var TRACE_INDEX_KEY = "bsb:t:idx:v2";
+  var MAX_TRACE_INDEX_ENTRIES = 64;
   var TRACE_TTL_MS = 60 * 1e3;
+  var TRACE_FUTURE_SKEW_MS = 5 * 1e3;
   var MIN_TRACE_ID_LEN = 8;
   var MAX_TRACE_ID_LEN = 128;
   var NOTIFY_DEDUP_TTL_MS = 120 * 1e3;
+  var PATH_VIEWUNITE_VIEW_PROGRESS = "/bilibili.app.viewunite.v1.View/ViewProgress";
+  var PATH_LEGACY_VIEW_PROGRESS = "/bilibili.app.view.v1.View/ViewProgress";
+  var PATH_DM_SEG_MOBILE = "/bilibili.community.service.dm.v1.DM/DmSegMobile";
+  function extractUrlPathname(url) {
+    const noHash = url.split("#", 1)[0] ?? url;
+    const noQuery = noHash.split("?", 1)[0] ?? noHash;
+    const schemeIdx = noQuery.indexOf("://");
+    if (schemeIdx !== -1) {
+      const slashIdx = noQuery.indexOf("/", schemeIdx + 3);
+      return slashIdx === -1 ? "" : noQuery.slice(slashIdx);
+    }
+    return noQuery;
+  }
   function parsePositiveBigInt(value) {
     if (!value || !/^\d+$/.test(value.trim())) return null;
     try {
@@ -1267,59 +1282,111 @@
     if (/[\s\r\n\0]/.test(raw)) return null;
     return raw;
   }
-  function makeTraceStoreKey(endpointKind, traceId) {
-    return `${endpointKind}:${traceId}`;
+  function makeTraceStorageKey(endpointKind, traceId) {
+    return `${TRACE_KEY_PREFIX}${endpointKind}:${traceId}`;
   }
-  function readTraceMap(now) {
-    const raw = storeRead(TRACE_STORE_KEY);
-    if (!raw) return {};
+  function isValidTraceTimestamp(ts, now) {
+    return typeof ts === "number" && Number.isFinite(ts) && ts <= now + TRACE_FUTURE_SKEW_MS && now - ts < TRACE_TTL_MS;
+  }
+  function parseStoredTraceRecord(raw) {
+    if (!raw) return null;
     try {
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const out = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-        const rec = v;
-        if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1 && typeof rec.ts === "number" && Number.isFinite(rec.ts) && now - rec.ts < TRACE_TTL_MS) {
-          out[k] = {
-            aid: rec.aid,
-            bvid: rec.bvid,
-            cid: rec.cid,
-            segmentIndex: rec.segmentIndex,
-            ts: rec.ts
-          };
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const rec = parsed;
+      if (typeof rec.ts !== "number" || !Number.isFinite(rec.ts)) return null;
+      if (rec.conflict === true) {
+        return { conflict: true, ts: rec.ts };
+      }
+      if (rec.consumed === true) {
+        return { consumed: true, ts: rec.ts };
+      }
+      if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
+        return {
+          aid: rec.aid,
+          bvid: rec.bvid,
+          cid: rec.cid,
+          segmentIndex: rec.segmentIndex,
+          ts: rec.ts
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  function identitiesEqual(a, b) {
+    return a.aid === b.aid && a.bvid === b.bvid && a.cid === b.cid && a.segmentIndex === b.segmentIndex;
+  }
+  function maintainTraceCleanupIndex(activeKey, now) {
+    try {
+      const raw = storeRead(TRACE_INDEX_KEY);
+      let list = [];
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item === "object" && typeof item.key === "string" && typeof item.ts === "number" && Number.isFinite(item.ts)) {
+              list.push({
+                key: item.key,
+                ts: item.ts
+              });
+            }
+          }
         }
       }
-      return out;
-    } catch {
-      return {};
-    }
-  }
-  function writeTraceMap(map) {
-    const entries = Object.entries(map);
-    if (entries.length > MAX_TRACE_ENTRIES) {
-      entries.sort((a, b) => a[1].ts - b[1].ts);
-      const trimmed = entries.slice(entries.length - MAX_TRACE_ENTRIES);
-      const bounded = {};
-      for (const [k, v] of trimmed) {
-        bounded[k] = v;
+      const kept = [];
+      for (const item of list) {
+        if (item.key === activeKey) continue;
+        if (now - item.ts >= TRACE_TTL_MS) {
+          const rec = parseStoredTraceRecord(storeRead(item.key));
+          if (!rec || !isValidTraceTimestamp(rec.ts, now)) {
+            storeWrite(item.key, "");
+          } else {
+            kept.push({ key: item.key, ts: rec.ts });
+          }
+        } else {
+          kept.push(item);
+        }
       }
-      storeWrite(TRACE_STORE_KEY, JSON.stringify(bounded));
-      return;
+      kept.push({ key: activeKey, ts: now });
+      if (kept.length > MAX_TRACE_INDEX_ENTRIES) {
+        kept.sort((a, b) => a.ts - b.ts);
+        const overflow = kept.splice(0, kept.length - MAX_TRACE_INDEX_ENTRIES);
+        for (const old of overflow) {
+          if (old.key !== activeKey) {
+            const rec = parseStoredTraceRecord(storeRead(old.key));
+            if (!rec || !isValidTraceTimestamp(rec.ts, now)) {
+              storeWrite(old.key, "");
+            }
+          }
+        }
+      }
+      storeWrite(TRACE_INDEX_KEY, JSON.stringify(kept));
+    } catch {
     }
-    storeWrite(TRACE_STORE_KEY, JSON.stringify(map));
   }
   function recordTraceIdentity(endpointKind, traceId, identity, now = Date.now()) {
-    const map = readTraceMap(now);
-    const key = makeTraceStoreKey(endpointKind, traceId);
-    map[key] = {
-      aid: identity.aid,
-      bvid: identity.bvid,
-      cid: identity.cid,
-      segmentIndex: identity.segmentIndex,
-      ts: now
-    };
-    writeTraceMap(map);
+    const key = makeTraceStorageKey(endpointKind, traceId);
+    const existing = parseStoredTraceRecord(storeRead(key));
+    if (existing && isValidTraceTimestamp(existing.ts, now)) {
+      if (existing.conflict === true || existing.consumed === true || !identitiesEqual(existing, identity)) {
+        storeWrite(key, JSON.stringify({ conflict: true, ts: now }));
+        maintainTraceCleanupIndex(key, now);
+        return;
+      }
+    }
+    storeWrite(
+      key,
+      JSON.stringify({
+        aid: identity.aid,
+        bvid: identity.bvid,
+        cid: identity.cid,
+        segmentIndex: identity.segmentIndex,
+        ts: now
+      })
+    );
+    maintainTraceCleanupIndex(key, now);
   }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);
@@ -1395,8 +1462,9 @@
   }
   async function handleSponsorBlockRequest(url, reqBody, config, logger, reqHeaders, now = Date.now()) {
     if (!config.enableSponsorBlock) return;
-    const isDmSeg = url.includes("/bilibili.community.service.dm.v1.DM/DmSegMobile");
-    const isViewProgress = url.includes("/bilibili.app.viewunite.v1.View/ViewProgress") || url.includes("/bilibili.app.view.v1.View/ViewProgress");
+    const pathname = extractUrlPathname(url);
+    const isDmSeg = pathname === PATH_DM_SEG_MOBILE;
+    const isViewProgress = pathname === PATH_VIEWUNITE_VIEW_PROGRESS || pathname === PATH_LEGACY_VIEW_PROGRESS;
     if (!isDmSeg && !isViewProgress) return;
     if (isDmSeg && !config.bsbDanmakuHint) return;
     const endpointKind = isDmSeg ? "dm_seg" : "view_progress";

@@ -13,7 +13,7 @@ import {
   handleViewUniteViewGrpc,
 } from '../handlers/player.js';
 import { buildEmptySplashPayload } from '../handlers/splash.js';
-import { handleSponsorBlockResponse } from '../handlers/sponsorblock.js';
+import { extractUrlPathname, handleSponsorBlockResponse } from '../handlers/sponsorblock.js';
 import { buildTeenagerModeStatusPayload } from '../handlers/teenager.js';
 
 async function main(): Promise<void> {
@@ -233,10 +233,11 @@ async function main(): Promise<void> {
     }
 
     // 6. SponsorBlock (gRPC ViewProgress & DmSegMobile)
+    const pathname = extractUrlPathname(url);
     if (
-      url.includes('/bilibili.app.viewunite.v1.View/ViewProgress') ||
-      url.includes('/bilibili.app.view.v1.View/ViewProgress') ||
-      url.includes('/bilibili.community.service.dm.v1.DM/DmSegMobile')
+      pathname === '/bilibili.app.viewunite.v1.View/ViewProgress' ||
+      pathname === '/bilibili.app.view.v1.View/ViewProgress' ||
+      pathname === '/bilibili.community.service.dm.v1.DM/DmSegMobile'
     ) {
       const res = await handleSponsorBlockResponse(
         url,

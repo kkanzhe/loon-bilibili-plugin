@@ -53,8 +53,7 @@ const RULE_BLOCK = [
   'DOMAIN, ad.bilibili.com, REJECT',
   'DOMAIN, cm.bilibili.com, REJECT',
   'DOMAIN, httpdns.bilivideo.com, REJECT',
-  'IP-CIDR, 203.107.1.0/24, REJECT, no-resolve',
-  'URL-REGEX, ^https?:\\/\\/(?:app|api)\\.bili(?:bili\\.com|api\\.net)\\/x\\/resource\\/ip(?:\\?.*)?$, REJECT',
+  'URL-REGEX, ^https?:\\/\\/(?:app\\.(?:bilibili\\.com|biliapi\\.net|biliapi\\.com)|api\\.(?:bilibili\\.com|biliapi\\.net))\\/x\\/resource\\/ip(?:\\?.*)?$, REJECT',
   'AND,((DOMAIN-SUFFIX,biliapi.net),(PROTOCOL,QUIC)),REJECT',
   'AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT',
   'AND,((DOMAIN-SUFFIX,bilibili.com),(PROTOCOL,QUIC)),REJECT',
@@ -64,9 +63,10 @@ const RULE_BLOCK = [
 ].join('\n');
 
 const MITM_HOSTNAMES =
-  'grpc.biliapi.net, grpc.bilibili.com, app.bilibili.com, app.biliapi.net, app.biliapi.com, api.bilibili.com, api.biliapi.net, api.vc.bilibili.com';
+  'grpc.biliapi.net, grpc.bilibili.com, app.bilibili.com, app.biliapi.net, app.biliapi.com, api.bilibili.com, api.biliapi.net';
 
-const GRPC_HOST_PATTERN = '(?:grpc|app)\\.(?:biliapi\\.net|bilibili\\.com|biliapi\\.com)';
+const GRPC_HOST_PATTERN =
+  '(?:grpc\\.(?:biliapi\\.net|bilibili\\.com)|app\\.(?:bilibili\\.com|biliapi\\.net|biliapi\\.com))';
 const JSON_HOST_PATTERN = '(?:app|api)\\.(?:bilibili\\.com|biliapi\\.net)';
 
 const SCRIPT_DEFINITIONS = [

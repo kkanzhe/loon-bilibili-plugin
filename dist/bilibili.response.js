@@ -1925,6 +1925,32 @@
     });
     return res.changed ? { payload: encodeFields(res.fields), changed: true } : { payload, changed: false };
   }
+  var COMMERCIAL_COMMAND_DM_TAGS = /* @__PURE__ */ new Set([
+    "#MALL#",
+    "#GOODS#",
+    "#SHOP#",
+    "#AD#",
+    "#CM#",
+    "#PROMO#"
+  ]);
+  var COMMERCIAL_COMMAND_DM_PATTERN = /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"app_package_name")/i;
+  function isCommercialCommandDm(bytes) {
+    try {
+      const fields = decodeFields(bytes);
+      const command = (getLastString(fields, 4) ?? "").trim().toUpperCase();
+      if (command === "#VOTE#" || command === "#ATTENTION#" || command === "#UP#" || command === "#GRADE#") {
+        return false;
+      }
+      if (command && COMMERCIAL_COMMAND_DM_TAGS.has(command)) {
+        return true;
+      }
+      const content = getLastString(fields, 5) ?? "";
+      const extra = getLastString(fields, 9) ?? "";
+      return COMMERCIAL_COMMAND_DM_PATTERN.test(extra) || COMMERCIAL_COMMAND_DM_PATTERN.test(content);
+    } catch {
+      return false;
+    }
+  }
   function handleDmViewGrpc(payload) {
     let fields = decodeFields(payload);
     let changed = false;
@@ -1934,8 +1960,11 @@
       changed = true;
     }
     const cmdRes = mapNestedMessageFields(fields, 22, (cmdFields) => {
-      const r = removeFields(cmdFields, [1]);
-      return { fields: r.fields, changed: r.removed > 0 };
+      const filtered = filterFields(cmdFields, 1, (f) => {
+        if (f.wireType !== WIRE_TYPE_BYTES || !f.bytes) return true;
+        return !isCommercialCommandDm(f.bytes);
+      });
+      return { fields: filtered.fields, changed: filtered.removed > 0 };
     });
     if (cmdRes.changed) {
       fields = cmdRes.fields;
@@ -2250,18 +2279,57 @@
     }
     return maxDuration > 0 ? maxDuration : void 0;
   }
-  function mergeVideoPoints(existingPoints, segments, videoDuration) {
-    const sbPoints = segments.map((seg) => {
-      const from = Math.max(0, Math.floor(seg.start));
-      const to = Math.max(from + 1, Math.ceil(seg.end));
-      return {
+  function normalizeSponsorBlockPoints(segments, durationSec) {
+    const rawPoints = [];
+    for (const seg of segments) {
+      if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) {
+        continue;
+      }
+      let start = Math.max(0, seg.start);
+      let end = seg.end;
+      if (durationSec >= 1) {
+        end = Math.min(durationSec, end);
+      }
+      if (end - start < 1) {
+        continue;
+      }
+      const from = Math.max(0, Math.floor(start));
+      let to = Math.max(from + 1, Math.ceil(end));
+      if (durationSec >= 1) {
+        to = Math.min(durationSec, to);
+      }
+      if (to <= from) {
+        continue;
+      }
+      rawPoints.push({
         type: 2,
         from,
         to,
         content: `空降助手 · ${getCategoryLabel(seg.category)}`,
         cover: ""
-      };
-    }).sort((a, b) => a.from - b.from || a.to - b.to);
+      });
+    }
+    rawPoints.sort((a, b) => a.from - b.from || a.to - b.to);
+    const merged = [];
+    for (const pt of rawPoints) {
+      const prev = merged[merged.length - 1];
+      if (prev && pt.from <= prev.to) {
+        if (pt.to > prev.to) {
+          prev.to = pt.to;
+        }
+      } else {
+        merged.push({ ...pt });
+      }
+    }
+    return merged;
+  }
+  function mergeVideoPoints(existingPoints, segments, videoDuration) {
+    const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
+    const durationSec = resolvedDuration !== void 0 ? Math.floor(resolvedDuration) : 0;
+    const sbPoints = normalizeSponsorBlockPoints(segments, durationSec);
+    if (sbPoints.length === 0) {
+      return existingPoints.map((p) => ({ ...p }));
+    }
     if (existingPoints.length === 0) {
       const continuous = [];
       let cursor = 0;
@@ -2281,8 +2349,6 @@
           cursor = sb.to;
         }
       }
-      const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
-      const durationSec = resolvedDuration !== void 0 ? Math.floor(resolvedDuration) : 0;
       if (durationSec > cursor) {
         continuous.push({
           type: 2,
@@ -2316,6 +2382,11 @@
     return combined;
   }
   function replaceVideoPointList(containerFields, pointsFieldNumber, permanentFieldNumber, segments, videoDuration) {
+    const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
+    const durationSec = resolvedDuration !== void 0 ? Math.floor(resolvedDuration) : 0;
+    if (normalizeSponsorBlockPoints(segments, durationSec).length === 0) {
+      return { fields: [...containerFields], changed: false };
+    }
     const existing = [];
     for (const f of containerFields) {
       if (f.fieldNumber === pointsFieldNumber && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
@@ -2331,23 +2402,29 @@
       ...withoutOldPoints,
       ...merged.map((pt) => makeMessageField(pointsFieldNumber, encodeVideoPoint(pt)))
     ];
-    return setOrReplaceField(withNewPoints, permanentFieldNumber, makeVarintField(permanentFieldNumber, 1));
+    return {
+      fields: setOrReplaceField(withNewPoints, permanentFieldNumber, makeVarintField(permanentFieldNumber, 1)),
+      changed: true
+    };
   }
   function injectViewUniteViewProgress(payload, segments, videoDuration) {
     if (segments.length === 0) {
       return { payload, changed: false };
     }
-    const rootWithoutDm = removeFields(decodeFields(payload), [4]).fields;
-    const videoGuideFields = getMergedMessageFields(rootWithoutDm, 1).fields;
+    const rootFields = decodeFields(payload);
+    const videoGuideFields = getMergedMessageFields(rootFields, 1).fields;
     const videoPointFields = getMergedMessageFields(videoGuideFields, 2).fields;
     const updatedVideoPoint = replaceVideoPointList(videoPointFields, 1, 3, segments, videoDuration);
+    if (!updatedVideoPoint.changed) {
+      return { payload, changed: false };
+    }
     const updatedVideoGuide = setOrReplaceField(
       videoGuideFields,
       2,
-      makeMessageField(2, updatedVideoPoint)
+      makeMessageField(2, updatedVideoPoint.fields)
     );
     const updatedRoot = setOrReplaceField(
-      rootWithoutDm,
+      rootFields,
       1,
       makeMessageField(1, updatedVideoGuide)
     );
@@ -2357,15 +2434,39 @@
     if (segments.length === 0) {
       return { payload, changed: false };
     }
-    const rootWithoutGuide = removeFields(decodeFields(payload), [1]).fields;
-    const updatedRoot = replaceVideoPointList(rootWithoutGuide, 4, 6, segments, videoDuration);
-    return { payload: encodeFields(updatedRoot), changed: true };
+    const rootFields = decodeFields(payload);
+    const updatedRoot = replaceVideoPointList(rootFields, 4, 6, segments, videoDuration);
+    if (!updatedRoot.changed) {
+      return { payload, changed: false };
+    }
+    return { payload: encodeFields(updatedRoot.fields), changed: true };
   }
   var SEGMENT_WINDOW_MS = 36e4;
   var REMINDER_INTERVAL_MS = 6e3;
   var REMINDER_END_GUARD_MS = 3e3;
   var MAX_REMINDERS_PER_SEGMENT = 3;
   var AIRBORNE_DANMAKU_ATTR = 1048576;
+  function collectExistingDanmakuIds(replyFields) {
+    const ids = /* @__PURE__ */ new Set();
+    for (const f of replyFields) {
+      if (f.fieldNumber !== 1 || f.wireType !== WIRE_TYPE_BYTES || !f.bytes || f.bytes.length === 0) {
+        continue;
+      }
+      try {
+        const elemFields = decodeFields(f.bytes);
+        const idNum = getLastVarint(elemFields, 1);
+        if (idNum !== void 0 && idNum > 0n) {
+          ids.add(idNum.toString());
+        }
+        const idStr = getLastString(elemFields, 12);
+        if (idStr) {
+          ids.add(idStr);
+        }
+      } catch {
+      }
+    }
+    return ids;
+  }
   function injectDmSegMobile(payload, segments, segmentIndex, cid, nowSec = Math.floor(Date.now() / 1e3)) {
     if (segments.length === 0) {
       return { payload, changed: false };
@@ -2399,36 +2500,48 @@
       return { payload, changed: false };
     }
     const replyFields = decodeFields(payload);
+    const existingIds = collectExistingDanmakuIds(replyFields);
     let oidBigInt = 0n;
     try {
       oidBigInt = cid ? BigInt(cid) : 0n;
     } catch {
       oidBigInt = 0n;
     }
-    const appended = planned.map((item) => {
+    const appended = [];
+    for (const item of planned) {
       const id = 900000000000000000n + BigInt(item.progressMs) * 1000n + BigInt(item.segIndex * 10 + item.reminderIndex);
+      const idStr = id.toString();
+      if (existingIds.has(idStr)) {
+        continue;
+      }
+      existingIds.add(idStr);
       const label = getCategoryLabel(item.category);
       const content = `⚡ 空降助手: 点击跳过${label} -> ${formatTimestamp(item.endSec)}`;
-      return makeMessageField(1, [
-        makeVarintField(1, id),
-        makeVarintField(2, item.progressMs),
-        makeVarintField(3, 1),
-        // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
-        makeVarintField(4, 25),
-        makeVarintField(5, 16777215),
-        makeStringField(6, "bsb00000"),
-        makeStringField(7, content),
-        makeVarintField(8, nowSec),
-        makeVarintField(9, 10),
-        makeStringField(10, `airborne:${item.endMs}`),
-        makeVarintField(11, 0),
-        makeStringField(12, id.toString()),
-        makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
-        makeVarintField(25, 1),
-        makeVarintField(26, oidBigInt),
-        makeVarintField(27, 1)
-      ]);
-    });
+      appended.push(
+        makeMessageField(1, [
+          makeVarintField(1, id),
+          makeVarintField(2, item.progressMs),
+          makeVarintField(3, 1),
+          // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
+          makeVarintField(4, 25),
+          makeVarintField(5, 16777215),
+          makeStringField(6, "bsb00000"),
+          makeStringField(7, content),
+          makeVarintField(8, nowSec),
+          makeVarintField(9, 10),
+          makeStringField(10, `airborne:${item.endMs}`),
+          makeVarintField(11, 0),
+          makeStringField(12, idStr),
+          makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
+          makeVarintField(25, 1),
+          makeVarintField(26, oidBigInt),
+          makeVarintField(27, 1)
+        ])
+      );
+    }
+    if (appended.length === 0) {
+      return { payload, changed: false };
+    }
     return {
       payload: encodeFields([...replyFields, ...appended]),
       changed: true
@@ -2437,14 +2550,27 @@
 
   // src/handlers/sponsorblock.ts
   var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
-  var TRACE_STORE_KEY = "bsb:trace:v1";
-  var MAX_TRACE_ENTRIES = 64;
+  var TRACE_KEY_PREFIX = "bsb:t:v2:";
   var TRACE_TTL_MS = 60 * 1e3;
+  var TRACE_FUTURE_SKEW_MS = 5 * 1e3;
   var MIN_TRACE_ID_LEN = 8;
   var MAX_TRACE_ID_LEN = 128;
   var NOTIFY_STORE_KEY = "bsb:notify:v1";
   var MAX_NOTIFY_ENTRIES = 64;
   var NOTIFY_DEDUP_TTL_MS = 120 * 1e3;
+  var PATH_VIEWUNITE_VIEW_PROGRESS = "/bilibili.app.viewunite.v1.View/ViewProgress";
+  var PATH_LEGACY_VIEW_PROGRESS = "/bilibili.app.view.v1.View/ViewProgress";
+  var PATH_DM_SEG_MOBILE = "/bilibili.community.service.dm.v1.DM/DmSegMobile";
+  function extractUrlPathname(url) {
+    const noHash = url.split("#", 1)[0] ?? url;
+    const noQuery = noHash.split("?", 1)[0] ?? noHash;
+    const schemeIdx = noQuery.indexOf("://");
+    if (schemeIdx !== -1) {
+      const slashIdx = noQuery.indexOf("/", schemeIdx + 3);
+      return slashIdx === -1 ? "" : noQuery.slice(slashIdx);
+    }
+    return noQuery;
+  }
   function parsePositiveBigInt(value) {
     if (!value || !/^\d+$/.test(value.trim())) return null;
     try {
@@ -2491,60 +2617,58 @@
     if (/[\s\r\n\0]/.test(raw)) return null;
     return raw;
   }
-  function makeTraceStoreKey(endpointKind, traceId) {
-    return `${endpointKind}:${traceId}`;
+  function makeTraceStorageKey(endpointKind, traceId) {
+    return `${TRACE_KEY_PREFIX}${endpointKind}:${traceId}`;
   }
-  function readTraceMap(now) {
-    const raw = storeRead(TRACE_STORE_KEY);
-    if (!raw) return {};
+  function isValidTraceTimestamp(ts, now) {
+    return typeof ts === "number" && Number.isFinite(ts) && ts <= now + TRACE_FUTURE_SKEW_MS && now - ts < TRACE_TTL_MS;
+  }
+  function parseStoredTraceRecord(raw) {
+    if (!raw) return null;
     try {
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const out = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-        const rec = v;
-        if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1 && typeof rec.ts === "number" && Number.isFinite(rec.ts) && now - rec.ts < TRACE_TTL_MS) {
-          out[k] = {
-            aid: rec.aid,
-            bvid: rec.bvid,
-            cid: rec.cid,
-            segmentIndex: rec.segmentIndex,
-            ts: rec.ts
-          };
-        }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const rec = parsed;
+      if (typeof rec.ts !== "number" || !Number.isFinite(rec.ts)) return null;
+      if (rec.conflict === true) {
+        return { conflict: true, ts: rec.ts };
       }
-      return out;
+      if (rec.consumed === true) {
+        return { consumed: true, ts: rec.ts };
+      }
+      if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
+        return {
+          aid: rec.aid,
+          bvid: rec.bvid,
+          cid: rec.cid,
+          segmentIndex: rec.segmentIndex,
+          ts: rec.ts
+        };
+      }
+      return null;
     } catch {
-      return {};
+      return null;
     }
-  }
-  function writeTraceMap(map) {
-    const entries = Object.entries(map);
-    if (entries.length > MAX_TRACE_ENTRIES) {
-      entries.sort((a, b) => a[1].ts - b[1].ts);
-      const trimmed = entries.slice(entries.length - MAX_TRACE_ENTRIES);
-      const bounded = {};
-      for (const [k, v] of trimmed) {
-        bounded[k] = v;
-      }
-      storeWrite(TRACE_STORE_KEY, JSON.stringify(bounded));
-      return;
-    }
-    storeWrite(TRACE_STORE_KEY, JSON.stringify(map));
   }
   function consumeTraceIdentity(endpointKind, traceId, now = Date.now()) {
-    const map = readTraceMap(now);
-    const key = makeTraceStoreKey(endpointKind, traceId);
-    const entry = map[key];
-    if (!entry) return null;
-    delete map[key];
-    writeTraceMap(map);
+    const key = makeTraceStorageKey(endpointKind, traceId);
+    const existing = parseStoredTraceRecord(storeRead(key));
+    if (!existing || !isValidTraceTimestamp(existing.ts, now)) {
+      return null;
+    }
+    if (existing.conflict === true || existing.consumed === true) {
+      return null;
+    }
+    const active = existing;
+    const marked = storeWrite(key, JSON.stringify({ consumed: true, ts: active.ts }));
+    if (!marked) {
+      return null;
+    }
     return {
-      aid: entry.aid,
-      bvid: entry.bvid,
-      cid: entry.cid,
-      segmentIndex: entry.segmentIndex
+      aid: active.aid,
+      bvid: active.bvid,
+      cid: active.cid,
+      segmentIndex: active.segmentIndex
     };
   }
   function readNotifyDedupMap(now) {
@@ -2585,8 +2709,6 @@
     if (map[dedupKey] !== void 0) {
       return;
     }
-    map[dedupKey] = now;
-    writeNotifyDedupMap(map);
     const first = segments[0];
     let content;
     if (segments.length === 1) {
@@ -2598,7 +2720,11 @@
       const suffix = segments.length > 3 ? `等 ${segments.length} 处` : "";
       content = `已标记 ${preview}${suffix}，开启弹幕可点击空降或拖动进度条跳过`;
     }
-    notify("B站空降助手", bvid, content);
+    const sent = notify("B站空降助手", bvid, content);
+    if (sent) {
+      map[dedupKey] = now;
+      writeNotifyDedupMap(map);
+    }
   }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);
@@ -2694,9 +2820,10 @@
     if (!config.enableSponsorBlock) {
       return { payload: resPayload, changed: false };
     }
-    const isViewUnite = url.includes("/bilibili.app.viewunite.v1.View/ViewProgress");
-    const isLegacyView = url.includes("/bilibili.app.view.v1.View/ViewProgress");
-    const isDmSeg = url.includes("/bilibili.community.service.dm.v1.DM/DmSegMobile");
+    const pathname = extractUrlPathname(url);
+    const isViewUnite = pathname === PATH_VIEWUNITE_VIEW_PROGRESS;
+    const isLegacyView = pathname === PATH_LEGACY_VIEW_PROGRESS;
+    const isDmSeg = pathname === PATH_DM_SEG_MOBILE;
     if (!isViewUnite && !isLegacyView && !isDmSeg) {
       return { payload: resPayload, changed: false };
     }
@@ -2976,7 +3103,8 @@
         safeDone({});
         return;
       }
-      if (url.includes("/bilibili.app.viewunite.v1.View/ViewProgress") || url.includes("/bilibili.app.view.v1.View/ViewProgress") || url.includes("/bilibili.community.service.dm.v1.DM/DmSegMobile")) {
+      const pathname = extractUrlPathname(url);
+      if (pathname === "/bilibili.app.viewunite.v1.View/ViewProgress" || pathname === "/bilibili.app.view.v1.View/ViewProgress" || pathname === "/bilibili.community.service.dm.v1.DM/DmSegMobile") {
         const res = await handleSponsorBlockResponse(
           url,
           $request?.body,

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error JS ESM validator module
-import { validateClassicScriptArgument, validatePluginContent, validateRuleLine } from '../scripts/validate-plugin.mjs';
+import { extractHostsFromPattern, validateClassicScriptArgument, validatePluginContent, validateRuleLine } from '../scripts/validate-plugin.mjs';
 
 const ROOT_DIR = path.resolve(process.cwd());
 
@@ -108,29 +108,73 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
     expect(err6.some((e) => e.includes('duplicate'))).toBe(true);
   });
 
-  it('validates [Rule] QUIC/HTTPDNS syntax and rejects Surge-only h2=true in [MitM]', async () => {
+  it('validates [Rule] QUIC/HTTPDNS syntax, forbids unscoped global IP-CIDR REJECT, enforces 1:1 Script<->MitM host alignment, and rejects Surge h2=true', async () => {
     expect(validateRuleLine('DOMAIN, httpdns.bilivideo.com, REJECT', 'rule:1')).toEqual([]);
-    expect(validateRuleLine('IP-CIDR, 203.107.1.0/24, REJECT, no-resolve', 'rule:2')).toEqual([]);
     expect(
-      validateRuleLine('AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT', 'rule:3')
+      validateRuleLine('AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT', 'rule:2')
     ).toEqual([]);
     expect(
       validateRuleLine(
-        'URL-REGEX, ^https?:\\/\\/(?:app|api)\\.bili(?:bili\\.com|api\\.net)\\/x\\/resource\\/ip(?:\\?.*)?$, REJECT',
-        'rule:4'
+        'URL-REGEX, ^https?:\\/\\/(?:app\\.(?:bilibili\\.com|biliapi\\.net|biliapi\\.com)|api\\.(?:bilibili\\.com|biliapi\\.net))\\/x\\/resource\\/ip(?:\\?.*)?$, REJECT',
+        'rule:3'
       )
     ).toEqual([]);
+    // Unscoped global IP-CIDR REJECT (e.g. shared AliCloud HTTPDNS 203.107.1.0/24) must be rejected
+    const cidrRejectErrs: string[] = validateRuleLine('IP-CIDR, 203.107.1.0/24, REJECT, no-resolve', 'rule:4');
+    expect(cidrRejectErrs.some((e) => e.includes('IP-CIDR REJECT'))).toBe(true);
     expect(validateRuleLine('AND,((DOMAIN-SUFFIX,biliapi.net),(PROTOCOL,BOGUS)),REJECT', 'rule:5').length).toBeGreaterThan(
       0
     );
-    expect(validateRuleLine('IP-CIDR, 999.1.1.1/24, REJECT', 'rule:6').length).toBeGreaterThan(0);
+    expect(validateRuleLine('IP-CIDR, 999.1.1.1/24, DIRECT', 'rule:6').length).toBeGreaterThan(0);
+
+    // extractHostsFromPattern must expand ALL regex alternatives without filtering against EXPECTED_MITM_HOSTS
+    const expanded = extractHostsFromPattern(
+      '^https:\\/\\/(?:grpc|app)\\.(?:biliapi\\.net|bilibili\\.com|biliapi\\.com)\\/bilibili\\.app\\.viewunite\\.v1\\.View\\/ViewProgress$'
+    );
+    expect(Array.from(expanded).sort()).toEqual([
+      'app.biliapi.com',
+      'app.biliapi.net',
+      'app.bilibili.com',
+      'grpc.biliapi.com',
+      'grpc.biliapi.net',
+      'grpc.bilibili.com',
+    ]);
 
     const validLpx = readFileSync(path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'), 'utf8');
+
+    // Surge-only h2 = true in [MitM] must be rejected
     const withSurgeH2 = `${validLpx.trimEnd()}\nh2 = true\n`;
     const h2Errors = await validatePluginContent(withSurgeH2, path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'), {
       checkLocalPaths: true,
       rootDir: ROOT_DIR,
     });
     expect(h2Errors.some((e: string) => e.includes('h2 ='))).toBe(true);
+
+    // Script regex expanding an un-MitM'd host (grpc.biliapi.com) MUST be caught even if all EXPECTED_MITM_HOSTS exist
+    const withUncoveredHost = validLpx.replace(
+      'grpc\\.(?:biliapi\\.net|bilibili\\.com)',
+      'grpc\\.(?:biliapi\\.net|bilibili\\.com|biliapi\\.com)'
+    );
+    expect(withUncoveredHost).not.toBe(validLpx);
+    const uncoveredErrors = await validatePluginContent(
+      withUncoveredHost,
+      path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'),
+      { checkLocalPaths: true, rootDir: ROOT_DIR }
+    );
+    expect(uncoveredErrors.some((e: string) => e.includes('grpc.biliapi.com'))).toBe(true);
+
+    // Redundant MitM host not referenced by any [Script] or [Rule] MUST be caught
+    const withRedundantMitm = validLpx.replace(
+      'hostname = ',
+      'hostname = api.vc.bilibili.com, '
+    );
+    const redundantErrors = await validatePluginContent(
+      withRedundantMitm,
+      path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'),
+      { checkLocalPaths: true, rootDir: ROOT_DIR }
+    );
+    expect(redundantErrors.some((e: string) => e.includes('redundant host') && e.includes('api.vc.bilibili.com'))).toBe(
+      true
+    );
   });
 });

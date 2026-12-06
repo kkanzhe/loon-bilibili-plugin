@@ -34,9 +34,13 @@ import {
   consumeTraceIdentity,
   decodeDmSegMobileReq,
   decodeViewProgressReq,
+  extractUrlPathname,
   extractValidTraceId,
+  handleSponsorBlockResponse,
+  makeTraceStorageKey,
   recordTraceIdentity,
 } from '../src/handlers/sponsorblock.js';
+import { createLogger, DEFAULT_CONFIG } from '../src/loon/runtime.js';
 import { buildTeenagerModeStatusPayload, handleTeenagerJson } from '../src/handlers/teenager.js';
 import { wrapGrpcFrame } from '../src/proto/grpc.js';
 import {
@@ -387,11 +391,27 @@ describe('Player & Comment ad handlers', () => {
     expect(pvuRes.changed).toBe(true);
     expect(hasField(decodeFields(getLastBytes(decodeFields(pvuRes.payload), 9)!), 2)).toBe(false);
 
-    // DmView
+    // DmView: removes activity_meta (18), qoe (25), and commercial #MALL# CommandDm, while preserving #VOTE# & #ATTENTION#
+    const voteCmd = makeMessageField(1, [
+      makeStringField(4, '#VOTE#'),
+      makeStringField(5, '喜欢哪个选项'),
+      makeVarintField(6, 12000),
+      makeStringField(9, '{"question":"A/B"}'),
+    ]);
+    const attentionCmd = makeMessageField(1, [
+      makeStringField(4, '#ATTENTION#'),
+      makeStringField(5, '关注UP主'),
+      makeVarintField(6, 25000),
+    ]);
+    const commercialCmd = makeMessageField(1, [
+      makeStringField(4, '#MALL#'),
+      makeStringField(5, '限时特惠'),
+      makeStringField(9, '{"url":"https://mall.bilibili.com/promo"}'),
+    ]);
     const dmRes = handleDmViewGrpc(
       encodeFields([
         makeBytesField(18, new Uint8Array([1])),
-        makeMessageField(22, [makeBytesField(1, new Uint8Array([2])), makeVarintField(2, 99)]),
+        makeMessageField(22, [voteCmd, commercialCmd, attentionCmd, makeVarintField(2, 99)]),
         makeBytesField(25, new Uint8Array([3])),
       ])
     );
@@ -400,7 +420,10 @@ describe('Player & Comment ad handlers', () => {
     expect(hasField(dmFields, 18)).toBe(false);
     expect(hasField(dmFields, 25)).toBe(false);
     const cmdFields = decodeFields(getLastBytes(dmFields, 22)!);
-    expect(hasField(cmdFields, 1)).toBe(false);
+    const keptCmds = cmdFields
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => getLastString(decodeFields(f.bytes!), 4));
+    expect(keptCmds).toEqual(['#VOTE#', '#ATTENTION#']);
     expect(getLastVarint(cmdFields, 2)).toBe(99n);
   });
 
@@ -565,9 +588,20 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       makeBytesField(778, new Uint8Array([0xde, 0xad])), // unknown field in part 2
     ]);
 
+    const dmResourceField = makeMessageField(4, [
+      makeMessageField(1, [
+        makeStringField(4, '#VOTE#'),
+        makeStringField(5, '投票测试'),
+        makeVarintField(6, 15000),
+        makeStringField(999, 'unknown-command-dm-field'),
+      ]),
+      makeMessageField(2, [makeVarintField(1, 5000)]), // attention card
+      makeVarintField(888, 42n), // unknown field inside DmResource
+    ]);
+
     const viewProgressReply = encodeFields([
       videoGuidePart1,
-      makeBytesField(4, new Uint8Array([9, 9])), // dm to remove
+      dmResourceField, // MUST be preserved intact!
       videoGuidePart2,
     ]);
 
@@ -577,7 +611,15 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     expect(res.changed).toBe(true);
 
     const root = decodeFields(res.payload);
-    expect(hasField(root, 4)).toBe(false);
+    // B2 regression: field 4 (DmResource with #VOTE#, attention, unknown fields) MUST survive untouched!
+    expect(hasField(root, 4)).toBe(true);
+    const preservedDm = decodeFields(getLastBytes(root, 4)!);
+    const preservedCmd = decodeFields(getLastBytes(preservedDm, 1)!);
+    expect(getLastString(preservedCmd, 4)).toBe('#VOTE#');
+    expect(getLastString(preservedCmd, 5)).toBe('投票测试');
+    expect(getLastVarint(preservedCmd, 6)).toBe(15000n);
+    expect(getLastString(preservedCmd, 999)).toBe('unknown-command-dm-field');
+    expect(getLastVarint(preservedDm, 888)).toBe(42n);
     // Consolidated into a single merged video_guide field 1
     expect(root.filter((f) => f.fieldNumber === 1)).toHaveLength(1);
 
@@ -615,13 +657,22 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       { from: 81, to: 200, content: '第二章' },
     ]);
 
-    // Legacy view.v1.ViewProgressReply (no existing chapters -> fills continuous 0..10 正片 + 10..25 intro + 25..120 正片)
-    const legacyReply = encodeFields([makeBytesField(1, new Uint8Array([1, 2]))]);
+    // Legacy view.v1.ViewProgressReply: MUST preserve field 1 (video_guide with Attention, CommandDm, unknown fields)
+    const legacyVideoGuide = makeMessageField(1, [
+      makeMessageField(1, [makeVarintField(1, 3000)]), // Attention
+      makeMessageField(2, [makeStringField(4, '#VOTE#'), makeStringField(5, '旧版投票')]), // CommandDm
+      makeStringField(777, 'legacy-unknown-guide-field'),
+    ]);
+    const legacyReply = encodeFields([legacyVideoGuide, makeStringField(555, 'legacy-root-unknown')]);
     const legacyRes = injectLegacyViewProgress(legacyReply, [
       { start: 10, end: 25, category: 'intro', videoDuration: 120.9 },
     ]);
     const legacyRoot = decodeFields(legacyRes.payload);
-    expect(hasField(legacyRoot, 1)).toBe(false);
+    expect(hasField(legacyRoot, 1)).toBe(true);
+    const preservedLegacyGuide = decodeFields(getLastBytes(legacyRoot, 1)!);
+    expect(getLastString(preservedLegacyGuide, 777)).toBe('legacy-unknown-guide-field');
+    expect(getLastString(decodeFields(getLastBytes(preservedLegacyGuide, 2)!), 4)).toBe('#VOTE#');
+    expect(getLastString(legacyRoot, 555)).toBe('legacy-root-unknown');
     expect(getLastVarint(legacyRoot, 6)).toBe(1n);
     const legacyPts = legacyRoot
       .filter((f) => f.fieldNumber === 4)
@@ -691,6 +742,43 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       { from: 0, to: 15, content: '空降助手 · 片头' },
       { from: 15, to: 100, content: '正片' },
     ]);
+
+    // Duration boundary clipping & post-rounding integer overlap normalization:
+    // [10.1, 20.1] -> [10, 21] and [20.2, 30.2] -> [20, 31] merge cleanly into [10, 31] (zero overlap!)
+    // [90, 110] clips to [90, 100]; [110, 120] is discarded as out-of-bounds.
+    const res3 = injectViewUniteViewProgress(emptyReply, [
+      { start: 10.1, end: 20.1, category: 'sponsor', videoDuration: 100 },
+      { start: 20.2, end: 30.2, category: 'sponsor', videoDuration: 100 },
+      { start: 90, end: 110, category: 'outro', videoDuration: 100 },
+      { start: 110, end: 120, category: 'sponsor', videoDuration: 100 },
+    ]);
+    expect(res3.changed).toBe(true);
+    const vp3 = decodeFields(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(res3.payload), 1)!), 2)!
+    );
+    const pts3 = vp3
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => {
+        const pf = decodeFields(f.bytes!);
+        return {
+          from: Number(getLastVarint(pf, 2)),
+          to: Number(getLastVarint(pf, 3)),
+          content: getLastString(pf, 4),
+        };
+      });
+    expect(pts3).toEqual([
+      { from: 0, to: 10, content: '正片' },
+      { from: 10, to: 31, content: '空降助手 · 赞助片段' },
+      { from: 31, to: 90, content: '正片' },
+      { from: 90, to: 100, content: '空降助手 · 片尾' },
+    ]);
+
+    // All-out-of-bounds segments produce changed: false without mutating payload
+    const resOob = injectViewUniteViewProgress(emptyReply, [
+      { start: 110, end: 120, category: 'sponsor', videoDuration: 100 },
+    ]);
+    expect(resOob.changed).toBe(false);
+    expect(resOob.payload).toBe(emptyReply);
   });
 
   it('injects DmSegMobile scrolling airborne danmaku (mode=1, weight=10, attr=1048576) with spaced reminders and cross-window split', () => {
@@ -739,14 +827,23 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
 
     const seg3 = injectDmSegMobile(baseReply, segments, 3, '123456', 1700000000);
     expect(seg3.changed).toBe(false);
+
+    // Idempotency: re-injecting the same segments onto already-injected payload must not duplicate elems
+    const seg1Again = injectDmSegMobile(seg1.payload, segments, 1, '123456', 1700000000);
+    expect(seg1Again.changed).toBe(false);
+    expect(decodeFields(seg1Again.payload).filter((f) => f.fieldNumber === 1)).toHaveLength(6);
   });
 
-  it('validates x-bili-trace-id, enforces 1:1 consumption, endpoint isolation, 60s TTL, and 64-entry bound', () => {
+  it('uses per-request independent trace keys, conflict tombstones, write-failure guards, pathname isolation, and notify-before-dedup', async () => {
     const store = new Map<string, string>();
+    let failWrites = false;
     const prevStore = globalThis.$persistentStore;
+    const prevNotify = globalThis.$notification;
+    const prevHttp = globalThis.$httpClient;
     globalThis.$persistentStore = {
       read: (k: string) => store.get(k) ?? null,
       write: (v: string, k: string) => {
+        if (failWrites) return false;
         store.set(k, v);
         return true;
       },
@@ -759,30 +856,101 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       expect(extractValidTraceId({ 'x-bili-trace-id': 'a'.repeat(129) })).toBeNull();
       expect(extractValidTraceId({ 'x-bili-trace-id': 'bad trace id' })).toBeNull();
 
-      const idObj = { aid: '170001', bvid: 'BV17x411w7KC', cid: '1001', segmentIndex: 1 };
-      recordTraceIdentity('view_progress', 'trace-12345678', idObj, 1000);
+      // Pathname extraction must strip query/hash so paths inside query params cannot spoof endpoint kind
+      expect(
+        extractUrlPathname(
+          'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress?next=/bilibili.community.service.dm.v1.DM/DmSegMobile#frag'
+        )
+      ).toBe('/bilibili.app.viewunite.v1.View/ViewProgress');
 
-      // Endpoint kind isolation: dm_seg cannot consume view_progress trace
-      expect(consumeTraceIdentity('dm_seg', 'trace-12345678', 2000)).toBeNull();
-      // Exact match consumes once
-      expect(consumeTraceIdentity('view_progress', 'trace-12345678', 2000)).toEqual(idObj);
-      // 1:1 single-use: second consume returns null
-      expect(consumeTraceIdentity('view_progress', 'trace-12345678', 2001)).toBeNull();
+      const idA = { aid: '170001', bvid: 'BV17x411w7KC', cid: '1001', segmentIndex: 1 };
+      const idB = { aid: '455017605', bvid: 'BV1Q541167Qg', cid: '2002', segmentIndex: 1 };
 
-      // 60s TTL expiry
-      recordTraceIdentity('dm_seg', 'trace-ttl-12345', idObj, 10000);
-      expect(consumeTraceIdentity('dm_seg', 'trace-ttl-12345', 70001)).toBeNull();
+      // 1) Independent per-request keys: two interleaved trace IDs store under distinct keys and never overwrite each other
+      recordTraceIdentity('view_progress', 'trace-ind-11111111', idA, 1000);
+      recordTraceIdentity('view_progress', 'trace-ind-22222222', idB, 1001);
+      expect(store.has(makeTraceStorageKey('view_progress', 'trace-ind-11111111'))).toBe(true);
+      expect(store.has(makeTraceStorageKey('view_progress', 'trace-ind-22222222'))).toBe(true);
+      // Endpoint kind isolation
+      expect(consumeTraceIdentity('dm_seg', 'trace-ind-11111111', 2000)).toBeNull();
+      // Independent consumption in reverse order
+      expect(consumeTraceIdentity('view_progress', 'trace-ind-22222222', 2000)).toEqual(idB);
+      expect(consumeTraceIdentity('view_progress', 'trace-ind-11111111', 2000)).toEqual(idA);
+      // Single-use: second consume returns null
+      expect(consumeTraceIdentity('view_progress', 'trace-ind-11111111', 2001)).toBeNull();
 
-      // 64-entry bound evicts oldest entries
-      for (let i = 0; i < 70; i += 1) {
-        recordTraceIdentity('view_progress', `trace-cap-${String(i).padStart(4, '0')}`, idObj, 100000 + i);
-      }
-      expect(consumeTraceIdentity('view_progress', 'trace-cap-0000', 100100)).toBeNull();
-      expect(consumeTraceIdentity('view_progress', 'trace-cap-0005', 100100)).toBeNull();
-      expect(consumeTraceIdentity('view_progress', 'trace-cap-0006', 100100)).toEqual(idObj);
-      expect(consumeTraceIdentity('view_progress', 'trace-cap-0069', 100100)).toEqual(idObj);
+      // 2) Legitimate retry with identical identity before consumption succeeds
+      recordTraceIdentity('view_progress', 'trace-retry-1234', idA, 5000);
+      recordTraceIdentity('view_progress', 'trace-retry-1234', idA, 5100);
+      expect(consumeTraceIdentity('view_progress', 'trace-retry-1234', 5200)).toEqual(idA);
+
+      // 3) Conflicting identity on same traceId poisons with conflict tombstone -> returns null (never leaks B!)
+      recordTraceIdentity('view_progress', 'trace-conflict-1', idA, 10000);
+      recordTraceIdentity('view_progress', 'trace-conflict-1', idB, 10100);
+      expect(consumeTraceIdentity('view_progress', 'trace-conflict-1', 10200)).toBeNull();
+
+      // 4) Reuse of same traceId after consumption also poisons with conflict tombstone
+      recordTraceIdentity('view_progress', 'trace-post-reuse', idA, 20000);
+      expect(consumeTraceIdentity('view_progress', 'trace-post-reuse', 20100)).toEqual(idA);
+      recordTraceIdentity('view_progress', 'trace-post-reuse', idA, 20200);
+      expect(consumeTraceIdentity('view_progress', 'trace-post-reuse', 20300)).toBeNull();
+
+      // 5) TTL expiry (60s) & future skew rejection (> now + 5000ms)
+      recordTraceIdentity('dm_seg', 'trace-ttl-12345', idA, 30000);
+      expect(consumeTraceIdentity('dm_seg', 'trace-ttl-12345', 90001)).toBeNull();
+      recordTraceIdentity('dm_seg', 'trace-future-123', idA, 50000);
+      expect(consumeTraceIdentity('dm_seg', 'trace-future-123', 40000)).toBeNull();
+
+      // 6) storeWrite failure during consume MUST return null to enforce strict single-use
+      recordTraceIdentity('view_progress', 'trace-writefail1', idA, 100000);
+      failWrites = true;
+      expect(consumeTraceIdentity('view_progress', 'trace-writefail1', 100100)).toBeNull();
+      failWrites = false;
+
+      // 7) Notify dedup ordering: when $notification is missing (notify returns false), dedup is NOT recorded
+      globalThis.$notification = undefined;
+      globalThis.$httpClient = {
+        get: (_opts, cb) => {
+          cb(
+            null,
+            { status: 200, headers: {} },
+            JSON.stringify([{ actionType: 'skip', category: 'sponsor', segment: [10, 25], cid: '1001' }])
+          );
+        },
+      };
+      const reqBodyA = wrapGrpcFrame(encodeFields([makeVarintField(1, 170001n), makeVarintField(2, 1001n)]), 0);
+      const logger = createLogger('off');
+      await handleSponsorBlockResponse(
+        'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        reqBodyA,
+        new Uint8Array(0),
+        { ...DEFAULT_CONFIG, bsbNotify: true },
+        logger,
+        undefined,
+        200000
+      );
+      expect(store.get('bsb:notify:v1')).toBeUndefined();
+
+      // Now once $notification is available, notification fires and dedup IS recorded
+      const posted: Array<{ title: string; subtitle: string; content: string }> = [];
+      globalThis.$notification = {
+        post: (title, subtitle, content) => posted.push({ title, subtitle, content }),
+      };
+      await handleSponsorBlockResponse(
+        'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        reqBodyA,
+        new Uint8Array(0),
+        { ...DEFAULT_CONFIG, bsbNotify: true },
+        logger,
+        undefined,
+        201000
+      );
+      expect(posted).toHaveLength(1);
+      expect(store.get('bsb:notify:v1')).toContain('BV17x411w7KC:1001');
     } finally {
       globalThis.$persistentStore = prevStore;
+      globalThis.$notification = prevNotify;
+      globalThis.$httpClient = prevHttp;
     }
   });
 });

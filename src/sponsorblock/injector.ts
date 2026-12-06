@@ -101,24 +101,73 @@ function resolveMaxVideoDuration(
   return maxDuration > 0 ? maxDuration : undefined;
 }
 
+function normalizeSponsorBlockPoints(
+  segments: readonly SkipSegment[],
+  durationSec: number
+): VideoPointData[] {
+  const rawPoints: VideoPointData[] = [];
+
+  for (const seg of segments) {
+    if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) {
+      continue;
+    }
+    let start = Math.max(0, seg.start);
+    let end = seg.end;
+    if (durationSec >= 1) {
+      end = Math.min(durationSec, end);
+    }
+    if (end - start < 1) {
+      continue;
+    }
+
+    const from = Math.max(0, Math.floor(start));
+    let to = Math.max(from + 1, Math.ceil(end));
+    if (durationSec >= 1) {
+      to = Math.min(durationSec, to);
+    }
+    if (to <= from) {
+      continue;
+    }
+
+    rawPoints.push({
+      type: 2,
+      from,
+      to,
+      content: `空降助手 · ${getCategoryLabel(seg.category)}`,
+      cover: '',
+    });
+  }
+
+  rawPoints.sort((a, b) => a.from - b.from || a.to - b.to);
+
+  // Merge overlapping or adjacent integer-second intervals after floor/ceil rounding
+  // (e.g., [10.1, 20.1] -> [10, 21] and [20.2, 30.2] -> [20, 31] become a single [10, 31]).
+  const merged: VideoPointData[] = [];
+  for (const pt of rawPoints) {
+    const prev = merged[merged.length - 1];
+    if (prev && pt.from <= prev.to) {
+      if (pt.to > prev.to) {
+        prev.to = pt.to;
+      }
+    } else {
+      merged.push({ ...pt });
+    }
+  }
+  return merged;
+}
+
 export function mergeVideoPoints(
   existingPoints: readonly VideoPointData[],
   segments: readonly SkipSegment[],
   videoDuration?: number
 ): VideoPointData[] {
-  const sbPoints: VideoPointData[] = segments
-    .map((seg) => {
-      const from = Math.max(0, Math.floor(seg.start));
-      const to = Math.max(from + 1, Math.ceil(seg.end));
-      return {
-        type: 2,
-        from,
-        to,
-        content: `空降助手 · ${getCategoryLabel(seg.category)}`,
-        cover: '',
-      };
-    })
-    .sort((a, b) => a.from - b.from || a.to - b.to);
+  const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
+  const durationSec = resolvedDuration !== undefined ? Math.floor(resolvedDuration) : 0;
+  const sbPoints = normalizeSponsorBlockPoints(segments, durationSec);
+
+  if (sbPoints.length === 0) {
+    return existingPoints.map((p) => ({ ...p }));
+  }
 
   if (existingPoints.length === 0) {
     // Build continuous chapters starting from 0 so Bilibili iOS renders progress-bar segments
@@ -141,8 +190,6 @@ export function mergeVideoPoints(
         cursor = sb.to;
       }
     }
-    const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
-    const durationSec = resolvedDuration !== undefined ? Math.floor(resolvedDuration) : 0;
     if (durationSec > cursor) {
       continuous.push({
         type: 2,
@@ -155,7 +202,7 @@ export function mergeVideoPoints(
     return continuous;
   }
 
-  // Splice SponsorBlock intervals into existing continuous UP chapters without overlapping.
+  // Splice normalized non-overlapping SponsorBlock intervals into existing UP chapters.
   let remaining: VideoPointData[] = existingPoints.map((p) => ({ ...p }));
   for (const sb of sbPoints) {
     const nextRemaining: VideoPointData[] = [];
@@ -185,7 +232,13 @@ function replaceVideoPointList(
   permanentFieldNumber: number,
   segments: readonly SkipSegment[],
   videoDuration?: number
-): ProtoField[] {
+): { fields: ProtoField[]; changed: boolean } {
+  const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
+  const durationSec = resolvedDuration !== undefined ? Math.floor(resolvedDuration) : 0;
+  if (normalizeSponsorBlockPoints(segments, durationSec).length === 0) {
+    return { fields: [...containerFields], changed: false };
+  }
+
   const existing: VideoPointData[] = [];
   for (const f of containerFields) {
     if (f.fieldNumber === pointsFieldNumber && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
@@ -202,7 +255,10 @@ function replaceVideoPointList(
     ...withoutOldPoints,
     ...merged.map((pt) => makeMessageField(pointsFieldNumber, encodeVideoPoint(pt))),
   ];
-  return setOrReplaceField(withNewPoints, permanentFieldNumber, makeVarintField(permanentFieldNumber, 1));
+  return {
+    fields: setOrReplaceField(withNewPoints, permanentFieldNumber, makeVarintField(permanentFieldNumber, 1)),
+    changed: true,
+  };
 }
 
 export function injectViewUniteViewProgress(
@@ -214,22 +270,26 @@ export function injectViewUniteViewProgress(
     return { payload, changed: false };
   }
 
-  // ViewProgressReply: remove field 4 (dm), merge ALL wire instances of field 1 (video_guide)
-  // and field 2 (video_point) so chapters, cards, and unknown fields across split instances survive.
-  const rootWithoutDm = removeFields(decodeFields(payload), [4]).fields;
-
-  const videoGuideFields = getMergedMessageFields(rootWithoutDm, 1).fields;
+  // Preserve ALL root fields (including field 4 `dm` with #VOTE#/AttentionCard/unknown fields).
+  // Merge ALL wire instances of field 1 (`video_guide`) and field 2 (`video_point`) so
+  // chapters, materials, cards, and unknown fields across split instances survive untouched.
+  const rootFields = decodeFields(payload);
+  const videoGuideFields = getMergedMessageFields(rootFields, 1).fields;
   const videoPointFields = getMergedMessageFields(videoGuideFields, 2).fields;
 
   // Inside video_point: field 1 = repeated VideoPoint points, field 3 = bool point_permanent
   const updatedVideoPoint = replaceVideoPointList(videoPointFields, 1, 3, segments, videoDuration);
+  if (!updatedVideoPoint.changed) {
+    return { payload, changed: false };
+  }
+
   const updatedVideoGuide = setOrReplaceField(
     videoGuideFields,
     2,
-    makeMessageField(2, updatedVideoPoint)
+    makeMessageField(2, updatedVideoPoint.fields)
   );
   const updatedRoot = setOrReplaceField(
-    rootWithoutDm,
+    rootFields,
     1,
     makeMessageField(1, updatedVideoGuide)
   );
@@ -246,10 +306,14 @@ export function injectLegacyViewProgress(
     return { payload, changed: false };
   }
 
-  // Legacy view.v1.ViewProgressReply: remove field 1 (video_guide), update field 4 (points), field 6 (point_permanent)
-  const rootWithoutGuide = removeFields(decodeFields(payload), [1]).fields;
-  const updatedRoot = replaceVideoPointList(rootWithoutGuide, 4, 6, segments, videoDuration);
-  return { payload: encodeFields(updatedRoot), changed: true };
+  // Legacy view.v1.ViewProgressReply: preserve field 1 (`video_guide`) and all other fields;
+  // only update field 4 (`points`) and field 6 (`point_permanent`).
+  const rootFields = decodeFields(payload);
+  const updatedRoot = replaceVideoPointList(rootFields, 4, 6, segments, videoDuration);
+  if (!updatedRoot.changed) {
+    return { payload, changed: false };
+  }
+  return { payload: encodeFields(updatedRoot.fields), changed: true };
 }
 
 const SEGMENT_WINDOW_MS = 360000; // 6 minutes per danmaku segment
@@ -257,6 +321,29 @@ const REMINDER_INTERVAL_MS = 6000;
 const REMINDER_END_GUARD_MS = 3000;
 const MAX_REMINDERS_PER_SEGMENT = 3;
 const AIRBORNE_DANMAKU_ATTR = 1048576; // 1 << 20
+
+function collectExistingDanmakuIds(replyFields: readonly ProtoField[]): Set<string> {
+  const ids = new Set<string>();
+  for (const f of replyFields) {
+    if (f.fieldNumber !== 1 || f.wireType !== WIRE_TYPE_BYTES || !f.bytes || f.bytes.length === 0) {
+      continue;
+    }
+    try {
+      const elemFields = decodeFields(f.bytes);
+      const idNum = getLastVarint(elemFields, 1);
+      if (idNum !== undefined && idNum > 0n) {
+        ids.add(idNum.toString());
+      }
+      const idStr = getLastString(elemFields, 12);
+      if (idStr) {
+        ids.add(idStr);
+      }
+    } catch {
+      // Ignore malformed element
+    }
+  }
+  return ids;
+}
 
 export function injectDmSegMobile(
   payload: Uint8Array,
@@ -311,6 +398,7 @@ export function injectDmSegMobile(
   }
 
   const replyFields = decodeFields(payload);
+  const existingIds = collectExistingDanmakuIds(replyFields);
   let oidBigInt = 0n;
   try {
     oidBigInt = cid ? BigInt(cid) : 0n;
@@ -318,33 +406,47 @@ export function injectDmSegMobile(
     oidBigInt = 0n;
   }
 
-  const appended: ProtoField[] = planned.map((item) => {
+  const appended: ProtoField[] = [];
+  for (const item of planned) {
     const id =
       900000000000000000n +
       BigInt(item.progressMs) * 1000n +
       BigInt(item.segIndex * 10 + item.reminderIndex);
+    const idStr = id.toString();
+    // Keep injection idempotent if the deterministic danmaku id already exists in the payload.
+    if (existingIds.has(idStr)) {
+      continue;
+    }
+    existingIds.add(idStr);
+
     const label = getCategoryLabel(item.category);
     const content = `⚡ 空降助手: 点击跳过${label} -> ${formatTimestamp(item.endSec)}`;
 
-    return makeMessageField(1, [
-      makeVarintField(1, id),
-      makeVarintField(2, item.progressMs),
-      makeVarintField(3, 1), // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
-      makeVarintField(4, 25),
-      makeVarintField(5, 16777215),
-      makeStringField(6, 'bsb00000'),
-      makeStringField(7, content),
-      makeVarintField(8, nowSec),
-      makeVarintField(9, 10),
-      makeStringField(10, `airborne:${item.endMs}`),
-      makeVarintField(11, 0),
-      makeStringField(12, id.toString()),
-      makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
-      makeVarintField(25, 1),
-      makeVarintField(26, oidBigInt),
-      makeVarintField(27, 1),
-    ]);
-  });
+    appended.push(
+      makeMessageField(1, [
+        makeVarintField(1, id),
+        makeVarintField(2, item.progressMs),
+        makeVarintField(3, 1), // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
+        makeVarintField(4, 25),
+        makeVarintField(5, 16777215),
+        makeStringField(6, 'bsb00000'),
+        makeStringField(7, content),
+        makeVarintField(8, nowSec),
+        makeVarintField(9, 10),
+        makeStringField(10, `airborne:${item.endMs}`),
+        makeVarintField(11, 0),
+        makeStringField(12, idStr),
+        makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
+        makeVarintField(25, 1),
+        makeVarintField(26, oidBigInt),
+        makeVarintField(27, 1),
+      ])
+    );
+  }
+
+  if (appended.length === 0) {
+    return { payload, changed: false };
+  }
 
   return {
     payload: encodeFields([...replyFields, ...appended]),
