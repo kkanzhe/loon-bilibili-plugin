@@ -1943,8 +1943,25 @@
     "#CM#",
     "#PROMO#"
   ]);
-  var COMMERCIAL_COMMAND_DM_URL_PATTERN = /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com)/i;
-  var COMMERCIAL_COMMAND_DM_PATTERN = /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
+  var COMMERCIAL_URL_HOST_SUFFIXES = [
+    "jd.com",
+    "3.cn",
+    "tb.cn",
+    "taobao.com",
+    "tmall.com",
+    "pinduoduo.com",
+    "yangkeduo.com",
+    "vip.com",
+    "suning.com",
+    "ad.bilibili.com",
+    "cm.bilibili.com",
+    "mall.bilibili.com",
+    "show.bilibili.com"
+  ];
+  var COMMERCIAL_APP_SCHEME_PATTERN = /(?:^|[\s"'<>()[\]{}])(?:(?:tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning):\/\/|bilibili:\/\/(?:mall|cm|ad|goods|vip\/buy)(?:[/?#]|$))/i;
+  var HTTP_URL_EXTRACT_REGEX = /https?:\/\/[^\s"'<>()[\]{}]+/gi;
+  var COMMERCIAL_COMMAND_DM_URL_PATTERN = /(?:(?:^|[/.])(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com)(?:[:/?#]|$)|b23\.tv\/cm)/i;
+  var COMMERCIAL_COMMAND_DM_PATTERN = /(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
   var STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
     "ad_id",
     "creative_id",
@@ -1953,6 +1970,44 @@
     "app_package_name"
   ];
   var EXTRA_URL_KEYS = ["url", "link", "jump_url", "target_url"];
+  function hostMatchesSuffix(host, suffix) {
+    return host === suffix || host.endsWith(`.${suffix}`);
+  }
+  function isCommercialHttpUrl(rawUrl) {
+    const match = /^https?:\/\/([^/?#]+)(\/[^?#]*)?/i.exec(rawUrl);
+    if (!match) return false;
+    let authority = match[1].toLowerCase();
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx !== -1) {
+      authority = authority.slice(atIdx + 1);
+    }
+    const colonIdx = authority.indexOf(":");
+    const host = (colonIdx !== -1 ? authority.slice(0, colonIdx) : authority).replace(/\.+$/, "");
+    const pathname = (match[2] ?? "").toLowerCase();
+    for (const suffix of COMMERCIAL_URL_HOST_SUFFIXES) {
+      if (hostMatchesSuffix(host, suffix)) {
+        return true;
+      }
+    }
+    if (hostMatchesSuffix(host, "b23.tv") && pathname.startsWith("/cm")) {
+      return true;
+    }
+    return false;
+  }
+  function containsCommercialUrl(text) {
+    if (!text) return false;
+    if (COMMERCIAL_APP_SCHEME_PATTERN.test(text)) {
+      return true;
+    }
+    HTTP_URL_EXTRACT_REGEX.lastIndex = 0;
+    let m;
+    while ((m = HTTP_URL_EXTRACT_REGEX.exec(text)) !== null) {
+      if (isCommercialHttpUrl(m[0])) {
+        return true;
+      }
+    }
+    return false;
+  }
   function hasNonEmptyValue(val) {
     if (val === null || val === void 0 || val === false || val === 0) return false;
     if (typeof val === "string") return val.trim().length > 0;
@@ -1972,6 +2027,9 @@
       }
       const content = getLastString(fields, 5) ?? "";
       const extra = getLastString(fields, 9) ?? "";
+      if (containsCommercialUrl(content) || containsCommercialUrl(extra)) {
+        return true;
+      }
       const trimmedExtra = extra.trim();
       if (trimmedExtra.startsWith("{") && trimmedExtra.endsWith("}")) {
         try {
@@ -2611,6 +2669,7 @@
   var TRACE_SLOT_COUNT = 32;
   var TRACE_TTL_MS = 60 * 1e3;
   var TRACE_FUTURE_SKEW_MS = 5 * 1e3;
+  var TRACE_REJECT_MAX_AHEAD_MS = TRACE_TTL_MS + TRACE_FUTURE_SKEW_MS;
   var MIN_TRACE_ID_LEN = 8;
   var MAX_TRACE_ID_LEN = 128;
   var NOTIFY_STORE_KEY = "bsb:notify:v1";
@@ -2720,38 +2779,54 @@
   }
   function parseAndFilterSlot(raw, now) {
     if (raw === null) {
-      return { records: [], hadData: false, dirty: false };
+      return { entries: [], rejectedUntil: void 0, hadData: false, dirty: false };
     }
     if (raw.length === 0) {
-      return { records: [], hadData: true, dirty: true };
+      return { entries: [], rejectedUntil: void 0, hadData: true, dirty: true };
     }
     try {
       const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return { records: [], hadData: true, dirty: true };
-      }
-      const records = [];
-      const seen = /* @__PURE__ */ new Set();
+      let rawEntries;
+      let rawRejectedUntil;
       let dirty = false;
-      for (const item of parsed) {
+      if (Array.isArray(parsed)) {
+        rawEntries = parsed;
+        rawRejectedUntil = void 0;
+        dirty = true;
+      } else if (parsed && typeof parsed === "object" && Array.isArray(parsed.e)) {
+        rawEntries = parsed.e;
+        rawRejectedUntil = parsed.r;
+      } else {
+        return { entries: [], rejectedUntil: void 0, hadData: true, dirty: true };
+      }
+      const entries = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const item of rawEntries) {
         const valid = parseSlotRecordItem(item, now);
         if (!valid || seen.has(valid.k)) {
           dirty = true;
           continue;
         }
         seen.add(valid.k);
-        records.push(valid);
+        entries.push(valid);
       }
-      return { records, hadData: true, dirty };
+      let rejectedUntil;
+      if (typeof rawRejectedUntil === "number" && Number.isFinite(rawRejectedUntil) && rawRejectedUntil > now && rawRejectedUntil <= now + TRACE_REJECT_MAX_AHEAD_MS) {
+        rejectedUntil = rawRejectedUntil;
+      } else if (rawRejectedUntil !== void 0) {
+        dirty = true;
+      }
+      return { entries, rejectedUntil, hadData: true, dirty };
     } catch {
-      return { records: [], hadData: true, dirty: true };
+      return { entries: [], rejectedUntil: void 0, hadData: true, dirty: true };
     }
   }
-  function writeOrDeleteSlot(slotKey, records) {
-    if (records.length === 0) {
+  function writeOrDeleteSlot(slotKey, entries, rejectedUntil) {
+    if (entries.length === 0 && rejectedUntil === void 0) {
       return storeDelete(slotKey);
     }
-    return storeWrite(slotKey, JSON.stringify(records));
+    const payload = rejectedUntil !== void 0 ? { e: entries, r: rejectedUntil } : { e: entries };
+    return storeWrite(slotKey, JSON.stringify(payload));
   }
   function consumeTraceIdentity(endpointKind, traceId, now = Date.now()) {
     const compoundKey = makeTraceCompoundKey(endpointKind, traceId);
@@ -2761,18 +2836,19 @@
       return null;
     }
     const parsed = parseAndFilterSlot(raw, now);
-    const records = [...parsed.records];
-    const idx = records.findIndex((r) => r.k === compoundKey);
+    const entries = [...parsed.entries];
+    const rejectedUntil = parsed.rejectedUntil;
+    const idx = entries.findIndex((r) => r.k === compoundKey);
     if (idx === -1) {
-      if (parsed.dirty || records.length === 0) {
-        writeOrDeleteSlot(slotKey, records);
+      if (parsed.dirty || entries.length === 0 && rejectedUntil === void 0) {
+        writeOrDeleteSlot(slotKey, entries, rejectedUntil);
       }
       return null;
     }
-    const existing = records[idx];
+    const existing = entries[idx];
     if (existing.conflict === true || existing.consumed === true) {
       if (parsed.dirty) {
-        writeOrDeleteSlot(slotKey, records);
+        writeOrDeleteSlot(slotKey, entries, rejectedUntil);
       }
       return null;
     }
@@ -2783,8 +2859,8 @@
       cid: active.cid,
       segmentIndex: active.segmentIndex
     };
-    records[idx] = { k: compoundKey, consumed: true, ts: active.ts };
-    const marked = storeWrite(slotKey, JSON.stringify(records));
+    entries[idx] = { k: compoundKey, consumed: true, ts: active.ts };
+    const marked = writeOrDeleteSlot(slotKey, entries, rejectedUntil);
     if (!marked) {
       return null;
     }

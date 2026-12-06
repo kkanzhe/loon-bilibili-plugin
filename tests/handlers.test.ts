@@ -408,9 +408,15 @@ describe('Player & Comment ad handlers', () => {
     ]);
     const nonAdLinkCmd = makeMessageField(1, [
       makeStringField(4, '#LINK#'),
-      makeStringField(5, 'jd.com 的 DNS 配置详解'),
+      makeStringField(5, '本课讲解 jd.com 的 DNS 配置'),
       makeVarintField(6, 30000),
       makeStringField(9, '{"bvid":"BV1xx411c7mD","is_ad":false}'),
+    ]);
+    const promoUrlWithIsAdFalseCmd = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, '优惠推广 https://jd.com/synthetic-promotion'),
+      makeVarintField(6, 32000),
+      makeStringField(9, '{"is_ad":false}'),
     ]);
     const disguisedGoodsLinkCmd = makeMessageField(1, [
       makeStringField(4, '#LINK#'),
@@ -429,6 +435,7 @@ describe('Player & Comment ad handlers', () => {
           voteCmd,
           commercialCmd,
           nonAdLinkCmd,
+          promoUrlWithIsAdFalseCmd,
           disguisedGoodsLinkCmd,
           attentionCmd,
           makeVarintField(2, 99),
@@ -449,7 +456,7 @@ describe('Player & Comment ad handlers', () => {
       }));
     expect(keptCmds).toEqual([
       { command: '#VOTE#', content: '喜欢哪个选项' },
-      { command: '#LINK#', content: 'jd.com 的 DNS 配置详解' },
+      { command: '#LINK#', content: '本课讲解 jd.com 的 DNS 配置' },
       { command: '#ATTENTION#', content: '关注UP主' },
     ]);
     expect(getLastVarint(cmdFields, 2)).toBe(99n);
@@ -969,21 +976,27 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       expect(keysAfter130.filter((k) => backing[k] === '')).toHaveLength(0);
       let totalRecordsAfter130 = 0;
       for (const k of keysAfter130) {
-        const arr = JSON.parse(backing[k]!) as unknown[];
-        expect(arr.length).toBeLessThanOrEqual(2);
-        totalRecordsAfter130 += arr.length;
+        const slotObj = JSON.parse(backing[k]!) as { e: unknown[]; r?: number };
+        expect(Array.isArray(slotObj.e)).toBe(true);
+        expect(slotObj.e.length).toBeLessThanOrEqual(2);
+        totalRecordsAfter130 += slotObj.e.length;
       }
       expect(totalRecordsAfter130).toBeLessThanOrEqual(64);
 
-      // Advance +60_001ms and record 1 new request -> all 31 other slots physically deleted, only 1 key & 1 record remain
+      // Advance +60_001ms and record 1 new request -> all 31 other slots (both e and r) expired and physically deleted;
+      // only 1 key & 1 record remain, with no active r window
       const t1 = t0 + 60_001;
       recordTraceIdentity('view_progress', 'trace-fresh-9999', idB, t1);
       const keysAfterExpiry = Object.keys(backing);
       expect(keysAfterExpiry).toHaveLength(1);
       expect(keysAfterExpiry.filter((k) => backing[k] === '')).toHaveLength(0);
-      const surviving = JSON.parse(backing[keysAfterExpiry[0]!]!) as Array<Record<string, unknown>>;
-      expect(surviving).toHaveLength(1);
-      expect(surviving[0]?.k).toBe('view_progress:trace-fresh-9999');
+      const survivingSlot = JSON.parse(backing[keysAfterExpiry[0]!]!) as {
+        e: Array<Record<string, unknown>>;
+        r?: number;
+      };
+      expect(survivingSlot.r).toBeUndefined();
+      expect(survivingSlot.e).toHaveLength(1);
+      expect(survivingSlot.e[0]?.k).toBe('view_progress:trace-fresh-9999');
 
       // Advance +2_000_000ms and read that expired trace -> returns null AND physically deletes the last slot (0 keys!)
       const t2 = t1 + 2_000_000;

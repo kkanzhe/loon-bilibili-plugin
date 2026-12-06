@@ -53,6 +53,12 @@ interface TombstoneSlotRecord {
 }
 
 type StoredSlotRecord = ActiveSlotRecord | TombstoneSlotRecord;
+
+interface TraceSlotPayload {
+  e: StoredSlotRecord[];
+  r?: number;
+}
+
 type NotifyDedupMap = Record<string, number>;
 
 const BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
@@ -61,6 +67,7 @@ export const TRACE_SLOT_COUNT = 32;
 export const MAX_RECORDS_PER_SLOT = 2;
 const TRACE_TTL_MS = 60 * 1000;
 const TRACE_FUTURE_SKEW_MS = 5 * 1000;
+const TRACE_REJECT_MAX_AHEAD_MS = TRACE_TTL_MS + TRACE_FUTURE_SKEW_MS; // 65s
 const MIN_TRACE_ID_LEN = 8;
 const MAX_TRACE_ID_LEN = 128;
 
@@ -205,41 +212,71 @@ function parseSlotRecordItem(rawItem: unknown, now: number): StoredSlotRecord | 
 function parseAndFilterSlot(
   raw: string | null,
   now: number
-): { records: StoredSlotRecord[]; hadData: boolean; dirty: boolean } {
+): { entries: StoredSlotRecord[]; rejectedUntil?: number; hadData: boolean; dirty: boolean } {
   if (raw === null) {
-    return { records: [], hadData: false, dirty: false };
+    return { entries: [], rejectedUntil: undefined, hadData: false, dirty: false };
   }
   if (raw.length === 0) {
-    return { records: [], hadData: true, dirty: true };
+    return { entries: [], rejectedUntil: undefined, hadData: true, dirty: true };
   }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return { records: [], hadData: true, dirty: true };
-    }
-    const records: StoredSlotRecord[] = [];
-    const seen = new Set<string>();
+    let rawEntries: unknown[];
+    let rawRejectedUntil: unknown;
     let dirty = false;
-    for (const item of parsed) {
+
+    if (Array.isArray(parsed)) {
+      rawEntries = parsed;
+      rawRejectedUntil = undefined;
+      dirty = true;
+    } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as TraceSlotPayload).e)) {
+      rawEntries = (parsed as TraceSlotPayload).e;
+      rawRejectedUntil = (parsed as TraceSlotPayload).r;
+    } else {
+      return { entries: [], rejectedUntil: undefined, hadData: true, dirty: true };
+    }
+
+    const entries: StoredSlotRecord[] = [];
+    const seen = new Set<string>();
+    for (const item of rawEntries) {
       const valid = parseSlotRecordItem(item, now);
       if (!valid || seen.has(valid.k)) {
         dirty = true;
         continue;
       }
       seen.add(valid.k);
-      records.push(valid);
+      entries.push(valid);
     }
-    return { records, hadData: true, dirty };
+
+    let rejectedUntil: number | undefined;
+    if (
+      typeof rawRejectedUntil === 'number' &&
+      Number.isFinite(rawRejectedUntil) &&
+      rawRejectedUntil > now &&
+      rawRejectedUntil <= now + TRACE_REJECT_MAX_AHEAD_MS
+    ) {
+      rejectedUntil = rawRejectedUntil;
+    } else if (rawRejectedUntil !== undefined) {
+      dirty = true;
+    }
+
+    return { entries, rejectedUntil, hadData: true, dirty };
   } catch {
-    return { records: [], hadData: true, dirty: true };
+    return { entries: [], rejectedUntil: undefined, hadData: true, dirty: true };
   }
 }
 
-function writeOrDeleteSlot(slotKey: string, records: StoredSlotRecord[]): boolean {
-  if (records.length === 0) {
+function writeOrDeleteSlot(
+  slotKey: string,
+  entries: StoredSlotRecord[],
+  rejectedUntil?: number
+): boolean {
+  if (entries.length === 0 && rejectedUntil === undefined) {
     return storeDelete(slotKey);
   }
-  return storeWrite(slotKey, JSON.stringify(records));
+  const payload: TraceSlotPayload =
+    rejectedUntil !== undefined ? { e: entries, r: rejectedUntil } : { e: entries };
+  return storeWrite(slotKey, JSON.stringify(payload));
 }
 
 function identitiesEqual(a: ResolvedVideoIdentity, b: ResolvedVideoIdentity): boolean {
@@ -262,10 +299,10 @@ function sweepExpiredOtherSlots(skipSlot: number, now: number): void {
     const raw = storeRead(slotKey);
     if (raw === null) continue;
     const parsed = parseAndFilterSlot(raw, now);
-    if (parsed.records.length === 0) {
+    if (parsed.entries.length === 0 && parsed.rejectedUntil === undefined) {
       storeDelete(slotKey);
     } else if (parsed.dirty) {
-      storeWrite(slotKey, JSON.stringify(parsed.records));
+      writeOrDeleteSlot(slotKey, parsed.entries, parsed.rejectedUntil);
     }
   }
 }
@@ -283,11 +320,13 @@ export function recordTraceIdentity(
   sweepExpiredOtherSlots(slotIdx, now);
 
   const parsed = parseAndFilterSlot(storeRead(slotKey), now);
-  const records = [...parsed.records];
-  const existingIdx = records.findIndex((r) => r.k === compoundKey);
+  const entries = [...parsed.entries];
+  const rejectedUntil = parsed.rejectedUntil;
+  const existingIdx = entries.findIndex((r) => r.k === compoundKey);
 
+  // Case A: compoundKey is already tracked in this slot (active, consumed, or conflict).
   if (existingIdx !== -1) {
-    const existing = records[existingIdx]!;
+    const existing = entries[existingIdx]!;
     if (
       existing.conflict === true ||
       existing.consumed === true ||
@@ -296,8 +335,8 @@ export function recordTraceIdentity(
       // Conflicting identity or post-consume reuse under same traceId:
       // erase identity fields and persist conflict tombstone; if write fails,
       // physically delete the slot so stale identity can never be used.
-      records[existingIdx] = { k: compoundKey, conflict: true, ts: now };
-      const ok = storeWrite(slotKey, JSON.stringify(records));
+      entries[existingIdx] = { k: compoundKey, conflict: true, ts: now };
+      const ok = writeOrDeleteSlot(slotKey, entries, rejectedUntil);
       if (!ok) {
         storeDelete(slotKey);
       }
@@ -305,7 +344,7 @@ export function recordTraceIdentity(
     }
 
     // Legitimate retry of exact same unconsumed request: refresh timestamp
-    records[existingIdx] = {
+    entries[existingIdx] = {
       k: compoundKey,
       aid: identity.aid,
       bvid: identity.bvid,
@@ -313,11 +352,21 @@ export function recordTraceIdentity(
       segmentIndex: identity.segmentIndex,
       ts: now,
     };
-    storeWrite(slotKey, JSON.stringify(records));
+    writeOrDeleteSlot(slotKey, entries, rejectedUntil);
     return;
   }
 
-  records.push({
+  // Case B: compoundKey is NOT yet in entries.
+  // Never evict any unexpired record/tombstone when full, and never admit new keys while
+  // the slot is within a rejection protection window (prevents a previously rejected trace
+  // from being admitted later and cross-binding to a late response).
+  if (entries.length >= MAX_RECORDS_PER_SLOT || rejectedUntil !== undefined) {
+    const nextRejectedUntil = Math.max(rejectedUntil ?? 0, now + TRACE_TTL_MS);
+    writeOrDeleteSlot(slotKey, entries, nextRejectedUntil);
+    return;
+  }
+
+  entries.push({
     k: compoundKey,
     aid: identity.aid,
     bvid: identity.bvid,
@@ -325,18 +374,7 @@ export function recordTraceIdentity(
     segmentIndex: identity.segmentIndex,
     ts: now,
   });
-
-  while (records.length > MAX_RECORDS_PER_SLOT) {
-    let oldestIdx = 0;
-    for (let i = 1; i < records.length; i += 1) {
-      if (records[i]!.ts < records[oldestIdx]!.ts) {
-        oldestIdx = i;
-      }
-    }
-    records.splice(oldestIdx, 1);
-  }
-
-  storeWrite(slotKey, JSON.stringify(records));
+  writeOrDeleteSlot(slotKey, entries, undefined);
 }
 
 export function consumeTraceIdentity(
@@ -352,21 +390,22 @@ export function consumeTraceIdentity(
   }
 
   const parsed = parseAndFilterSlot(raw, now);
-  const records = [...parsed.records];
-  const idx = records.findIndex((r) => r.k === compoundKey);
+  const entries = [...parsed.entries];
+  const rejectedUntil = parsed.rejectedUntil;
+  const idx = entries.findIndex((r) => r.k === compoundKey);
 
   if (idx === -1) {
     // Target record expired or absent: physically clean/delete slot if dirty or now empty.
-    if (parsed.dirty || records.length === 0) {
-      writeOrDeleteSlot(slotKey, records);
+    if (parsed.dirty || (entries.length === 0 && rejectedUntil === undefined)) {
+      writeOrDeleteSlot(slotKey, entries, rejectedUntil);
     }
     return null;
   }
 
-  const existing = records[idx]!;
+  const existing = entries[idx]!;
   if (existing.conflict === true || existing.consumed === true) {
     if (parsed.dirty) {
-      writeOrDeleteSlot(slotKey, records);
+      writeOrDeleteSlot(slotKey, entries, rejectedUntil);
     }
     return null;
   }
@@ -380,8 +419,8 @@ export function consumeTraceIdentity(
   };
 
   // Wipe video identity fields in place and keep only consumed tombstone + original ts.
-  records[idx] = { k: compoundKey, consumed: true, ts: active.ts };
-  const marked = storeWrite(slotKey, JSON.stringify(records));
+  entries[idx] = { k: compoundKey, consumed: true, ts: active.ts };
+  const marked = writeOrDeleteSlot(slotKey, entries, rejectedUntil);
   if (!marked) {
     return null;
   }

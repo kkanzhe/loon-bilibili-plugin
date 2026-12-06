@@ -237,11 +237,32 @@ const COMMERCIAL_COMMAND_DM_TAGS = new Set<string>([
   '#PROMO#',
 ]);
 
+const COMMERCIAL_URL_HOST_SUFFIXES = [
+  'jd.com',
+  '3.cn',
+  'tb.cn',
+  'taobao.com',
+  'tmall.com',
+  'pinduoduo.com',
+  'yangkeduo.com',
+  'vip.com',
+  'suning.com',
+  'ad.bilibili.com',
+  'cm.bilibili.com',
+  'mall.bilibili.com',
+  'show.bilibili.com',
+] as const;
+
+const COMMERCIAL_APP_SCHEME_PATTERN =
+  /(?:^|[\s"'<>()[\]{}])(?:(?:tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning):\/\/|bilibili:\/\/(?:mall|cm|ad|goods|vip\/buy)(?:[/?#]|$))/i;
+
+const HTTP_URL_EXTRACT_REGEX = /https?:\/\/[^\s"'<>()[\]{}]+/gi;
+
 const COMMERCIAL_COMMAND_DM_URL_PATTERN =
-  /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com)/i;
+  /(?:(?:^|[/.])(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com)(?:[:/?#]|$)|b23\.tv\/cm)/i;
 
 const COMMERCIAL_COMMAND_DM_PATTERN =
-  /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
+  /(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
 
 const STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
   'ad_id',
@@ -252,6 +273,48 @@ const STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
 ] as const;
 
 const EXTRA_URL_KEYS = ['url', 'link', 'jump_url', 'target_url'] as const;
+
+function hostMatchesSuffix(host: string, suffix: string): boolean {
+  return host === suffix || host.endsWith(`.${suffix}`);
+}
+
+function isCommercialHttpUrl(rawUrl: string): boolean {
+  const match = /^https?:\/\/([^/?#]+)(\/[^?#]*)?/i.exec(rawUrl);
+  if (!match) return false;
+  let authority = match[1]!.toLowerCase();
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx !== -1) {
+    authority = authority.slice(atIdx + 1);
+  }
+  const colonIdx = authority.indexOf(':');
+  const host = (colonIdx !== -1 ? authority.slice(0, colonIdx) : authority).replace(/\.+$/, '');
+  const pathname = (match[2] ?? '').toLowerCase();
+
+  for (const suffix of COMMERCIAL_URL_HOST_SUFFIXES) {
+    if (hostMatchesSuffix(host, suffix)) {
+      return true;
+    }
+  }
+  if (hostMatchesSuffix(host, 'b23.tv') && pathname.startsWith('/cm')) {
+    return true;
+  }
+  return false;
+}
+
+function containsCommercialUrl(text: string): boolean {
+  if (!text) return false;
+  if (COMMERCIAL_APP_SCHEME_PATTERN.test(text)) {
+    return true;
+  }
+  HTTP_URL_EXTRACT_REGEX.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = HTTP_URL_EXTRACT_REGEX.exec(text)) !== null) {
+    if (isCommercialHttpUrl(m[0])) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function hasNonEmptyValue(val: unknown): boolean {
   if (val === null || val === undefined || val === false || val === 0) return false;
@@ -280,6 +343,12 @@ function isCommercialCommandDm(bytes: Uint8Array): boolean {
     const content = getLastString(fields, 5) ?? '';
     const extra = getLastString(fields, 9) ?? '';
 
+    // Always drop if content or extra contains an actual commercial/promotional URL (with scheme),
+    // even when extra JSON claims is_ad === false.
+    if (containsCommercialUrl(content) || containsCommercialUrl(extra)) {
+      return true;
+    }
+
     const trimmedExtra = extra.trim();
     if (trimmedExtra.startsWith('{') && trimmedExtra.endsWith('}')) {
       try {
@@ -300,8 +369,8 @@ function isCommercialCommandDm(bytes: Uint8Array): boolean {
               return true;
             }
           }
-          // When extra JSON explicitly declares is_ad === false with no structured commercial
-          // fields or commercial URLs, do not drop solely because content text mentions a domain.
+          // When extra JSON explicitly declares is_ad === false with no actual commercial URL
+          // and no structured commercial fields, do not drop solely because prose mentions a bare domain.
           if (obj.is_ad === false) {
             return false;
           }

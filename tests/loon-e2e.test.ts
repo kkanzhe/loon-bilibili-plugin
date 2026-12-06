@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
+import { getTraceSlotIndex, type SponsorBlockEndpointKind } from '../src/handlers/sponsorblock.js';
 import { unwrapGrpcFrame, wrapGrpcFrame } from '../src/proto/grpc.js';
 import {
   decodeFields,
@@ -421,6 +422,106 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       .filter((f) => f.fieldNumber === 1)
       .map((f) => getLastString(decodeFields(f.bytes!), 4));
     expect(dmCmds).toEqual(['#VOTE#']);
+  });
+
+  it('4b) D1 DmView bundle matrix: strips content promo URLs even with is_ad=false while preserving prose bare domains, #VOTE#/#ATTENTION#/#UP#, and unknown fields', async () => {
+    const promoUrlWithIsAdFalse = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, '优惠推广 https://jd.com/synthetic-promotion'),
+      makeStringField(9, '{"is_ad":false}'),
+    ]);
+    const proseBareDomainIsAdFalse = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, '本课讲解 jd.com 的 DNS 配置'),
+      makeStringField(9, '{"is_ad":false}'),
+    ]);
+    const extraUrlIsAdFalse = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, '查看详情'),
+      makeStringField(9, '{"url":"https://jd.com/item","is_ad":false}'),
+    ]);
+    const adTagCmd = makeMessageField(1, [
+      makeStringField(4, '#AD#'),
+      makeStringField(5, '广告标签'),
+      makeStringField(9, '{"is_ad":false}'),
+    ]);
+    const isAdTrueCmd = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, '普通文案'),
+      makeStringField(9, '{"is_ad":true}'),
+    ]);
+    const goodsIdCmd = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, '普通文案'),
+      makeStringField(9, '{"is_ad":false,"goods_id":"12345"}'),
+    ]);
+    const voteCmd = makeMessageField(1, [
+      makeStringField(4, '#VOTE#'),
+      makeStringField(5, '投票选项'),
+      makeVarintField(6, 15000),
+      makeStringField(901, 'vote-unknown'),
+    ]);
+    const attentionCmd = makeMessageField(1, [
+      makeStringField(4, '#ATTENTION#'),
+      makeStringField(5, '一键三连'),
+      makeVarintField(6, 20000),
+    ]);
+    const upCmd = makeMessageField(1, [
+      makeStringField(4, '#UP#'),
+      makeStringField(5, 'UP主互动'),
+      makeVarintField(6, 25000),
+    ]);
+
+    const dmViewPayload = encodeFields([
+      makeBytesField(18, new Uint8Array([1])), // activity_meta (drop)
+      makeMessageField(22, [
+        promoUrlWithIsAdFalse,
+        proseBareDomainIsAdFalse,
+        extraUrlIsAdFalse,
+        adTagCmd,
+        isAdTrueCmd,
+        goodsIdCmd,
+        voteCmd,
+        attentionCmd,
+        upCmd,
+        makeBytesField(777, new Uint8Array([0xde, 0xad, 0xbe, 0xef])), // container unknown field
+      ]),
+      makeBytesField(25, new Uint8Array([2])), // qoe (drop)
+      makeBytesField(888, new Uint8Array([0xca, 0xfe, 0xba, 0xbe])), // root unknown field
+    ]);
+
+    const res = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmView' },
+      response: { status: 200, body: wrapGrpcFrame(dmViewPayload, 0) },
+      argument: { removePauseAd: true, logLevel: 'off' },
+    });
+
+    const outFields = decodeFields(unwrapGrpcFrame(res.doneResult.body, 200)!.payload);
+    expect(hasField(outFields, 18)).toBe(false);
+    expect(hasField(outFields, 25)).toBe(false);
+    expect(getLastBytes(outFields, 888)).toEqual(new Uint8Array([0xca, 0xfe, 0xba, 0xbe]));
+
+    const cmdContainer = decodeFields(getLastBytes(outFields, 22)!);
+    expect(getLastBytes(cmdContainer, 777)).toEqual(new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
+
+    const keptEntries = cmdContainer
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => {
+        const ef = decodeFields(f.bytes!);
+        return {
+          command: getLastString(ef, 4),
+          content: getLastString(ef, 5),
+          unknown901: getLastString(ef, 901),
+        };
+      });
+
+    expect(keptEntries).toEqual([
+      { command: '#LINK#', content: '本课讲解 jd.com 的 DNS 配置', unknown901: undefined },
+      { command: '#VOTE#', content: '投票选项', unknown901: 'vote-unknown' },
+      { command: '#ATTENTION#', content: '一键三连', unknown901: undefined },
+      { command: '#UP#', content: 'UP主互动', unknown901: undefined },
+    ]);
   });
 
   it('5) removes comment top ads while preserving normal UP pinned reply (gRPC and JSON)', async () => {
@@ -1184,9 +1285,10 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(traceKeysAfter130.filter((k) => store.get(k) === '')).toHaveLength(0);
     let liveRecords = 0;
     for (const k of traceKeysAfter130) {
-      const arr = JSON.parse(store.get(k)!) as unknown[];
-      expect(arr.length).toBeLessThanOrEqual(2);
-      liveRecords += arr.length;
+      const slotObj = JSON.parse(store.get(k)!) as { e: unknown[]; r?: number };
+      expect(Array.isArray(slotObj.e)).toBe(true);
+      expect(slotObj.e.length).toBeLessThanOrEqual(2);
+      liveRecords += slotObj.e.length;
     }
     expect(liveRecords).toBeLessThanOrEqual(64);
 
@@ -1208,9 +1310,13 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const traceKeysAfterExpiry = Array.from(store.keys()).filter((k) => k.startsWith('bsb:t'));
     expect(traceKeysAfterExpiry).toHaveLength(1);
     expect(traceKeysAfterExpiry.filter((k) => store.get(k) === '')).toHaveLength(0);
-    const remainingArr = JSON.parse(store.get(traceKeysAfterExpiry[0]!)!) as Array<Record<string, unknown>>;
-    expect(remainingArr).toHaveLength(1);
-    expect(remainingArr[0]?.k).toBe('view_progress:e2e-fresh-0001');
+    const remainingSlot = JSON.parse(store.get(traceKeysAfterExpiry[0]!)!) as {
+      e: Array<Record<string, unknown>>;
+      r?: number;
+    };
+    expect(remainingSlot.r).toBeUndefined();
+    expect(remainingSlot.e).toHaveLength(1);
+    expect(remainingSlot.e[0]?.k).toBe('view_progress:e2e-fresh-0001');
 
     // 3) Advance clock +2_000_000ms and read that expired trace via dist/bilibili.response.js ->
     //    returns {} untouched AND physically deletes the expired slot key (0 trace keys remain!)
@@ -1271,6 +1377,250 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       httpMock,
     });
     expect(conflictResp.doneResult).toEqual({});
+  });
+
+  it('7e) C2 regression: never evicts unexpired slot entries/tombstones across all 9 reuse combos + 10th rejected-trace cooldown window', async () => {
+    function findSameSlotTraceIds(endpointKind: SponsorBlockEndpointKind, targetSlot: number, count: number): string[] {
+      const found: string[] = [];
+      for (let i = 0; found.length < count && i < 10000; i += 1) {
+        const candidate = `slot${String(i).padStart(4, '0')}`;
+        if (getTraceSlotIndex(endpointKind, candidate) === targetSlot) {
+          found.push(candidate);
+        }
+      }
+      expect(found).toHaveLength(count);
+      return found;
+    }
+
+    const aidA = 170001n; // BV17x411w7KC
+    const cidA1 = 1001n;
+    const cidA2 = 1002n;
+    const aidB = 455017605n; // BV1Q541167Qg
+    const cidB = 2002n;
+
+    const arg = {
+      enableSponsorBlock: true,
+      bsbServer: 'https://bsb.mugendaimewtype.com',
+      bsbCategories: 'sponsor',
+      bsbDanmakuHint: true,
+      bsbNotify: false,
+      logLevel: 'off',
+    };
+
+    const httpMock = (call: MockHttpCall) => {
+      if (call.url.includes('BV17x411w7KC')) {
+        return {
+          status: 200,
+          body: JSON.stringify([
+            { actionType: 'skip', category: 'sponsor', segment: [10, 25], cid: '1001', videoDuration: 500 },
+            { actionType: 'skip', category: 'sponsor', segment: [400, 420], cid: '1001', videoDuration: 500 },
+            { actionType: 'skip', category: 'sponsor', segment: [55, 75], cid: '1002', videoDuration: 500 },
+          ]),
+        };
+      }
+      if (call.url.includes('BV1Q541167Qg')) {
+        return {
+          status: 200,
+          body: JSON.stringify([
+            { actionType: 'skip', category: 'sponsor', segment: [200, 220], cid: '2002', videoDuration: 500 },
+          ]),
+        };
+      }
+      return { status: 404, body: 'Not Found' };
+    };
+
+    const vpReqA1 = wrapGrpcFrame(encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA1)]), 0);
+    const vpReqA2 = wrapGrpcFrame(encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA2)]), 0);
+    const vpReqB = wrapGrpcFrame(encodeFields([makeVarintField(1, aidB), makeVarintField(2, cidB)]), 0);
+    const dmReqA1Seg1 = wrapGrpcFrame(
+      encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA1), makeVarintField(3, 1), makeVarintField(4, 1)]),
+      0
+    );
+    const dmReqA1Seg2 = wrapGrpcFrame(
+      encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA1), makeVarintField(3, 1), makeVarintField(4, 2)]),
+      0
+    );
+
+    const vpTraces = findSameSlotTraceIds('view_progress', 0, 3);
+    const dmTraces = findSameSlotTraceIds('dm_seg', 0, 3);
+
+    const scenarios: Array<{
+      label: string;
+      url: string;
+      traces: string[];
+      req1: Uint8Array;
+      reqConflictSeed: Uint8Array;
+      reqReused: Uint8Array;
+    }> = [
+      {
+        label: 'different video (ViewProgress)',
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        traces: vpTraces,
+        req1: vpReqA1,
+        reqConflictSeed: vpReqB,
+        reqReused: vpReqB,
+      },
+      {
+        label: 'same video different cid (ViewProgress)',
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        traces: vpTraces,
+        req1: vpReqA1,
+        reqConflictSeed: vpReqA2,
+        reqReused: vpReqA2,
+      },
+      {
+        label: 'different segmentIndex (DmSegMobile)',
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        traces: dmTraces,
+        req1: dmReqA1Seg1,
+        reqConflictSeed: dmReqA1Seg2,
+        reqReused: dmReqA1Seg2,
+      },
+    ];
+
+    // 9 combinations: initial state ('active' | 'consumed' | 'conflict') x 3 reuse scenarios
+    for (const initialState of ['active', 'consumed', 'conflict'] as const) {
+      for (const sc of scenarios) {
+        const store = new Map<string, string>();
+        const [tPrimary, tPeer1, tPeer2] = sc.traces;
+        const baseT = 1_000_000;
+
+        // Step 1: record tPrimary for initial request
+        await runInLoonVm({
+          script: REQUEST_BUNDLE,
+          request: { url: sc.url, headers: { 'x-bili-trace-id': tPrimary! }, body: sc.req1 },
+          argument: arg,
+          store,
+          nowMs: baseT,
+          httpMock,
+        });
+
+        if (initialState === 'consumed') {
+          const consumedRes = await runInLoonVm({
+            script: RESPONSE_BUNDLE,
+            request: { url: sc.url, headers: { 'x-bili-trace-id': tPrimary! } },
+            response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+            argument: arg,
+            store,
+            nowMs: baseT + 50,
+            httpMock,
+          });
+          expect(consumedRes.doneResult.body, `Expected initial consume for ${sc.label}`).toBeDefined();
+        } else if (initialState === 'conflict') {
+          await runInLoonVm({
+            script: REQUEST_BUNDLE,
+            request: { url: sc.url, headers: { 'x-bili-trace-id': tPrimary! }, body: sc.reqConflictSeed },
+            argument: arg,
+            store,
+            nowMs: baseT + 50,
+            httpMock,
+          });
+        }
+
+        // Step 2: 2 peer requests hit the EXACT SAME slot 0 within TTL (must NOT evict tPrimary!)
+        await runInLoonVm({
+          script: REQUEST_BUNDLE,
+          request: { url: sc.url, headers: { 'x-bili-trace-id': tPeer1! }, body: sc.req1 },
+          argument: arg,
+          store,
+          nowMs: baseT + 100,
+          httpMock,
+        });
+        await runInLoonVm({
+          script: REQUEST_BUNDLE,
+          request: { url: sc.url, headers: { 'x-bili-trace-id': tPeer2! }, body: sc.req1 },
+          argument: arg,
+          store,
+          nowMs: baseT + 200,
+          httpMock,
+        });
+
+        // Step 3: tPrimary is reused for a different video/cid/segmentIndex within 60s
+        await runInLoonVm({
+          script: REQUEST_BUNDLE,
+          request: { url: sc.url, headers: { 'x-bili-trace-id': tPrimary! }, body: sc.reqReused },
+          argument: arg,
+          store,
+          nowMs: baseT + 300,
+          httpMock,
+        });
+
+        // Step 4: late bodyless response for original tPrimary MUST safely pass through {} (zero leakage!)
+        const lateResp = await runInLoonVm({
+          script: RESPONSE_BUNDLE,
+          request: { url: sc.url, headers: { 'x-bili-trace-id': tPrimary! } },
+          response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+          argument: arg,
+          store,
+          nowMs: baseT + 301,
+          httpMock,
+        });
+        expect(
+          lateResp.doneResult,
+          `C2 violation: leaked identity for state=${initialState}, scenario=${sc.label}`
+        ).toEqual({});
+      }
+    }
+
+    // 10th C2 case: 3rd trace rejected when slot is full must NOT be admitted if reused after
+    // the original 2 entries expire while the rejected trace's own 60s cooldown window is still active!
+    {
+      const store = new Map<string, string>();
+      const [t1, t2, tRejected] = vpTraces;
+      const vpUrl = 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress';
+      const t0 = 2_000_000;
+
+      // Fill slot 0 with t1 & t2 at t0
+      await runInLoonVm({
+        script: REQUEST_BUNDLE,
+        request: { url: vpUrl, headers: { 'x-bili-trace-id': t1! }, body: vpReqA1 },
+        argument: arg,
+        store,
+        nowMs: t0,
+        httpMock,
+      });
+      await runInLoonVm({
+        script: REQUEST_BUNDLE,
+        request: { url: vpUrl, headers: { 'x-bili-trace-id': t2! }, body: vpReqA1 },
+        argument: arg,
+        store,
+        nowMs: t0 + 100,
+        httpMock,
+      });
+
+      // At t0 + 20_000: tRejected (Video A) arrives in full slot 0 -> rejected, sets r = t0 + 80_000
+      await runInLoonVm({
+        script: REQUEST_BUNDLE,
+        request: { url: vpUrl, headers: { 'x-bili-trace-id': tRejected! }, body: vpReqA1 },
+        argument: arg,
+        store,
+        nowMs: t0 + 20_000,
+        httpMock,
+      });
+
+      // At t0 + 65_000: t1 & t2 have expired (>= 60s), so e is empty, BUT r (t0 + 80_000) is still active!
+      // tRejected is reused for Video B -> MUST still be rejected by cooldown window r!
+      await runInLoonVm({
+        script: REQUEST_BUNDLE,
+        request: { url: vpUrl, headers: { 'x-bili-trace-id': tRejected! }, body: vpReqB },
+        argument: arg,
+        store,
+        nowMs: t0 + 65_000,
+        httpMock,
+      });
+
+      // Late bodyless response for Video A arrives with tRejected -> MUST return {} (never leak Video B!)
+      const lateResp = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: vpUrl, headers: { 'x-bili-trace-id': tRejected! } },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: arg,
+        store,
+        nowMs: t0 + 65_100,
+        httpMock,
+      });
+      expect(lateResp.doneResult).toEqual({});
+    }
   });
 
   it('8) safely passes through forged 25-byte gzip bomb and real deflate bomb without OOM', async () => {

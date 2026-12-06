@@ -1234,6 +1234,7 @@
   var MAX_RECORDS_PER_SLOT = 2;
   var TRACE_TTL_MS = 60 * 1e3;
   var TRACE_FUTURE_SKEW_MS = 5 * 1e3;
+  var TRACE_REJECT_MAX_AHEAD_MS = TRACE_TTL_MS + TRACE_FUTURE_SKEW_MS;
   var MIN_TRACE_ID_LEN = 8;
   var MAX_TRACE_ID_LEN = 128;
   var NOTIFY_DEDUP_TTL_MS = 120 * 1e3;
@@ -1338,32 +1339,54 @@
   }
   function parseAndFilterSlot(raw, now) {
     if (raw === null) {
-      return { records: [], hadData: false, dirty: false };
+      return { entries: [], rejectedUntil: void 0, hadData: false, dirty: false };
     }
     if (raw.length === 0) {
-      return { records: [], hadData: true, dirty: true };
+      return { entries: [], rejectedUntil: void 0, hadData: true, dirty: true };
     }
     try {
       const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return { records: [], hadData: true, dirty: true };
-      }
-      const records = [];
-      const seen = /* @__PURE__ */ new Set();
+      let rawEntries;
+      let rawRejectedUntil;
       let dirty = false;
-      for (const item of parsed) {
+      if (Array.isArray(parsed)) {
+        rawEntries = parsed;
+        rawRejectedUntil = void 0;
+        dirty = true;
+      } else if (parsed && typeof parsed === "object" && Array.isArray(parsed.e)) {
+        rawEntries = parsed.e;
+        rawRejectedUntil = parsed.r;
+      } else {
+        return { entries: [], rejectedUntil: void 0, hadData: true, dirty: true };
+      }
+      const entries = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const item of rawEntries) {
         const valid = parseSlotRecordItem(item, now);
         if (!valid || seen.has(valid.k)) {
           dirty = true;
           continue;
         }
         seen.add(valid.k);
-        records.push(valid);
+        entries.push(valid);
       }
-      return { records, hadData: true, dirty };
+      let rejectedUntil;
+      if (typeof rawRejectedUntil === "number" && Number.isFinite(rawRejectedUntil) && rawRejectedUntil > now && rawRejectedUntil <= now + TRACE_REJECT_MAX_AHEAD_MS) {
+        rejectedUntil = rawRejectedUntil;
+      } else if (rawRejectedUntil !== void 0) {
+        dirty = true;
+      }
+      return { entries, rejectedUntil, hadData: true, dirty };
     } catch {
-      return { records: [], hadData: true, dirty: true };
+      return { entries: [], rejectedUntil: void 0, hadData: true, dirty: true };
     }
+  }
+  function writeOrDeleteSlot(slotKey, entries, rejectedUntil) {
+    if (entries.length === 0 && rejectedUntil === void 0) {
+      return storeDelete(slotKey);
+    }
+    const payload = rejectedUntil !== void 0 ? { e: entries, r: rejectedUntil } : { e: entries };
+    return storeWrite(slotKey, JSON.stringify(payload));
   }
   function identitiesEqual(a, b) {
     return a.aid === b.aid && a.bvid === b.bvid && a.cid === b.cid && a.segmentIndex === b.segmentIndex;
@@ -1375,10 +1398,10 @@
       const raw = storeRead(slotKey);
       if (raw === null) continue;
       const parsed = parseAndFilterSlot(raw, now);
-      if (parsed.records.length === 0) {
+      if (parsed.entries.length === 0 && parsed.rejectedUntil === void 0) {
         storeDelete(slotKey);
       } else if (parsed.dirty) {
-        storeWrite(slotKey, JSON.stringify(parsed.records));
+        writeOrDeleteSlot(slotKey, parsed.entries, parsed.rejectedUntil);
       }
     }
   }
@@ -1388,19 +1411,20 @@
     const slotKey = `${TRACE_SLOT_PREFIX}${slotIdx}`;
     sweepExpiredOtherSlots(slotIdx, now);
     const parsed = parseAndFilterSlot(storeRead(slotKey), now);
-    const records = [...parsed.records];
-    const existingIdx = records.findIndex((r) => r.k === compoundKey);
+    const entries = [...parsed.entries];
+    const rejectedUntil = parsed.rejectedUntil;
+    const existingIdx = entries.findIndex((r) => r.k === compoundKey);
     if (existingIdx !== -1) {
-      const existing = records[existingIdx];
+      const existing = entries[existingIdx];
       if (existing.conflict === true || existing.consumed === true || !identitiesEqual(existing, identity)) {
-        records[existingIdx] = { k: compoundKey, conflict: true, ts: now };
-        const ok = storeWrite(slotKey, JSON.stringify(records));
+        entries[existingIdx] = { k: compoundKey, conflict: true, ts: now };
+        const ok = writeOrDeleteSlot(slotKey, entries, rejectedUntil);
         if (!ok) {
           storeDelete(slotKey);
         }
         return;
       }
-      records[existingIdx] = {
+      entries[existingIdx] = {
         k: compoundKey,
         aid: identity.aid,
         bvid: identity.bvid,
@@ -1408,10 +1432,15 @@
         segmentIndex: identity.segmentIndex,
         ts: now
       };
-      storeWrite(slotKey, JSON.stringify(records));
+      writeOrDeleteSlot(slotKey, entries, rejectedUntil);
       return;
     }
-    records.push({
+    if (entries.length >= MAX_RECORDS_PER_SLOT || rejectedUntil !== void 0) {
+      const nextRejectedUntil = Math.max(rejectedUntil ?? 0, now + TRACE_TTL_MS);
+      writeOrDeleteSlot(slotKey, entries, nextRejectedUntil);
+      return;
+    }
+    entries.push({
       k: compoundKey,
       aid: identity.aid,
       bvid: identity.bvid,
@@ -1419,16 +1448,7 @@
       segmentIndex: identity.segmentIndex,
       ts: now
     });
-    while (records.length > MAX_RECORDS_PER_SLOT) {
-      let oldestIdx = 0;
-      for (let i = 1; i < records.length; i += 1) {
-        if (records[i].ts < records[oldestIdx].ts) {
-          oldestIdx = i;
-        }
-      }
-      records.splice(oldestIdx, 1);
-    }
-    storeWrite(slotKey, JSON.stringify(records));
+    writeOrDeleteSlot(slotKey, entries, void 0);
   }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);
