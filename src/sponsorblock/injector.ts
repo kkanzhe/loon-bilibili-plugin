@@ -1,9 +1,9 @@
 import {
   decodeFields,
   encodeFields,
-  getFirstBytes,
-  getFirstString,
-  getFirstVarint,
+  getLastString,
+  getLastVarint,
+  getMergedMessageFields,
   makeMessageField,
   makeStringField,
   makeVarintField,
@@ -54,11 +54,11 @@ export function formatTimestamp(seconds: number): string {
 function decodeVideoPoint(bytes: Uint8Array): VideoPointData | null {
   try {
     const fields = decodeFields(bytes);
-    const type = Number(getFirstVarint(fields, 1) ?? 2n);
-    const from = Number(getFirstVarint(fields, 2) ?? 0n);
-    const to = Number(getFirstVarint(fields, 3) ?? 0n);
-    const content = getFirstString(fields, 4) ?? '';
-    const cover = getFirstString(fields, 5) ?? '';
+    const type = Number(getLastVarint(fields, 1) ?? 2n);
+    const from = Number(getLastVarint(fields, 2) ?? 0n);
+    const to = Number(getLastVarint(fields, 3) ?? 0n);
+    const content = getLastString(fields, 4) ?? '';
+    const cover = getLastString(fields, 5) ?? '';
     const extraFields = fields.filter((f) => f.fieldNumber > 5);
     return { type, from, to, content, cover, extraFields };
   } catch {
@@ -158,14 +158,12 @@ export function injectViewUniteViewProgress(
     return { payload, changed: false };
   }
 
-  // ViewProgressReply: remove field 4 (dm), update field 1 (video_guide) -> field 2 (video_point)
+  // ViewProgressReply: remove field 4 (dm), merge ALL wire instances of field 1 (video_guide)
+  // and field 2 (video_point) so chapters, cards, and unknown fields across split instances survive.
   const rootWithoutDm = removeFields(decodeFields(payload), [4]).fields;
 
-  const videoGuideBytes = getFirstBytes(rootWithoutDm, 1);
-  const videoGuideFields = videoGuideBytes ? decodeFields(videoGuideBytes) : [];
-
-  const videoPointBytes = getFirstBytes(videoGuideFields, 2);
-  const videoPointFields = videoPointBytes ? decodeFields(videoPointBytes) : [];
+  const videoGuideFields = getMergedMessageFields(rootWithoutDm, 1).fields;
+  const videoPointFields = getMergedMessageFields(videoGuideFields, 2).fields;
 
   // Inside video_point: field 1 = repeated VideoPoint points, field 3 = bool point_permanent
   const updatedVideoPoint = replaceVideoPointList(videoPointFields, 1, 3, segments);

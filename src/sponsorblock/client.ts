@@ -14,21 +14,9 @@ export interface SkipSegment {
   uuid?: string;
 }
 
-export interface LatestRequestContext {
-  bvid: string;
-  aid: string;
-  cid: string;
-  segmentIndex?: number;
-  ts: number;
-}
-
-export type LatestContextKind = 'viewprogress' | 'dmseg';
-
 const CACHE_STORE_KEY = 'bsb:cache:v1';
-const LATEST_PREFIX = 'bsb:latest:';
 const MAX_CACHE_ENTRIES = 30;
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const LATEST_TTL_MS = 15 * 1000;
 const BSB_TIMEOUT_MS = 3000;
 
 interface CacheEntry {
@@ -61,7 +49,6 @@ export function normalizeBsbServer(raw: string | undefined | null): string {
     candidate = `https://${candidate}`;
   }
 
-  // Validate syntax without relying exclusively on DOM URL globals
   const parsed = /^(https?):\/\/([^/\s?#]+)(\/[^\s?#]*)?$/i.exec(candidate);
   if (!parsed) {
     return DEFAULT_BSB_SERVER;
@@ -153,7 +140,7 @@ export function parseAndMergeSegments(rawBody: string, requestCid?: string): Ski
 }
 
 function makeCacheKey(server: string, categories: readonly string[], bvid: string, cid: string): string {
-  return `${server}|${categories.join(',')}|${bvid}|${cid || '0'}`;
+  return `${server}|${categories.join(',')}|${bvid}|${cid}`;
 }
 
 function readCacheMap(now: number): CacheMap {
@@ -207,7 +194,6 @@ export function readCachedSegments(
   const map = readCacheMap(now);
   const entry = map[key];
   if (!entry) return null;
-  // Touch LRU timestamp on read
   entry.ts = now;
   writeCacheMap(map);
   return entry.segments;
@@ -226,40 +212,6 @@ export function writeCachedSegments(
   const map = readCacheMap(now);
   map[key] = { segments, ts: now };
   writeCacheMap(map);
-}
-
-export function writeLatestContext(kind: LatestContextKind, ctx: LatestRequestContext): void {
-  storeWrite(`${LATEST_PREFIX}${kind}`, JSON.stringify(ctx));
-}
-
-export function readLatestContext(
-  kind: LatestContextKind,
-  now = Date.now()
-): LatestRequestContext | null {
-  const raw = storeRead(`${LATEST_PREFIX}${kind}`);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<LatestRequestContext>;
-    if (
-      typeof parsed.bvid !== 'string' ||
-      typeof parsed.cid !== 'string' ||
-      typeof parsed.ts !== 'number'
-    ) {
-      return null;
-    }
-    if (now - parsed.ts >= LATEST_TTL_MS) {
-      return null;
-    }
-    return {
-      bvid: parsed.bvid,
-      aid: typeof parsed.aid === 'string' ? parsed.aid : '0',
-      cid: parsed.cid,
-      segmentIndex: typeof parsed.segmentIndex === 'number' ? parsed.segmentIndex : undefined,
-      ts: parsed.ts,
-    };
-  } catch {
-    return null;
-  }
 }
 
 export async function fetchSegmentsForVideo(

@@ -1,3 +1,4 @@
+import { gzipSync } from 'fflate';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -6,9 +7,9 @@ import { unwrapGrpcFrame, wrapGrpcFrame } from '../src/proto/grpc.js';
 import {
   decodeFields,
   encodeFields,
-  getFirstBytes,
-  getFirstString,
-  getFirstVarint,
+  getLastBytes,
+  getLastString,
+  getLastVarint,
   hasField,
   makeBytesField,
   makeMessageField,
@@ -113,6 +114,23 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
   });
 }
 
+function extractViewProgressPoints(body: unknown): Array<{ from: number; to: number; content: string }> {
+  const frame = unwrapGrpcFrame(body, 200)!;
+  const root = decodeFields(frame.payload);
+  const videoGuide = decodeFields(getLastBytes(root, 1)!);
+  const videoPoint = decodeFields(getLastBytes(videoGuide, 2)!);
+  return videoPoint
+    .filter((f) => f.fieldNumber === 1)
+    .map((f) => {
+      const pf = decodeFields(f.bytes!);
+      return {
+        from: Number(getLastVarint(pf, 2)),
+        to: Number(getLastVarint(pf, 3)),
+        content: getLastString(pf, 4) ?? '',
+      };
+    });
+}
+
 describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
   it('matches all target Bilibili URLs with the generated plugin [Script] regexes', () => {
     const lpx = readFileSync(path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'), 'utf8');
@@ -160,7 +178,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
 
     const outBody = doneResult.body as Uint8Array;
     expect(outBody).toBeInstanceOf(Uint8Array);
-    expect(outBody[0]).toBe(1); // gzip flag preserved!
+    expect(outBody[0]).toBe(1);
     const unwrapped = unwrapGrpcFrame(outBody, 200)!;
     const hex = Array.from(unwrapped.payload)
       .map((b) => b.toString(16).padStart(2, '0'))
@@ -268,7 +286,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     });
     const dynOut = unwrapGrpcFrame(dynRes.doneResult.body, 200)!;
     expect(dynOut.compressedFlag).toBe(1);
-    const listFields = decodeFields(getFirstBytes(decodeFields(dynOut.payload), 1)!);
+    const listFields = decodeFields(getLastBytes(decodeFields(dynOut.payload), 1)!);
     expect(listFields).toHaveLength(1);
   });
 
@@ -336,7 +354,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       },
     });
     const pvuViewInfo = decodeFields(
-      getFirstBytes(decodeFields(unwrapGrpcFrame(pvuRes.doneResult.body, 200)!.payload), 9)!
+      getLastBytes(decodeFields(unwrapGrpcFrame(pvuRes.doneResult.body, 200)!.payload), 9)!
     );
     expect(hasField(pvuViewInfo, 2)).toBe(false);
 
@@ -358,7 +376,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const dmFields = decodeFields(unwrapGrpcFrame(dmViewRes.doneResult.body, 200)!.payload);
     expect(hasField(dmFields, 18)).toBe(false);
     expect(hasField(dmFields, 25)).toBe(false);
-    expect(hasField(decodeFields(getFirstBytes(dmFields, 22)!), 1)).toBe(false);
+    expect(hasField(decodeFields(getLastBytes(dmFields, 22)!), 1)).toBe(false);
   });
 
   it('5) removes comment top ads while preserving normal UP pinned reply (gRPC and JSON)', async () => {
@@ -401,7 +419,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(parsed.data.top_replies).toHaveLength(1);
   });
 
-  it('6) runs full SponsorBlock request->response flow with Loon 3000ms timeout, varint VideoPoints, and 6-min Danmaku', async () => {
+  it('6) runs SponsorBlock request->response flow with Loon 3000ms timeout, varint VideoPoints, and 6-min Danmaku', async () => {
     const sharedStore = new Map<string, string>();
     const aid = 114782732553975n; // BV1Yo3sz6EbG
     const cid = 987654321n;
@@ -415,63 +433,70 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       0
     );
 
-    // Step A: bilibili.request.js pre-fetches segments & caches them
+    const loonArgObj = {
+      enableSponsorBlock: true,
+      bsbServer: 'https://bsb.mugendaimewtype.com/',
+      bsbCategories: 'sponsor,selfpromo',
+      bsbDanmakuHint: true,
+      logLevel: 'off',
+    };
+
+    // Step A: bilibili.request.js pre-fetches segments & warms strictly (bvid, cid)-keyed cache
     const reqRun = await runInLoonVm({
       script: REQUEST_BUNDLE,
       request: {
         url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
         body: viewProgressReqBody,
       },
-      argument:
-        '{enableSponsorBlock:true,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,bsbDanmakuHint:true,logLevel:off}',
+      argument: loonArgObj,
       store: sharedStore,
       httpMock: () => ({ status: 200, body: mockSegmentsJson }),
       isLoon: true,
     });
 
-    expect(reqRun.doneResult).toEqual({}); // Never hijacks HTTP/2 request!
+    expect(reqRun.doneResult).toEqual({});
     expect(reqRun.httpCalls).toHaveLength(1);
-    expect(reqRun.httpCalls[0]?.timeout).toBe(3000); // Loon milliseconds!
+    expect(reqRun.httpCalls[0]?.timeout).toBe(3000);
     expect(reqRun.httpCalls[0]?.url).toBe(
       'https://bsb.mugendaimewtype.com/api/skipSegments?videoID=BV1Yo3sz6EbG&categories=%5B%22sponsor%22%2C%22selfpromo%22%5D'
     );
     expect(reqRun.httpCalls[0]?.url).not.toContain('//api/skipSegments');
 
-    // Step B: bilibili.response.js injects VideoPoints from cache (even without $request.body!)
+    // Step B: bilibili.response.js injects VideoPoints from cache using verifiable current $request.body
     const viewProgressResBody = wrapGrpcFrame(
       encodeFields([makeBytesField(4, new Uint8Array([1, 2]))]),
-      1 // gzipped!
+      1
     );
     const respRun = await runInLoonVm({
       script: RESPONSE_BUNDLE,
       request: {
         url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        body: viewProgressReqBody,
       },
       response: { status: 200, body: viewProgressResBody },
-      argument:
-        '{enableSponsorBlock:true,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,bsbDanmakuHint:true,logLevel:off}',
+      argument: loonArgObj,
       store: sharedStore,
       isLoon: true,
     });
 
-    // Zero extra HTTP calls because cache hit!
+    // Zero extra HTTP calls because keyed cache hit!
     expect(respRun.httpCalls).toHaveLength(0);
     const vpOut = unwrapGrpcFrame(respRun.doneResult.body, 200)!;
     expect(vpOut.compressedFlag).toBe(1);
     const vpRoot = decodeFields(vpOut.payload);
     expect(hasField(vpRoot, 4)).toBe(false);
-    const videoPoint = decodeFields(getFirstBytes(decodeFields(getFirstBytes(vpRoot, 1)!), 2)!);
-    expect(getFirstVarint(videoPoint, 3)).toBe(1n);
+    const videoPoint = decodeFields(getLastBytes(decodeFields(getLastBytes(vpRoot, 1)!), 2)!);
+    expect(getLastVarint(videoPoint, 3)).toBe(1n);
     const points = videoPoint.filter((f) => f.fieldNumber === 1);
     expect(points).toHaveLength(2);
     const pt0 = decodeFields(points[0]!.bytes!);
     expect(pt0.find((f) => f.fieldNumber === 1)?.wireType).toBe(WIRE_TYPE_VARINT);
     expect(pt0.find((f) => f.fieldNumber === 2)?.wireType).toBe(WIRE_TYPE_VARINT);
     expect(pt0.find((f) => f.fieldNumber === 3)?.wireType).toBe(WIRE_TYPE_VARINT);
-    expect(getFirstVarint(pt0, 2)).toBe(45n);
-    expect(getFirstVarint(pt0, 3)).toBe(93n);
+    expect(getLastVarint(pt0, 2)).toBe(45n);
+    expect(getLastVarint(pt0, 3)).toBe(93n);
 
-    // Step C: DmSegMobile with direct $request.body for segment_index=1 (0..360s)
+    // Step C: DmSegMobile with verifiable $request.body for segment_index=1 (0..360s)
     const dmSegReqBody = wrapGrpcFrame(
       encodeFields([
         makeVarintField(1, aid),
@@ -488,18 +513,199 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
         body: dmSegReqBody,
       },
       response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
-      argument:
-        '{enableSponsorBlock:true,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,bsbDanmakuHint:true,logLevel:off}',
+      argument: loonArgObj,
       store: sharedStore,
       isLoon: true,
     });
     const dmElems = decodeFields(unwrapGrpcFrame(dmSegRespRun.doneResult.body, 200)!.payload).filter(
       (f) => f.fieldNumber === 1
     );
-    expect(dmElems).toHaveLength(1); // Only 45.4s falls in [0, 360000)
+    expect(dmElems).toHaveLength(1);
     const elemFields = decodeFields(dmElems[0]!.bytes!);
-    expect(getFirstString(elemFields, 10)).toBe('airborne:92200');
-    expect(getFirstVarint(elemFields, 2)).toBe(45400n);
+    expect(getLastString(elemFields, 10)).toBe('airborne:92200');
+    expect(getLastVarint(elemFields, 2)).toBe(45400n);
+  });
+
+  it('7) prevents cross-video and cross-cid SponsorBlock leakage on interleaved/missing-body requests', async () => {
+    const sharedStore = new Map<string, string>();
+    const aidA = 170001n; // BV17x411w7KC
+    const cidA1 = 1001n;
+    const cidA2 = 1002n;
+    const aidB = 455017605n; // BV1Q541167Qg
+    const cidB = 2002n;
+
+    const httpMock = (call: MockHttpCall) => {
+      if (call.url.includes('BV17x411w7KC')) {
+        return {
+          status: 200,
+          body: JSON.stringify([
+            { actionType: 'skip', category: 'sponsor', segment: [10, 20], cid: '1001' },
+            { actionType: 'skip', category: 'sponsor', segment: [55, 75], cid: '1002' },
+          ]),
+        };
+      }
+      if (call.url.includes('BV1Q541167Qg')) {
+        return {
+          status: 200,
+          body: JSON.stringify([
+            { actionType: 'skip', category: 'sponsor', segment: [200, 220], cid: '2002' },
+          ]),
+        };
+      }
+      return { status: 404, body: 'Not Found' };
+    };
+
+    const arg = {
+      enableSponsorBlock: true,
+      bsbServer: 'https://bsb.mugendaimewtype.com',
+      bsbCategories: 'sponsor',
+      bsbDanmakuHint: true,
+      logLevel: 'off',
+    };
+
+    const reqBodyA1 = wrapGrpcFrame(encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA1)]), 0);
+    const reqBodyA2 = wrapGrpcFrame(encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA2)]), 0);
+    const reqBodyB = wrapGrpcFrame(encodeFields([makeVarintField(1, aidB), makeVarintField(2, cidB)]), 0);
+
+    // Interleaved requests: Req A1, then Req B, then Req A2
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress', body: reqBodyA1 },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress', body: reqBodyB },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress', body: reqBodyA2 },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+
+    // CRITICAL REGRESSION: Resp A arrives WITHOUT $request.body (no verifiable identity).
+    // Must degrade safely and return {} — NEVER inject B's [200, 220] or A2's [55, 75]!
+    const respMissingBody = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress' },
+      response: { status: 200, body: wrapGrpcFrame(encodeFields([makeBytesField(4, new Uint8Array([1]))]), 0) },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respMissingBody.doneResult).toEqual({});
+
+    // Resp A1 WITH its own $request.body -> gets ONLY [10, 20]
+    const respA1 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress', body: reqBodyA1 },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(extractViewProgressPoints(respA1.doneResult.body)).toEqual([
+      { from: 10, to: 20, content: '空降助手 · 赞助片段' },
+    ]);
+
+    // Resp A2 (same BV, different cid=1002!) -> gets ONLY [55, 75]
+    const respA2 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress', body: reqBodyA2 },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(extractViewProgressPoints(respA2.doneResult.body)).toEqual([
+      { from: 55, to: 75, content: '空降助手 · 赞助片段' },
+    ]);
+
+    // Resp B -> gets ONLY [200, 220]
+    const respB = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress', body: reqBodyB },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(extractViewProgressPoints(respB.doneResult.body)).toEqual([
+      { from: 200, to: 220, content: '空降助手 · 赞助片段' },
+    ]);
+
+    // Concurrent DmSegMobile: missing request body degrades safely, contradicting oid aborts cleanly
+    const dmMissingBody = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile' },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(dmMissingBody.doneResult).toEqual({});
+
+    const dmReqA1 = wrapGrpcFrame(
+      encodeFields([
+        makeVarintField(1, aidA),
+        makeVarintField(2, cidA1),
+        makeVarintField(3, 1),
+        makeVarintField(4, 1),
+      ]),
+      0
+    );
+    const dmContradictingOidReply = wrapGrpcFrame(
+      encodeFields([makeMessageField(1, [makeVarintField(26, cidB), makeStringField(7, 'from B')])]),
+      0
+    );
+    const dmMismatch = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile', body: dmReqA1 },
+      response: { status: 200, body: dmContradictingOidReply },
+      argument: arg,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(dmMismatch.doneResult).toEqual({});
+  });
+
+  it('8) safely passes through forged 25-byte gzip bomb and real deflate bomb without OOM', async () => {
+    // 25-byte forged 64 MiB ISIZE bomb
+    const emptyGz = new Uint8Array(gzipSync(new Uint8Array(0)));
+    new DataView(emptyGz.buffer).setUint32(emptyGz.length - 4, 64 * 1024 * 1024, true);
+    const forged25 = new Uint8Array(5 + emptyGz.length);
+    forged25[0] = 1;
+    forged25[4] = emptyGz.length;
+    forged25.set(emptyGz, 5);
+
+    const rForged = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/View' },
+      response: { status: 200, body: forged25 },
+    });
+    expect(rForged.doneResult).toEqual({});
+
+    // Real 16 MiB deflate bomb with forged ISIZE=0
+    const bombGz = new Uint8Array(gzipSync(new Uint8Array(16 * 1024 * 1024)));
+    new DataView(bombGz.buffer).setUint32(bombGz.length - 4, 0, true);
+    const bombFrame = new Uint8Array(5 + bombGz.length);
+    bombFrame[0] = 1;
+    new DataView(bombFrame.buffer).setUint32(1, bombGz.length, false);
+    bombFrame.set(bombGz, 5);
+
+    const rBomb = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/View' },
+      response: { status: 200, body: bombFrame },
+    });
+    expect(rBomb.doneResult).toEqual({});
   });
 
   it('passes through cleanly on HTTP 500, 0-byte body, or disabled switch', async () => {

@@ -3,9 +3,10 @@ import {
   decodeUtf8,
   encodeFields,
   filterFields,
-  getFirstBytes,
-  getFirstString,
-  getFirstVarint,
+  getLastBytes,
+  getLastString,
+  getLastVarint,
+  getMergedMessageFields,
   removeFields,
   WIRE_TYPE_BYTES,
 } from '../proto/wire.js';
@@ -27,7 +28,7 @@ export function hasCommercialUrl(text: string | undefined): boolean {
 function isCommercialSubjectTopCardGrpc(cardBytes: Uint8Array): boolean {
   try {
     const cardFields = decodeFields(cardBytes);
-    const typeVal = getFirstVarint(cardFields, 1);
+    const typeVal = getLastVarint(cardFields, 1);
     return typeVal !== undefined && DROP_SUBJECT_TOP_CARD_TYPES.has(typeVal);
   } catch {
     return false;
@@ -38,20 +39,19 @@ function isCommercialUrlMapEntryGrpc(entryBytes: Uint8Array): boolean {
   try {
     const entryFields = decodeFields(entryBytes);
     // map<string, Url>: field 1 = key (url string), field 2 = value (Url message)
-    const key = getFirstString(entryFields, 1);
+    const key = getLastString(entryFields, 1);
     if (hasCommercialUrl(key)) {
       return true;
     }
-    const urlMsgBytes = getFirstBytes(entryFields, 2);
-    if (urlMsgBytes && urlMsgBytes.length > 0) {
-      const urlFields = decodeFields(urlMsgBytes);
+    const urlMsg = getMergedMessageFields(entryFields, 2);
+    if (urlMsg.found && urlMsg.fields.length > 0) {
       // Url field 6: app_package_name (non-empty indicates app-install ad)
-      const appPkg = getFirstBytes(urlFields, 6);
+      const appPkg = getLastBytes(urlMsg.fields, 6);
       if (appPkg && appPkg.length > 0) {
         return true;
       }
       // Also check any string fields inside Url for commercial jump URLs
-      for (const f of urlFields) {
+      for (const f of urlMsg.fields) {
         if (f.wireType === WIRE_TYPE_BYTES && f.bytes && f.bytes.length > 0) {
           const decoded = decodeUtf8(f.bytes);
           if (hasCommercialUrl(decoded)) {
@@ -69,19 +69,18 @@ function isCommercialUrlMapEntryGrpc(entryBytes: Uint8Array): boolean {
 function isCommercialTopReplyGrpc(replyBytes: Uint8Array): boolean {
   try {
     const replyFields = decodeFields(replyBytes);
-    // ReplyInfo field 12: content
-    const contentBytes = getFirstBytes(replyFields, 12);
-    if (!contentBytes || contentBytes.length === 0) {
+    // ReplyInfo field 12: content (merge all split wire instances)
+    const content = getMergedMessageFields(replyFields, 12);
+    if (!content.found || content.fields.length === 0) {
       return false;
     }
-    const contentFields = decodeFields(contentBytes);
-    // Content field 1: message
-    const message = getFirstString(contentFields, 1);
+    // Content field 1: message (last-one-wins)
+    const message = getLastString(content.fields, 1);
     if (hasCommercialUrl(message)) {
       return true;
     }
     // Content field 5: repeated map entry urls
-    for (const f of contentFields) {
+    for (const f of content.fields) {
       if (f.fieldNumber === 5 && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
         if (isCommercialUrlMapEntryGrpc(f.bytes)) {
           return true;

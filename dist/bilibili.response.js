@@ -1000,13 +1000,46 @@
       ;
     return st + (flg & 2);
   };
-  var gzl = function(d) {
-    var l = d.length;
-    return (d[l - 4] | d[l - 3] << 8 | d[l - 2] << 16 | d[l - 1] << 24) >>> 0;
-  };
   var gzhl = function(o) {
     return 10 + (o.filename ? o.filename.length + 1 : 0);
   };
+  var Inflate = /* @__PURE__ */ (function() {
+    function Inflate2(opts, cb) {
+      if (typeof opts == "function")
+        cb = opts, opts = {};
+      this.ondata = cb;
+      var dict = opts && opts.dictionary && opts.dictionary.subarray(-32768);
+      this.s = { i: 0, b: dict ? dict.length : 0 };
+      this.o = new u8(32768);
+      this.p = new u8(0);
+      if (dict)
+        this.o.set(dict);
+    }
+    Inflate2.prototype.e = function(c) {
+      if (!this.ondata)
+        err(5);
+      if (this.d)
+        err(4);
+      if (!this.p.length)
+        this.p = c;
+      else if (c.length) {
+        var n = new u8(this.p.length + c.length);
+        n.set(this.p), n.set(c, this.p.length), this.p = n;
+      }
+    };
+    Inflate2.prototype.c = function(final) {
+      this.s.i = +(this.d = final || false);
+      var bts = this.s.b;
+      var dt = inflt(this.p, this.s, this.o);
+      this.ondata(slc(dt, bts, this.s.b), this.d);
+      this.o = slc(dt, this.s.b - 32768), this.s.b = this.o.length;
+      this.p = slc(this.p, this.s.p / 8 | 0), this.s.p &= 7;
+    };
+    Inflate2.prototype.push = function(chunk, final) {
+      this.e(chunk), this.c(final);
+    };
+    return Inflate2;
+  })();
   function gzipSync(data, opts) {
     if (!opts)
       opts = {};
@@ -1015,12 +1048,38 @@
     var d = dopt(data, opts, gzhl(opts), 8), s = d.length;
     return gzh(d, opts), wbytes(d, s - 8, c.d()), wbytes(d, s - 4, l), d;
   }
-  function gunzipSync(data, opts) {
-    var st = gzs(data);
-    if (st + 8 > data.length)
-      err(6, "invalid gzip data");
-    return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(gzl(data)), opts && opts.dictionary);
-  }
+  var Gunzip = /* @__PURE__ */ (function() {
+    function Gunzip2(opts, cb) {
+      this.v = 1;
+      this.r = 0;
+      Inflate.call(this, opts, cb);
+    }
+    Gunzip2.prototype.push = function(chunk, final) {
+      Inflate.prototype.e.call(this, chunk);
+      this.r += chunk.length;
+      if (this.v) {
+        var p = this.p.subarray(this.v - 1);
+        var s = p.length > 3 ? gzs(p) : 4;
+        if (s > p.length) {
+          if (!final)
+            return;
+        } else if (this.v > 1 && this.onmember) {
+          this.onmember(this.r - p.length);
+        }
+        this.p = p.subarray(s), this.v = 0;
+      }
+      Inflate.prototype.c.call(this, 0);
+      if (this.s.f && !this.s.l) {
+        this.v = shft(this.s.p) + 9;
+        this.s = { i: 0 };
+        this.o = new u8(0);
+        this.push(new u8(0), final);
+      } else if (final) {
+        Inflate.prototype.c.call(this, final);
+      }
+    };
+    return Gunzip2;
+  })();
   var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
   var tds = 0;
   try {
@@ -1030,19 +1089,79 @@
   }
 
   // src/proto/grpc.ts
-  function unwrapGrpcFrame(body, httpStatus) {
+  var MAX_GRPC_FRAME_BYTES = 4 * 1024 * 1024;
+  var MAX_GRPC_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
+  var GZIP_MIN_BYTES = 18;
+  var GZIP_STREAM_CHUNK_BYTES = 256;
+  function readGzipIsize(rawPayload) {
+    const n = rawPayload.length;
+    return (rawPayload[n - 4] | rawPayload[n - 3] << 8 | rawPayload[n - 2] << 16 | rawPayload[n - 1] << 24) >>> 0;
+  }
+  function boundedGunzip(rawPayload, maxDecompressedBytes) {
+    if (rawPayload.length < GZIP_MIN_BYTES) {
+      return null;
+    }
+    if (rawPayload[0] !== 31 || rawPayload[1] !== 139 || rawPayload[2] !== 8) {
+      return null;
+    }
+    const expectedIsize = readGzipIsize(rawPayload);
+    if (expectedIsize > maxDecompressedBytes) {
+      return null;
+    }
+    const chunks = [];
+    let totalBytes = 0;
+    let limitExceeded = false;
+    let ended = false;
+    const gunzip = new Gunzip((chunk, final) => {
+      if (chunk.length > 0) {
+        totalBytes += chunk.length;
+        if (totalBytes > maxDecompressedBytes) {
+          limitExceeded = true;
+          throw new Error("GRPC_DECOMPRESS_LIMIT_EXCEEDED");
+        }
+        chunks.push(chunk.slice());
+      }
+      if (final) {
+        ended = true;
+      }
+    });
+    try {
+      for (let offset = 0; offset < rawPayload.length; offset += GZIP_STREAM_CHUNK_BYTES) {
+        const end = Math.min(offset + GZIP_STREAM_CHUNK_BYTES, rawPayload.length);
+        gunzip.push(rawPayload.subarray(offset, end), end === rawPayload.length);
+        if (limitExceeded) {
+          return null;
+        }
+      }
+    } catch {
+      return null;
+    }
+    if (limitExceeded || !ended || totalBytes >>> 0 !== expectedIsize) {
+      return null;
+    }
+    const out = new Uint8Array(totalBytes);
+    let pos = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, pos);
+      pos += chunk.length;
+    }
+    return out;
+  }
+  function unwrapGrpcFrame(body, httpStatus, options = {}) {
     if (typeof httpStatus === "number" && httpStatus !== 200) {
       return null;
     }
     if (!(body instanceof Uint8Array) || body.length < 5) {
       return null;
     }
+    const maxFrameBytes = options.maxFrameBytes ?? MAX_GRPC_FRAME_BYTES;
+    const maxDecompressedBytes = options.maxDecompressedBytes ?? MAX_GRPC_DECOMPRESSED_BYTES;
     const flag = body[0];
     if (flag !== 0 && flag !== 1) {
       return null;
     }
     const frameLen = (body[1] << 24 >>> 0) + (body[2] << 16) + (body[3] << 8) + body[4] >>> 0;
-    if (5 + frameLen > body.length) {
+    if (frameLen > maxFrameBytes || 5 + frameLen > body.length) {
       return null;
     }
     const rawPayload = body.subarray(5, 5 + frameLen);
@@ -1052,9 +1171,16 @@
       if (rawPayload.length === 0) {
         payload = new Uint8Array(0);
       } else {
-        payload = gunzipSync(rawPayload);
+        const decompressed = boundedGunzip(rawPayload, maxDecompressedBytes);
+        if (!decompressed) {
+          return null;
+        }
+        payload = decompressed;
       }
     } else {
+      if (frameLen > maxDecompressedBytes) {
+        return null;
+      }
       payload = rawPayload;
     }
     return {
@@ -1315,17 +1441,45 @@
   function hasField(fields, fieldNumber) {
     return fields.some((f) => f.fieldNumber === fieldNumber);
   }
-  function getFirstVarint(fields, fieldNumber) {
-    const f = fields.find((item) => item.fieldNumber === fieldNumber && item.wireType === WIRE_TYPE_VARINT);
-    return f?.varint;
+  function hasNonEmptyMessageField(fields, fieldNumber) {
+    return fields.some(
+      (f) => f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES && Boolean(f.bytes && f.bytes.length > 0)
+    );
   }
-  function getFirstBytes(fields, fieldNumber) {
-    const f = fields.find((item) => item.fieldNumber === fieldNumber && item.wireType === WIRE_TYPE_BYTES);
-    return f?.bytes;
+  function getLastVarint(fields, fieldNumber) {
+    for (let i = fields.length - 1; i >= 0; i -= 1) {
+      const f = fields[i];
+      if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_VARINT) {
+        return f.varint;
+      }
+    }
+    return void 0;
   }
-  function getFirstString(fields, fieldNumber) {
-    const bytes = getFirstBytes(fields, fieldNumber);
+  function getLastBytes(fields, fieldNumber) {
+    for (let i = fields.length - 1; i >= 0; i -= 1) {
+      const f = fields[i];
+      if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES) {
+        return f.bytes;
+      }
+    }
+    return void 0;
+  }
+  function getLastString(fields, fieldNumber) {
+    const bytes = getLastBytes(fields, fieldNumber);
     return bytes ? decodeUtf8(bytes) : void 0;
+  }
+  function getMergedMessageFields(fields, fieldNumber) {
+    const merged = [];
+    let instanceCount = 0;
+    for (const field of fields) {
+      if (field.fieldNumber === fieldNumber && field.wireType === WIRE_TYPE_BYTES && field.bytes) {
+        instanceCount += 1;
+        if (field.bytes.length > 0) {
+          merged.push(...decodeFields(field.bytes));
+        }
+      }
+    }
+    return { found: instanceCount > 0, fields: merged, instanceCount };
   }
   function removeFields(fields, fieldNumbers) {
     const set = fieldNumbers instanceof Set ? fieldNumbers : new Set(fieldNumbers);
@@ -1411,7 +1565,7 @@
   function isCommercialSubjectTopCardGrpc(cardBytes) {
     try {
       const cardFields = decodeFields(cardBytes);
-      const typeVal = getFirstVarint(cardFields, 1);
+      const typeVal = getLastVarint(cardFields, 1);
       return typeVal !== void 0 && DROP_SUBJECT_TOP_CARD_TYPES.has(typeVal);
     } catch {
       return false;
@@ -1420,18 +1574,17 @@
   function isCommercialUrlMapEntryGrpc(entryBytes) {
     try {
       const entryFields = decodeFields(entryBytes);
-      const key = getFirstString(entryFields, 1);
+      const key = getLastString(entryFields, 1);
       if (hasCommercialUrl(key)) {
         return true;
       }
-      const urlMsgBytes = getFirstBytes(entryFields, 2);
-      if (urlMsgBytes && urlMsgBytes.length > 0) {
-        const urlFields = decodeFields(urlMsgBytes);
-        const appPkg = getFirstBytes(urlFields, 6);
+      const urlMsg = getMergedMessageFields(entryFields, 2);
+      if (urlMsg.found && urlMsg.fields.length > 0) {
+        const appPkg = getLastBytes(urlMsg.fields, 6);
         if (appPkg && appPkg.length > 0) {
           return true;
         }
-        for (const f of urlFields) {
+        for (const f of urlMsg.fields) {
           if (f.wireType === WIRE_TYPE_BYTES && f.bytes && f.bytes.length > 0) {
             const decoded = decodeUtf8(f.bytes);
             if (hasCommercialUrl(decoded)) {
@@ -1448,16 +1601,15 @@
   function isCommercialTopReplyGrpc(replyBytes) {
     try {
       const replyFields = decodeFields(replyBytes);
-      const contentBytes = getFirstBytes(replyFields, 12);
-      if (!contentBytes || contentBytes.length === 0) {
+      const content = getMergedMessageFields(replyFields, 12);
+      if (!content.found || content.fields.length === 0) {
         return false;
       }
-      const contentFields = decodeFields(contentBytes);
-      const message = getFirstString(contentFields, 1);
+      const message = getLastString(content.fields, 1);
       if (hasCommercialUrl(message)) {
         return true;
       }
-      for (const f of contentFields) {
+      for (const f of content.fields) {
         if (f.fieldNumber === 5 && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
           if (isCommercialUrlMapEntryGrpc(f.bytes)) {
             return true;
@@ -1504,16 +1656,11 @@
       if (hasField(cardFields, 11)) {
         return true;
       }
-      const smallCoverV5 = getFirstBytes(cardFields, 1);
-      if (smallCoverV5 && smallCoverV5.length > 0) {
-        const coverFields = decodeFields(smallCoverV5);
-        const baseBytes = getFirstBytes(coverFields, 1);
-        if (baseBytes && baseBytes.length > 0) {
-          const baseFields = decodeFields(baseBytes);
-          const adInfo = getFirstBytes(baseFields, 12);
-          if (adInfo && adInfo.length > 0) {
-            return true;
-          }
+      const cover = getMergedMessageFields(cardFields, 1);
+      if (cover.found && cover.fields.length > 0) {
+        const base = getMergedMessageFields(cover.fields, 1);
+        if (base.found && hasNonEmptyMessageField(base.fields, 12)) {
+          return true;
         }
       }
       return false;
@@ -1535,7 +1682,7 @@
   function isDynamicAdItem(itemBytes) {
     try {
       const itemFields = decodeFields(itemBytes);
-      return getFirstVarint(itemFields, 1) === DYNAMIC_TYPE_AD;
+      return getLastVarint(itemFields, 1) === DYNAMIC_TYPE_AD;
     } catch {
       return false;
     }
@@ -1564,24 +1711,23 @@
     return new Uint8Array(0);
   }
   function shouldDropRelateCard(cardFields) {
-    const cardType = getFirstVarint(cardFields, 1);
+    const cardType = getLastVarint(cardFields, 1);
     if (cardType !== void 0 && VIEWUNITE_DROP_RELATE_CARD_TYPES.has(cardType)) {
       return true;
     }
-    const cmStock = getFirstBytes(cardFields, 11);
+    const cmStock = getLastBytes(cardFields, 11);
     if (cmStock && cmStock.length > 0) {
       return true;
     }
-    const basicInfoBytes = getFirstBytes(cardFields, 12);
-    if (basicInfoBytes && basicInfoBytes.length > 0) {
-      try {
-        const basicInfoFields = decodeFields(basicInfoBytes);
-        const uniqueId = getFirstBytes(basicInfoFields, 6);
+    try {
+      const basicInfo = getMergedMessageFields(cardFields, 12);
+      if (basicInfo.found) {
+        const uniqueId = getLastBytes(basicInfo.fields, 6);
         if (uniqueId && uniqueId.length > 0) {
           return true;
         }
-      } catch {
       }
+    } catch {
     }
     return false;
   }
@@ -1593,7 +1739,7 @@
     }
   }
   function transformViewUniteModule(moduleFields) {
-    const moduleType = getFirstVarint(moduleFields, 1);
+    const moduleType = getLastVarint(moduleFields, 1);
     if (moduleType !== void 0 && VIEWUNITE_DROP_MODULE_TYPES.has(moduleType)) {
       return null;
     }
@@ -1647,7 +1793,7 @@
       changed = true;
     }
     const listRes = mapNestedMessageFields(fields, 2, (itemFields) => {
-      const typeVal = getFirstVarint(itemFields, 1);
+      const typeVal = getLastVarint(itemFields, 1);
       if (typeVal !== void 0 && (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) || typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND)) {
         return transformViewUniteModule(itemFields);
       }
@@ -1676,8 +1822,7 @@
   function isLegacyAdRelate(relateBytes) {
     try {
       const relateFields = decodeFields(relateBytes);
-      const cm = getFirstBytes(relateFields, 28);
-      return Boolean(cm && cm.length > 0);
+      return hasNonEmptyMessageField(relateFields, 28);
     } catch {
       return false;
     }
@@ -1776,10 +1921,8 @@
 
   // src/sponsorblock/client.ts
   var CACHE_STORE_KEY = "bsb:cache:v1";
-  var LATEST_PREFIX = "bsb:latest:";
   var MAX_CACHE_ENTRIES = 30;
   var CACHE_TTL_MS = 10 * 60 * 1e3;
-  var LATEST_TTL_MS = 15 * 1e3;
   var BSB_TIMEOUT_MS = 3e3;
   function normalizeBsbServer(raw) {
     if (typeof raw !== "string") {
@@ -1872,7 +2015,7 @@
     return merged;
   }
   function makeCacheKey(server, categories, bvid, cid) {
-    return `${server}|${categories.join(",")}|${bvid}|${cid || "0"}`;
+    return `${server}|${categories.join(",")}|${bvid}|${cid}`;
   }
   function readCacheMap(now) {
     const raw = storeRead(CACHE_STORE_KEY);
@@ -1921,28 +2064,6 @@
     const map = readCacheMap(now);
     map[key] = { segments, ts: now };
     writeCacheMap(map);
-  }
-  function readLatestContext(kind, now = Date.now()) {
-    const raw = storeRead(`${LATEST_PREFIX}${kind}`);
-    if (!raw) return null;
-    try {
-      const parsed = JSON.parse(raw);
-      if (typeof parsed.bvid !== "string" || typeof parsed.cid !== "string" || typeof parsed.ts !== "number") {
-        return null;
-      }
-      if (now - parsed.ts >= LATEST_TTL_MS) {
-        return null;
-      }
-      return {
-        bvid: parsed.bvid,
-        aid: typeof parsed.aid === "string" ? parsed.aid : "0",
-        cid: parsed.cid,
-        segmentIndex: typeof parsed.segmentIndex === "number" ? parsed.segmentIndex : void 0,
-        ts: parsed.ts
-      };
-    } catch {
-      return null;
-    }
   }
   async function fetchSegmentsForVideo(config, bvid, cid, logger, now = Date.now()) {
     const cached = readCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, now);
@@ -2001,11 +2122,11 @@
   function decodeVideoPoint(bytes) {
     try {
       const fields = decodeFields(bytes);
-      const type = Number(getFirstVarint(fields, 1) ?? 2n);
-      const from = Number(getFirstVarint(fields, 2) ?? 0n);
-      const to = Number(getFirstVarint(fields, 3) ?? 0n);
-      const content = getFirstString(fields, 4) ?? "";
-      const cover = getFirstString(fields, 5) ?? "";
+      const type = Number(getLastVarint(fields, 1) ?? 2n);
+      const from = Number(getLastVarint(fields, 2) ?? 0n);
+      const to = Number(getLastVarint(fields, 3) ?? 0n);
+      const content = getLastString(fields, 4) ?? "";
+      const cover = getLastString(fields, 5) ?? "";
       const extraFields = fields.filter((f) => f.fieldNumber > 5);
       return { type, from, to, content, cover, extraFields };
     } catch {
@@ -2085,10 +2206,8 @@
       return { payload, changed: false };
     }
     const rootWithoutDm = removeFields(decodeFields(payload), [4]).fields;
-    const videoGuideBytes = getFirstBytes(rootWithoutDm, 1);
-    const videoGuideFields = videoGuideBytes ? decodeFields(videoGuideBytes) : [];
-    const videoPointBytes = getFirstBytes(videoGuideFields, 2);
-    const videoPointFields = videoPointBytes ? decodeFields(videoPointBytes) : [];
+    const videoGuideFields = getMergedMessageFields(rootWithoutDm, 1).fields;
+    const videoPointFields = getMergedMessageFields(videoGuideFields, 2).fields;
     const updatedVideoPoint = replaceVideoPointList(videoPointFields, 1, 3, segments);
     const updatedVideoGuide = setOrReplaceField(
       videoGuideFields,
@@ -2164,14 +2283,54 @@
   }
 
   // src/handlers/sponsorblock.ts
+  var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
+  function parsePositiveBigInt(value) {
+    if (!value || !/^\d+$/.test(value.trim())) return null;
+    try {
+      const parsed = BigInt(value.trim());
+      return parsed > 0n ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  function parseQueryParams(url) {
+    const out = {};
+    const qIdx = url.indexOf("?");
+    if (qIdx === -1) return out;
+    const hashIdx = url.indexOf("#", qIdx);
+    const query = hashIdx === -1 ? url.slice(qIdx + 1) : url.slice(qIdx + 1, hashIdx);
+    for (const pair of query.split("&")) {
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx <= 0) continue;
+      let key = pair.slice(0, eqIdx);
+      let val = pair.slice(eqIdx + 1);
+      try {
+        key = decodeURIComponent(key);
+        val = decodeURIComponent(val);
+      } catch {
+      }
+      out[key.toLowerCase()] = val;
+    }
+    return out;
+  }
+  function getHeaderCaseInsensitive(headers, name) {
+    if (!headers) return void 0;
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target && typeof v === "string" && v.trim()) {
+        return v.trim();
+      }
+    }
+    return void 0;
+  }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);
     if (!frame || frame.payload.length === 0) return null;
     try {
       const fields = decodeFields(frame.payload);
-      const aid = getFirstVarint(fields, 1);
-      const cid = getFirstVarint(fields, 2) ?? 0n;
-      if (!aid || aid <= 0n) return null;
+      const aid = getLastVarint(fields, 1);
+      const cid = getLastVarint(fields, 2);
+      if (!aid || aid <= 0n || !cid || cid <= 0n) return null;
       return { aid, cid };
     } catch {
       return null;
@@ -2182,18 +2341,73 @@
     if (!frame || frame.payload.length === 0) return null;
     try {
       const fields = decodeFields(frame.payload);
-      const pid = getFirstVarint(fields, 1);
-      const oid = getFirstVarint(fields, 2) ?? 0n;
-      const dmType = getFirstVarint(fields, 3);
-      const segIdx = getFirstVarint(fields, 4) ?? 1n;
-      if (dmType !== 1n || !pid || pid <= 0n) return null;
+      const pid = getLastVarint(fields, 1);
+      const oid = getLastVarint(fields, 2);
+      const dmType = getLastVarint(fields, 3);
+      const segIdx = getLastVarint(fields, 4) ?? 1n;
+      if (dmType !== 1n || !pid || pid <= 0n || !oid || oid <= 0n) return null;
       const segmentIndex = segIdx >= 1n ? Number(segIdx) : 1;
       return { aid: pid, cid: oid, segmentIndex };
     } catch {
       return null;
     }
   }
-  async function handleSponsorBlockResponse(url, reqBody, resPayload, config, logger) {
+  function resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg) {
+    const query = parseQueryParams(url);
+    if (isDmSeg && query.type !== void 0 && query.type !== "1") {
+      return null;
+    }
+    const rawBvid = query.bvid ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-bvid");
+    const rawAid = (isDmSeg ? query.pid : void 0) ?? query.aid ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-aid");
+    const rawCid = (isDmSeg ? query.oid : void 0) ?? query.cid ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-cid");
+    const rawSegIdx = query.segment_index ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-segment-index");
+    const cidBigInt = parsePositiveBigInt(rawCid);
+    if (!cidBigInt) {
+      return null;
+    }
+    let bvid = null;
+    if (rawBvid && BVID_REGEX.test(rawBvid.trim())) {
+      bvid = rawBvid.trim();
+    } else {
+      const aidBigInt = parsePositiveBigInt(rawAid);
+      if (aidBigInt) {
+        try {
+          bvid = aidToBvid(aidBigInt);
+        } catch {
+          bvid = null;
+        }
+      }
+    }
+    if (!bvid) {
+      return null;
+    }
+    const parsedSeg = parsePositiveBigInt(rawSegIdx);
+    const segmentIndex = parsedSeg ? Number(parsedSeg) : 1;
+    return {
+      bvid,
+      cid: cidBigInt.toString(),
+      segmentIndex
+    };
+  }
+  function dmSegPayloadMatchesCid(resPayload, expectedCid) {
+    if (resPayload.length === 0) return true;
+    try {
+      const fields = decodeFields(resPayload);
+      for (const f of fields) {
+        if (f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES && f.bytes && f.bytes.length > 0) {
+          const elemFields = decodeFields(f.bytes);
+          const elemOid = getLastVarint(elemFields, 26);
+          if (elemOid !== void 0 && elemOid > 0n) {
+            return elemOid.toString() === expectedCid;
+          }
+        }
+      }
+    } catch {
+      return true;
+    }
+    return true;
+  }
+  async function handleSponsorBlockResponse(url, reqBody, resPayload, config, logger, reqHeaders) {
     if (!config.enableSponsorBlock) {
       return { payload: resPayload, changed: false };
     }
@@ -2206,51 +2420,48 @@
     if (isDmSeg && !config.bsbDanmakuHint) {
       return { payload: resPayload, changed: false };
     }
-    let bvid = null;
-    let cid = "0";
-    let segmentIndex = 1;
+    let identity = null;
     if (isDmSeg) {
       const direct = decodeDmSegMobileReq(reqBody);
       if (direct) {
         try {
-          bvid = aidToBvid(direct.aid);
-          cid = direct.cid.toString();
-          segmentIndex = direct.segmentIndex;
+          identity = {
+            bvid: aidToBvid(direct.aid),
+            cid: direct.cid.toString(),
+            segmentIndex: direct.segmentIndex
+          };
         } catch {
-          bvid = null;
-        }
-      }
-      if (!bvid) {
-        const latest = readLatestContext("dmseg");
-        if (latest) {
-          bvid = latest.bvid;
-          cid = latest.cid;
-          segmentIndex = latest.segmentIndex ?? 1;
+          identity = null;
         }
       }
     } else {
       const direct = decodeViewProgressReq(reqBody);
       if (direct) {
         try {
-          bvid = aidToBvid(direct.aid);
-          cid = direct.cid.toString();
+          identity = {
+            bvid: aidToBvid(direct.aid),
+            cid: direct.cid.toString(),
+            segmentIndex: 1
+          };
         } catch {
-          bvid = null;
-        }
-      }
-      if (!bvid) {
-        const latest = readLatestContext("viewprogress");
-        if (latest) {
-          bvid = latest.bvid;
-          cid = latest.cid;
+          identity = null;
         }
       }
     }
-    if (!bvid) {
-      logger.debug(`SponsorBlock skipped (no bvid context) for ${url}`);
+    if (!identity) {
+      identity = resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg);
+    }
+    if (!identity) {
+      logger.debug(`SponsorBlock skipped (no verifiable current-request bvid/cid) for ${url}`);
       return { payload: resPayload, changed: false };
     }
-    const segments = await fetchSegmentsForVideo(config, bvid, cid, logger);
+    if (isDmSeg && !dmSegPayloadMatchesCid(resPayload, identity.cid)) {
+      logger.warn(
+        `SponsorBlock aborted for DmSegMobile: response danmaku oid contradicts cid=${identity.cid}`
+      );
+      return { payload: resPayload, changed: false };
+    }
+    const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
     if (segments.length === 0) {
       return { payload: resPayload, changed: false };
     }
@@ -2260,7 +2471,7 @@
     if (isLegacyView) {
       return injectLegacyViewProgress(resPayload, segments);
     }
-    return injectDmSegMobile(resPayload, segments, segmentIndex, cid);
+    return injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
   }
 
   // src/handlers/teenager.ts
@@ -2465,7 +2676,14 @@
         return;
       }
       if (url.includes("/bilibili.app.viewunite.v1.View/ViewProgress") || url.includes("/bilibili.app.view.v1.View/ViewProgress") || url.includes("/bilibili.community.service.dm.v1.DM/DmSegMobile")) {
-        const res = await handleSponsorBlockResponse(url, $request?.body, frame.payload, config, logger);
+        const res = await handleSponsorBlockResponse(
+          url,
+          $request?.body,
+          frame.payload,
+          config,
+          logger,
+          $request?.headers
+        );
         if (res.changed) {
           logger.info(`Injected SponsorBlock data for ${url}`);
           safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });

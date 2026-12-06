@@ -3,9 +3,9 @@ import { DEFAULT_BSB_SERVER, parseArguments } from '../src/loon/runtime.js';
 import {
   decodeFields,
   encodeFields,
-  getFirstBytes,
-  getFirstString,
-  getFirstVarint,
+  getLastBytes,
+  getLastString,
+  getLastVarint,
   hasField,
   makeBytesField,
   makeMessageField,
@@ -30,7 +30,9 @@ import {
   handleViewUniteViewGrpc,
 } from '../src/handlers/player.js';
 import { handleSplashJson } from '../src/handlers/splash.js';
+import { decodeDmSegMobileReq, decodeViewProgressReq } from '../src/handlers/sponsorblock.js';
 import { buildTeenagerModeStatusPayload, handleTeenagerJson } from '../src/handlers/teenager.js';
+import { wrapGrpcFrame } from '../src/proto/grpc.js';
 import {
   buildSkipSegmentsUrl,
   normalizeBsbServer,
@@ -49,11 +51,25 @@ function toHex(bytes: Uint8Array): string {
 }
 
 describe('Runtime argument parsing & SponsorBlock URL normalization', () => {
-  it('parses Loon 3.5.1 object, brace string with commas, classic query string, and undefined', () => {
+  it('parses Loon argument={...} object injection, brace string, classic .plugin query string, and undefined', () => {
     const defaults = parseArguments(undefined);
     expect(defaults.removeSplashAd).toBe(true);
     expect(defaults.bsbServer).toBe(DEFAULT_BSB_SERVER);
     expect(defaults.bsbCategories).toEqual(['sponsor']);
+
+    // Loon runtime object injected by argument={enableSponsorBlock,bsbServer,bsbCategories,bsbDanmakuHint,logLevel}
+    const fromLoonObject = parseArguments({
+      enableSponsorBlock: true,
+      bsbServer: 'https://bsb.mugendaimewtype.com',
+      bsbCategories: 'sponsor,selfpromo,intro',
+      bsbDanmakuHint: false,
+      logLevel: 'debug',
+    });
+    expect(fromLoonObject.enableSponsorBlock).toBe(true);
+    expect(fromLoonObject.bsbServer).toBe('https://bsb.mugendaimewtype.com');
+    expect(fromLoonObject.bsbCategories).toEqual(['sponsor', 'selfpromo', 'intro']);
+    expect(fromLoonObject.bsbDanmakuHint).toBe(false);
+    expect(fromLoonObject.logLevel).toBe('debug');
 
     const fromObj = parseArguments({
       removeSplashAd: false,
@@ -238,9 +254,9 @@ describe('Feed ad handlers (JSON & gRPC)', () => {
     const dynPayload = encodeFields([makeMessageField(1, [normalDyn, adDyn])]);
     const dynRes = handleDynamicGrpc(dynPayload);
     expect(dynRes.changed).toBe(true);
-    const dynList = decodeFields(getFirstBytes(decodeFields(dynRes.payload), 1)!);
+    const dynList = decodeFields(getLastBytes(decodeFields(dynRes.payload), 1)!);
     expect(dynList).toHaveLength(1);
-    expect(getFirstVarint(decodeFields(dynList[0]!.bytes!), 1)).toBe(8n);
+    expect(getLastVarint(decodeFields(dynList[0]!.bytes!), 1)).toBe(8n);
   });
 });
 
@@ -275,13 +291,13 @@ describe('Player & Comment ad handlers', () => {
     expect(res.changed).toBe(true);
     const root = decodeFields(res.payload);
     expect(hasField(root, 7)).toBe(false);
-    const reqUser = decodeFields(getFirstBytes(root, 3)!);
+    const reqUser = decodeFields(getLastBytes(root, 3)!);
     expect(hasField(reqUser, 7)).toBe(false);
     const intro = decodeFields(
-      getFirstBytes(decodeFields(getFirstBytes(decodeFields(getFirstBytes(root, 5)!), 1)!), 2)!
+      getLastBytes(decodeFields(getLastBytes(decodeFields(getLastBytes(root, 5)!), 1)!), 2)!
     );
     expect(intro).toHaveLength(1);
-    const relates = decodeFields(getFirstBytes(decodeFields(intro[0]!.bytes!), 22)!);
+    const relates = decodeFields(getLastBytes(decodeFields(intro[0]!.bytes!), 22)!);
     expect(relates).toHaveLength(1);
 
     // AIRelateAsync
@@ -334,7 +350,7 @@ describe('Player & Comment ad handlers', () => {
       encodeFields([makeMessageField(9, [makeVarintField(1, 1), makeBytesField(2, new Uint8Array([5]))])])
     );
     expect(pvuRes.changed).toBe(true);
-    expect(hasField(decodeFields(getFirstBytes(decodeFields(pvuRes.payload), 9)!), 2)).toBe(false);
+    expect(hasField(decodeFields(getLastBytes(decodeFields(pvuRes.payload), 9)!), 2)).toBe(false);
 
     // DmView
     const dmRes = handleDmViewGrpc(
@@ -348,9 +364,9 @@ describe('Player & Comment ad handlers', () => {
     const dmFields = decodeFields(dmRes.payload);
     expect(hasField(dmFields, 18)).toBe(false);
     expect(hasField(dmFields, 25)).toBe(false);
-    const cmdFields = decodeFields(getFirstBytes(dmFields, 22)!);
+    const cmdFields = decodeFields(getLastBytes(dmFields, 22)!);
     expect(hasField(cmdFields, 1)).toBe(false);
-    expect(getFirstVarint(cmdFields, 2)).toBe(99n);
+    expect(getLastVarint(cmdFields, 2)).toBe(99n);
   });
 
   it('cleans Reply/MainList gRPC and JSON comment ads while preserving genuine UP-pinned comments', () => {
@@ -392,11 +408,11 @@ describe('Player & Comment ad handlers', () => {
     expect(hasField(out, 27)).toBe(false);
     const remainingTopCards = out.filter((f) => f.fieldNumber === 28);
     expect(remainingTopCards).toHaveLength(1);
-    expect(getFirstVarint(decodeFields(remainingTopCards[0]!.bytes!), 1)).toBe(6n);
+    expect(getLastVarint(decodeFields(remainingTopCards[0]!.bytes!), 1)).toBe(6n);
     const remainingTopReplies = out.filter((f) => f.fieldNumber === 14);
     expect(remainingTopReplies).toHaveLength(1);
-    const keptContent = decodeFields(getFirstBytes(decodeFields(remainingTopReplies[0]!.bytes!), 12)!);
-    expect(getFirstString(keptContent, 1)).toContain('感谢大家三连支持');
+    const keptContent = decodeFields(getLastBytes(decodeFields(remainingTopReplies[0]!.bytes!), 12)!);
+    expect(getLastString(keptContent, 1)).toContain('感谢大家三连支持');
 
     // JSON
     const replyJson: Record<string, unknown> = {
@@ -431,7 +447,42 @@ describe('Player & Comment ad handlers', () => {
   });
 });
 
-describe('SponsorBlock parsing & protobuf injectors', () => {
+describe('SponsorBlock parsing, last-one-wins requests, and split-message protobuf injectors', () => {
+  it('decodes duplicate aid/cid/segment_index scalars in ViewProgressReq & DmSegMobileReq using last-one-wins', () => {
+    const vpReq = wrapGrpcFrame(
+      encodeFields([
+        makeVarintField(1, 170001n),
+        makeVarintField(2, 111n),
+        makeVarintField(1, 114782732553975n), // last aid wins
+        makeVarintField(2, 987654321n), // last cid wins
+      ]),
+      0
+    );
+    expect(decodeViewProgressReq(vpReq)).toEqual({
+      aid: 114782732553975n,
+      cid: 987654321n,
+    });
+
+    const dmReq = wrapGrpcFrame(
+      encodeFields([
+        makeVarintField(1, 170001n),
+        makeVarintField(2, 111n),
+        makeVarintField(3, 2n),
+        makeVarintField(4, 1n),
+        makeVarintField(1, 455017605n), // last pid wins
+        makeVarintField(2, 222222n), // last oid wins
+        makeVarintField(3, 1n), // last type wins
+        makeVarintField(4, 3n), // last segment_index wins
+      ]),
+      0
+    );
+    expect(decodeDmSegMobileReq(dmReq)).toEqual({
+      aid: 455017605n,
+      cid: 222222n,
+      segmentIndex: 3,
+    });
+  });
+
   it('filters actionType, cid mismatch, short segments, and merges overlapping segments', () => {
     const raw = JSON.stringify([
       { actionType: 'skip', category: 'sponsor', segment: [10, 30], cid: '100' },
@@ -448,51 +499,93 @@ describe('SponsorBlock parsing & protobuf injectors', () => {
     ]);
   });
 
-  it('injects VideoPoint with VARINT wireType=0 for type/from/to and splices existing UP chapters', () => {
-    const existingPoint = makeMessageField(1, [
+  it('merges split video_guide & video_point wire instances without losing UP chapters, cards, or unknown fields', () => {
+    const upChapter1 = makeMessageField(1, [
       makeVarintField(1, 2),
       makeVarintField(2, 0),
-      makeVarintField(3, 200),
-      makeStringField(4, '正文'),
+      makeVarintField(3, 40),
+      makeStringField(4, '第一章'),
       makeStringField(5, ''),
     ]);
+    const upChapter2 = makeMessageField(1, [
+      makeVarintField(1, 2),
+      makeVarintField(2, 40),
+      makeVarintField(3, 200),
+      makeStringField(4, '第二章'),
+      makeStringField(5, ''),
+    ]);
+
+    // Split video_guide across TWO wire occurrences of field 1!
+    const videoGuidePart1 = makeMessageField(1, [
+      makeMessageField(1, [makeStringField(1, 'card-from-part1')]), // material/card field 1
+      makeMessageField(2, [upChapter1]), // first video_point instance
+      makeVarintField(777, 11111n), // unknown field in part 1
+    ]);
+    const videoGuidePart2 = makeMessageField(1, [
+      makeMessageField(2, [
+        upChapter2, // UP chapter in part 2
+        makeBytesField(2, new Uint8Array([0x0a, 0x0b])), // point_material in part 2
+        makeStringField(888, 'unknown-in-video-point'), // unknown field inside video_point
+      ]),
+      makeBytesField(778, new Uint8Array([0xde, 0xad])), // unknown field in part 2
+    ]);
+
     const viewProgressReply = encodeFields([
-      makeMessageField(1, [makeMessageField(2, [existingPoint])]),
+      videoGuidePart1,
       makeBytesField(4, new Uint8Array([9, 9])), // dm to remove
+      videoGuidePart2,
     ]);
 
     const res = injectViewUniteViewProgress(viewProgressReply, [
       { start: 50.2, end: 80.7, category: 'sponsor' },
     ]);
     expect(res.changed).toBe(true);
+
     const root = decodeFields(res.payload);
     expect(hasField(root, 4)).toBe(false);
+    // Consolidated into a single merged video_guide field 1
+    expect(root.filter((f) => f.fieldNumber === 1)).toHaveLength(1);
 
-    const videoGuide = decodeFields(getFirstBytes(root, 1)!);
-    const videoPoint = decodeFields(getFirstBytes(videoGuide, 2)!);
-    expect(getFirstVarint(videoPoint, 3)).toBe(1n); // point_permanent = true
+    const videoGuide = decodeFields(getLastBytes(root, 1)!);
+    // Card and unknown fields from BOTH split video_guide parts survive!
+    expect(getLastString(decodeFields(getLastBytes(videoGuide, 1)!), 1)).toBe('card-from-part1');
+    expect(getLastVarint(videoGuide, 777)).toBe(11111n);
+    expect(getLastBytes(videoGuide, 778)).toEqual(new Uint8Array([0xde, 0xad]));
 
+    const videoPoint = decodeFields(getLastBytes(videoGuide, 2)!);
+    expect(getLastVarint(videoPoint, 3)).toBe(1n); // point_permanent = true
+    expect(getLastBytes(videoPoint, 2)).toEqual(new Uint8Array([0x0a, 0x0b])); // point_material preserved
+    expect(getLastString(videoPoint, 888)).toBe('unknown-in-video-point'); // unknown field preserved
+
+    // Merged chapters: [0..40] 第一章, [40..50] 第二章, [50..81] 空降助手, [81..200] 第二章
     const pointMsgs = videoPoint.filter((f) => f.fieldNumber === 1);
-    expect(pointMsgs).toHaveLength(3); // [0..50], [50..81], [81..200]
+    expect(pointMsgs).toHaveLength(4);
 
-    for (const pm of pointMsgs) {
+    const parsedPts = pointMsgs.map((pm) => {
       const pf = decodeFields(pm.bytes!);
       expect(pf.find((f) => f.fieldNumber === 1)?.wireType).toBe(WIRE_TYPE_VARINT);
       expect(pf.find((f) => f.fieldNumber === 2)?.wireType).toBe(WIRE_TYPE_VARINT);
       expect(pf.find((f) => f.fieldNumber === 3)?.wireType).toBe(WIRE_TYPE_VARINT);
-    }
+      return {
+        from: Number(getLastVarint(pf, 2)),
+        to: Number(getLastVarint(pf, 3)),
+        content: getLastString(pf, 4),
+      };
+    });
 
-    const sbPt = decodeFields(pointMsgs[1]!.bytes!);
-    expect(getFirstVarint(sbPt, 2)).toBe(50n);
-    expect(getFirstVarint(sbPt, 3)).toBe(81n);
-    expect(getFirstString(sbPt, 4)).toContain('赞助片段');
+    expect(parsedPts).toEqual([
+      { from: 0, to: 40, content: '第一章' },
+      { from: 40, to: 50, content: '第二章' },
+      { from: 50, to: 81, content: '空降助手 · 赞助片段' },
+      { from: 81, to: 200, content: '第二章' },
+    ]);
 
     // Legacy view.v1.ViewProgressReply
     const legacyReply = encodeFields([makeBytesField(1, new Uint8Array([1, 2]))]);
     const legacyRes = injectLegacyViewProgress(legacyReply, [{ start: 10, end: 25, category: 'intro' }]);
     const legacyRoot = decodeFields(legacyRes.payload);
     expect(hasField(legacyRoot, 1)).toBe(false);
-    expect(getFirstVarint(legacyRoot, 6)).toBe(1n);
+    expect(getLastVarint(legacyRoot, 6)).toBe(1n);
     expect(legacyRoot.filter((f) => f.fieldNumber === 4)).toHaveLength(1);
   });
 
@@ -508,24 +601,24 @@ describe('SponsorBlock parsing & protobuf injectors', () => {
     const elems1 = decodeFields(seg1.payload).filter((f) => f.fieldNumber === 1);
     expect(elems1).toHaveLength(2);
     const injected1 = decodeFields(elems1[1]!.bytes!);
-    expect(getFirstVarint(injected1, 2)).toBe(30000n);
-    expect(getFirstVarint(injected1, 3)).toBe(5n);
-    expect(getFirstVarint(injected1, 4)).toBe(25n);
-    expect(getFirstVarint(injected1, 5)).toBe(16777215n);
-    expect(getFirstVarint(injected1, 9)).toBe(11n);
-    expect(getFirstString(injected1, 10)).toBe('airborne:60000');
-    expect(getFirstVarint(injected1, 13)).toBe(1310724n);
-    expect(getFirstVarint(injected1, 25)).toBe(1n);
-    expect(getFirstVarint(injected1, 26)).toBe(123456n);
-    expect(getFirstVarint(injected1, 27)).toBe(1n);
+    expect(getLastVarint(injected1, 2)).toBe(30000n);
+    expect(getLastVarint(injected1, 3)).toBe(5n);
+    expect(getLastVarint(injected1, 4)).toBe(25n);
+    expect(getLastVarint(injected1, 5)).toBe(16777215n);
+    expect(getLastVarint(injected1, 9)).toBe(11n);
+    expect(getLastString(injected1, 10)).toBe('airborne:60000');
+    expect(getLastVarint(injected1, 13)).toBe(1310724n);
+    expect(getLastVarint(injected1, 25)).toBe(1n);
+    expect(getLastVarint(injected1, 26)).toBe(123456n);
+    expect(getLastVarint(injected1, 27)).toBe(1n);
 
     const seg2 = injectDmSegMobile(baseReply, segments, 2, '123456', 1700000000);
     expect(seg2.changed).toBe(true);
     const elems2 = decodeFields(seg2.payload).filter((f) => f.fieldNumber === 1);
     expect(elems2).toHaveLength(2);
     const injected2 = decodeFields(elems2[1]!.bytes!);
-    expect(getFirstVarint(injected2, 2)).toBe(400000n);
-    expect(getFirstString(injected2, 10)).toBe('airborne:430000');
+    expect(getLastVarint(injected2, 2)).toBe(400000n);
+    expect(getLastString(injected2, 10)).toBe('airborne:430000');
 
     const seg3 = injectDmSegMobile(baseReply, segments, 3, '123456', 1700000000);
     expect(seg3.changed).toBe(false);

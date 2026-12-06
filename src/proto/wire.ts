@@ -292,23 +292,108 @@ export function hasField(fields: readonly ProtoField[], fieldNumber: number): bo
   return fields.some((f) => f.fieldNumber === fieldNumber);
 }
 
-export function getFirstField(fields: readonly ProtoField[], fieldNumber: number): ProtoField | undefined {
-  return fields.find((f) => f.fieldNumber === fieldNumber);
+/**
+ * Returns true if any wire instance of a nested message field has a non-empty payload.
+ */
+export function hasNonEmptyMessageField(fields: readonly ProtoField[], fieldNumber: number): boolean {
+  return fields.some(
+    (f) => f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES && Boolean(f.bytes && f.bytes.length > 0)
+  );
 }
 
-export function getFirstVarint(fields: readonly ProtoField[], fieldNumber: number): bigint | undefined {
-  const f = fields.find((item) => item.fieldNumber === fieldNumber && item.wireType === WIRE_TYPE_VARINT);
-  return f?.varint;
+/**
+ * Protobuf last-one-wins: returns the last wire occurrence of `fieldNumber`.
+ */
+export function getLastField(fields: readonly ProtoField[], fieldNumber: number): ProtoField | undefined {
+  for (let i = fields.length - 1; i >= 0; i -= 1) {
+    const f = fields[i]!;
+    if (f.fieldNumber === fieldNumber) return f;
+  }
+  return undefined;
 }
 
-export function getFirstBytes(fields: readonly ProtoField[], fieldNumber: number): Uint8Array | undefined {
-  const f = fields.find((item) => item.fieldNumber === fieldNumber && item.wireType === WIRE_TYPE_BYTES);
-  return f?.bytes;
+/**
+ * Protobuf last-one-wins for non-repeated varint scalar fields.
+ */
+export function getLastVarint(fields: readonly ProtoField[], fieldNumber: number): bigint | undefined {
+  for (let i = fields.length - 1; i >= 0; i -= 1) {
+    const f = fields[i]!;
+    if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_VARINT) {
+      return f.varint;
+    }
+  }
+  return undefined;
 }
 
-export function getFirstString(fields: readonly ProtoField[], fieldNumber: number): string | undefined {
-  const bytes = getFirstBytes(fields, fieldNumber);
+/**
+ * Protobuf last-one-wins for non-repeated fixed32 scalar fields.
+ */
+export function getLastFixed32(fields: readonly ProtoField[], fieldNumber: number): Uint8Array | undefined {
+  for (let i = fields.length - 1; i >= 0; i -= 1) {
+    const f = fields[i]!;
+    if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_FIXED32) {
+      return f.bytes;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Protobuf last-one-wins for non-repeated fixed64 scalar fields.
+ */
+export function getLastFixed64(fields: readonly ProtoField[], fieldNumber: number): Uint8Array | undefined {
+  for (let i = fields.length - 1; i >= 0; i -= 1) {
+    const f = fields[i]!;
+    if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_FIXED64) {
+      return f.bytes;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Protobuf last-one-wins for non-repeated bytes scalar fields.
+ */
+export function getLastBytes(fields: readonly ProtoField[], fieldNumber: number): Uint8Array | undefined {
+  for (let i = fields.length - 1; i >= 0; i -= 1) {
+    const f = fields[i]!;
+    if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES) {
+      return f.bytes;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Protobuf last-one-wins for non-repeated UTF-8 string scalar fields.
+ */
+export function getLastString(fields: readonly ProtoField[], fieldNumber: number): string | undefined {
+  const bytes = getLastBytes(fields, fieldNumber);
   return bytes ? decodeUtf8(bytes) : undefined;
+}
+
+/**
+ * Protobuf Message::MergeFrom semantics for non-repeated embedded message fields:
+ * concatenates decoded fields from all wire occurrences of `fieldNumber` in wire order.
+ * - Singular scalars from later occurrences naturally win under last-one-wins.
+ * - Repeated fields are concatenated in wire order.
+ * - Unknown fields from every occurrence are preserved byte-for-byte.
+ */
+export function getMergedMessageFields(
+  fields: readonly ProtoField[],
+  fieldNumber: number
+): { found: boolean; fields: ProtoField[]; instanceCount: number } {
+  const merged: ProtoField[] = [];
+  let instanceCount = 0;
+  for (const field of fields) {
+    if (field.fieldNumber === fieldNumber && field.wireType === WIRE_TYPE_BYTES && field.bytes) {
+      instanceCount += 1;
+      if (field.bytes.length > 0) {
+        merged.push(...decodeFields(field.bytes));
+      }
+    }
+  }
+  return { found: instanceCount > 0, fields: merged, instanceCount };
 }
 
 export function removeFields(

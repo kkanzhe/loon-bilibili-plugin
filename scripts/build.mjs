@@ -197,7 +197,7 @@ function renderScriptLine(def, format, scriptPrefix) {
   params.push(`tag=${def.tag}`);
 
   if (format === 'lpx') {
-    const argBody = def.args.map((key) => `${key}:\${${key}}`).join(',');
+    const argBody = def.args.join(',');
     params.push(`argument={${argBody}}`);
   } else {
     const argBody = def.args.map((key) => `${key}={${key}}`).join('&');

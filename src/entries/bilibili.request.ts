@@ -12,7 +12,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    await handleSponsorBlockRequest(url, $request?.body, config, logger);
+    await handleSponsorBlockRequest(url, $request?.body, config, logger, $request?.headers);
   } catch (err) {
     logger.error('Request handler error:', err);
   }

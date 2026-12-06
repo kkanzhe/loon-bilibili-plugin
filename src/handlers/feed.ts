@@ -2,9 +2,10 @@ import {
   decodeFields,
   encodeFields,
   filterFields,
-  getFirstBytes,
-  getFirstVarint,
+  getLastVarint,
+  getMergedMessageFields,
   hasField,
+  hasNonEmptyMessageField,
   mapNestedMessageFields,
   WIRE_TYPE_BYTES,
 } from '../proto/wire.js';
@@ -101,16 +102,11 @@ function isPopularAdCard(cardBytes: Uint8Array): boolean {
       return true;
     }
     // field 1: small_cover_v5 -> field 1: base -> field 12: ad_info (non-empty)
-    const smallCoverV5 = getFirstBytes(cardFields, 1);
-    if (smallCoverV5 && smallCoverV5.length > 0) {
-      const coverFields = decodeFields(smallCoverV5);
-      const baseBytes = getFirstBytes(coverFields, 1);
-      if (baseBytes && baseBytes.length > 0) {
-        const baseFields = decodeFields(baseBytes);
-        const adInfo = getFirstBytes(baseFields, 12);
-        if (adInfo && adInfo.length > 0) {
-          return true;
-        }
+    const cover = getMergedMessageFields(cardFields, 1);
+    if (cover.found && cover.fields.length > 0) {
+      const base = getMergedMessageFields(cover.fields, 1);
+      if (base.found && hasNonEmptyMessageField(base.fields, 12)) {
+        return true;
       }
     }
     return false;
@@ -134,7 +130,7 @@ export function handlePopularGrpc(payload: Uint8Array): { payload: Uint8Array; c
 function isDynamicAdItem(itemBytes: Uint8Array): boolean {
   try {
     const itemFields = decodeFields(itemBytes);
-    return getFirstVarint(itemFields, 1) === DYNAMIC_TYPE_AD;
+    return getLastVarint(itemFields, 1) === DYNAMIC_TYPE_AD;
   } catch {
     return false;
   }

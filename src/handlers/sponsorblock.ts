@@ -1,13 +1,8 @@
 import type { Logger, PluginConfig } from '../loon/runtime.js';
 import { unwrapGrpcFrame } from '../proto/grpc.js';
-import { decodeFields, getFirstVarint } from '../proto/wire.js';
+import { decodeFields, getLastVarint, WIRE_TYPE_BYTES } from '../proto/wire.js';
 import { aidToBvid } from '../sponsorblock/bvid.js';
-import {
-  fetchSegmentsForVideo,
-  readLatestContext,
-  writeLatestContext,
-  type LatestContextKind,
-} from '../sponsorblock/client.js';
+import { fetchSegmentsForVideo } from '../sponsorblock/client.js';
 import {
   injectDmSegMobile,
   injectLegacyViewProgress,
@@ -25,14 +20,69 @@ export interface DecodedDmSegMobileReq {
   segmentIndex: number;
 }
 
+export interface ResolvedVideoIdentity {
+  bvid: string;
+  cid: string;
+  segmentIndex: number;
+}
+
+const BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
+
+function parsePositiveBigInt(value: string | undefined): bigint | null {
+  if (!value || !/^\d+$/.test(value.trim())) return null;
+  try {
+    const parsed = BigInt(value.trim());
+    return parsed > 0n ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseQueryParams(url: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const qIdx = url.indexOf('?');
+  if (qIdx === -1) return out;
+  const hashIdx = url.indexOf('#', qIdx);
+  const query = hashIdx === -1 ? url.slice(qIdx + 1) : url.slice(qIdx + 1, hashIdx);
+  for (const pair of query.split('&')) {
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx <= 0) continue;
+    let key = pair.slice(0, eqIdx);
+    let val = pair.slice(eqIdx + 1);
+    try {
+      key = decodeURIComponent(key);
+      val = decodeURIComponent(val);
+    } catch {
+      // keep raw
+    }
+    out[key.toLowerCase()] = val;
+  }
+  return out;
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  name: string
+): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
+
 export function decodeViewProgressReq(reqBody: unknown): DecodedViewProgressReq | null {
   const frame = unwrapGrpcFrame(reqBody);
   if (!frame || frame.payload.length === 0) return null;
   try {
     const fields = decodeFields(frame.payload);
-    const aid = getFirstVarint(fields, 1);
-    const cid = getFirstVarint(fields, 2) ?? 0n;
-    if (!aid || aid <= 0n) return null;
+    // Protobuf last-one-wins for non-repeated scalar fields
+    const aid = getLastVarint(fields, 1);
+    const cid = getLastVarint(fields, 2);
+    if (!aid || aid <= 0n || !cid || cid <= 0n) return null;
     return { aid, cid };
   } catch {
     return null;
@@ -44,11 +94,12 @@ export function decodeDmSegMobileReq(reqBody: unknown): DecodedDmSegMobileReq | 
   if (!frame || frame.payload.length === 0) return null;
   try {
     const fields = decodeFields(frame.payload);
-    const pid = getFirstVarint(fields, 1); // aid
-    const oid = getFirstVarint(fields, 2) ?? 0n; // cid
-    const dmType = getFirstVarint(fields, 3); // 1 = video danmaku
-    const segIdx = getFirstVarint(fields, 4) ?? 1n;
-    if (dmType !== 1n || !pid || pid <= 0n) return null;
+    // Protobuf last-one-wins for non-repeated scalar fields
+    const pid = getLastVarint(fields, 1); // aid
+    const oid = getLastVarint(fields, 2); // cid
+    const dmType = getLastVarint(fields, 3); // 1 = video danmaku
+    const segIdx = getLastVarint(fields, 4) ?? 1n;
+    if (dmType !== 1n || !pid || pid <= 0n || !oid || oid <= 0n) return null;
     const segmentIndex = segIdx >= 1n ? Number(segIdx) : 1;
     return { aid: pid, cid: oid, segmentIndex };
   } catch {
@@ -56,11 +107,95 @@ export function decodeDmSegMobileReq(reqBody: unknown): DecodedDmSegMobileReq | 
   }
 }
 
+/**
+ * Extracts verifiable identity strictly from the current request's URL query parameters or headers.
+ * Never consults any cross-request global cache.
+ */
+function resolveIdentityFromUrlOrHeaders(
+  url: string,
+  reqHeaders: Record<string, string> | undefined,
+  isDmSeg: boolean
+): ResolvedVideoIdentity | null {
+  const query = parseQueryParams(url);
+
+  if (isDmSeg && query.type !== undefined && query.type !== '1') {
+    return null;
+  }
+
+  const rawBvid = query.bvid ?? getHeaderCaseInsensitive(reqHeaders, 'x-bili-bvid');
+  const rawAid =
+    (isDmSeg ? query.pid : undefined) ??
+    query.aid ??
+    getHeaderCaseInsensitive(reqHeaders, 'x-bili-aid');
+  const rawCid =
+    (isDmSeg ? query.oid : undefined) ??
+    query.cid ??
+    getHeaderCaseInsensitive(reqHeaders, 'x-bili-cid');
+  const rawSegIdx =
+    query.segment_index ?? getHeaderCaseInsensitive(reqHeaders, 'x-bili-segment-index');
+
+  const cidBigInt = parsePositiveBigInt(rawCid);
+  if (!cidBigInt) {
+    return null;
+  }
+
+  let bvid: string | null = null;
+  if (rawBvid && BVID_REGEX.test(rawBvid.trim())) {
+    bvid = rawBvid.trim();
+  } else {
+    const aidBigInt = parsePositiveBigInt(rawAid);
+    if (aidBigInt) {
+      try {
+        bvid = aidToBvid(aidBigInt);
+      } catch {
+        bvid = null;
+      }
+    }
+  }
+
+  if (!bvid) {
+    return null;
+  }
+
+  const parsedSeg = parsePositiveBigInt(rawSegIdx);
+  const segmentIndex = parsedSeg ? Number(parsedSeg) : 1;
+
+  return {
+    bvid,
+    cid: cidBigInt.toString(),
+    segmentIndex,
+  };
+}
+
+/**
+ * Defensive cross-check for DmSegMobileReply: if existing danmaku elements carry non-zero `oid`
+ * (field 26 = cid), confirm they do not contradict the resolved request `cid`.
+ */
+function dmSegPayloadMatchesCid(resPayload: Uint8Array, expectedCid: string): boolean {
+  if (resPayload.length === 0) return true;
+  try {
+    const fields = decodeFields(resPayload);
+    for (const f of fields) {
+      if (f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES && f.bytes && f.bytes.length > 0) {
+        const elemFields = decodeFields(f.bytes);
+        const elemOid = getLastVarint(elemFields, 26);
+        if (elemOid !== undefined && elemOid > 0n) {
+          return elemOid.toString() === expectedCid;
+        }
+      }
+    }
+  } catch {
+    return true;
+  }
+  return true;
+}
+
 export async function handleSponsorBlockRequest(
   url: string,
   reqBody: unknown,
   config: PluginConfig,
-  logger: Logger
+  logger: Logger,
+  reqHeaders?: Record<string, string>
 ): Promise<void> {
   if (!config.enableSponsorBlock) return;
 
@@ -72,44 +207,45 @@ export async function handleSponsorBlockRequest(
   if (!isDmSeg && !isViewProgress) return;
   if (isDmSeg && !config.bsbDanmakuHint) return;
 
-  let kind: LatestContextKind;
-  let aid: bigint;
-  let cid: bigint;
-  let segmentIndex: number | undefined;
-
+  let identity: ResolvedVideoIdentity | null = null;
   if (isDmSeg) {
     const decoded = decodeDmSegMobileReq(reqBody);
-    if (!decoded) return;
-    kind = 'dmseg';
-    aid = decoded.aid;
-    cid = decoded.cid;
-    segmentIndex = decoded.segmentIndex;
+    if (decoded) {
+      try {
+        identity = {
+          bvid: aidToBvid(decoded.aid),
+          cid: decoded.cid.toString(),
+          segmentIndex: decoded.segmentIndex,
+        };
+      } catch (err) {
+        logger.warn('Failed to convert aid to bvid:', err);
+      }
+    }
   } else {
     const decoded = decodeViewProgressReq(reqBody);
-    if (!decoded) return;
-    kind = 'viewprogress';
-    aid = decoded.aid;
-    cid = decoded.cid;
+    if (decoded) {
+      try {
+        identity = {
+          bvid: aidToBvid(decoded.aid),
+          cid: decoded.cid.toString(),
+          segmentIndex: 1,
+        };
+      } catch (err) {
+        logger.warn('Failed to convert aid to bvid:', err);
+      }
+    }
   }
 
-  let bvid: string;
-  try {
-    bvid = aidToBvid(aid);
-  } catch (err) {
-    logger.warn('Failed to convert aid to bvid:', err);
+  if (!identity) {
+    identity = resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg);
+  }
+  if (!identity) {
     return;
   }
 
-  const cidStr = cid.toString();
-  writeLatestContext(kind, {
-    bvid,
-    aid: aid.toString(),
-    cid: cidStr,
-    segmentIndex,
-    ts: Date.now(),
-  });
-
-  await fetchSegmentsForVideo(config, bvid, cidStr, logger);
+  // Only warm the strictly (server, categories, bvid, cid)-keyed segment cache.
+  // Never store any cross-request global "latest video" pointer.
+  await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
 }
 
 export async function handleSponsorBlockResponse(
@@ -117,7 +253,8 @@ export async function handleSponsorBlockResponse(
   reqBody: unknown,
   resPayload: Uint8Array,
   config: PluginConfig,
-  logger: Logger
+  logger: Logger,
+  reqHeaders?: Record<string, string>
 ): Promise<{ payload: Uint8Array; changed: boolean }> {
   if (!config.enableSponsorBlock) {
     return { payload: resPayload, changed: false };
@@ -134,54 +271,55 @@ export async function handleSponsorBlockResponse(
     return { payload: resPayload, changed: false };
   }
 
-  let bvid: string | null = null;
-  let cid = '0';
-  let segmentIndex = 1;
+  // Strictly resolve video identity & cid from the current request itself.
+  // If absent or unverifiable, safely degrade and return the original response untouched.
+  let identity: ResolvedVideoIdentity | null = null;
 
   if (isDmSeg) {
     const direct = decodeDmSegMobileReq(reqBody);
     if (direct) {
       try {
-        bvid = aidToBvid(direct.aid);
-        cid = direct.cid.toString();
-        segmentIndex = direct.segmentIndex;
+        identity = {
+          bvid: aidToBvid(direct.aid),
+          cid: direct.cid.toString(),
+          segmentIndex: direct.segmentIndex,
+        };
       } catch {
-        bvid = null;
-      }
-    }
-    if (!bvid) {
-      const latest = readLatestContext('dmseg');
-      if (latest) {
-        bvid = latest.bvid;
-        cid = latest.cid;
-        segmentIndex = latest.segmentIndex ?? 1;
+        identity = null;
       }
     }
   } else {
     const direct = decodeViewProgressReq(reqBody);
     if (direct) {
       try {
-        bvid = aidToBvid(direct.aid);
-        cid = direct.cid.toString();
+        identity = {
+          bvid: aidToBvid(direct.aid),
+          cid: direct.cid.toString(),
+          segmentIndex: 1,
+        };
       } catch {
-        bvid = null;
-      }
-    }
-    if (!bvid) {
-      const latest = readLatestContext('viewprogress');
-      if (latest) {
-        bvid = latest.bvid;
-        cid = latest.cid;
+        identity = null;
       }
     }
   }
 
-  if (!bvid) {
-    logger.debug(`SponsorBlock skipped (no bvid context) for ${url}`);
+  if (!identity) {
+    identity = resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg);
+  }
+
+  if (!identity) {
+    logger.debug(`SponsorBlock skipped (no verifiable current-request bvid/cid) for ${url}`);
     return { payload: resPayload, changed: false };
   }
 
-  const segments = await fetchSegmentsForVideo(config, bvid, cid, logger);
+  if (isDmSeg && !dmSegPayloadMatchesCid(resPayload, identity.cid)) {
+    logger.warn(
+      `SponsorBlock aborted for DmSegMobile: response danmaku oid contradicts cid=${identity.cid}`
+    );
+    return { payload: resPayload, changed: false };
+  }
+
+  const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
   if (segments.length === 0) {
     return { payload: resPayload, changed: false };
   }
@@ -192,5 +330,5 @@ export async function handleSponsorBlockResponse(
   if (isLegacyView) {
     return injectLegacyViewProgress(resPayload, segments);
   }
-  return injectDmSegMobile(resPayload, segments, segmentIndex, cid);
+  return injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
 }

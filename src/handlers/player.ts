@@ -2,8 +2,10 @@ import {
   decodeFields,
   encodeFields,
   filterFields,
-  getFirstBytes,
-  getFirstVarint,
+  getLastBytes,
+  getLastVarint,
+  getMergedMessageFields,
+  hasNonEmptyMessageField,
   mapNestedMessageFields,
   removeFields,
   WIRE_TYPE_BYTES,
@@ -28,27 +30,26 @@ export function buildEmptyPlayerOverlayPayload(): Uint8Array {
 }
 
 export function shouldDropRelateCard(cardFields: readonly ProtoField[]): boolean {
-  const cardType = getFirstVarint(cardFields, 1);
+  const cardType = getLastVarint(cardFields, 1);
   if (cardType !== undefined && VIEWUNITE_DROP_RELATE_CARD_TYPES.has(cardType)) {
     return true;
   }
   // field 11: cm_stock (non-empty)
-  const cmStock = getFirstBytes(cardFields, 11);
+  const cmStock = getLastBytes(cardFields, 11);
   if (cmStock && cmStock.length > 0) {
     return true;
   }
   // field 12: basic_info -> field 6: unique_id (non-empty)
-  const basicInfoBytes = getFirstBytes(cardFields, 12);
-  if (basicInfoBytes && basicInfoBytes.length > 0) {
-    try {
-      const basicInfoFields = decodeFields(basicInfoBytes);
-      const uniqueId = getFirstBytes(basicInfoFields, 6);
+  try {
+    const basicInfo = getMergedMessageFields(cardFields, 12);
+    if (basicInfo.found) {
+      const uniqueId = getLastBytes(basicInfo.fields, 6);
       if (uniqueId && uniqueId.length > 0) {
         return true;
       }
-    } catch {
-      // Ignore malformed basic_info
     }
+  } catch {
+    // Ignore malformed basic_info
   }
   return false;
 }
@@ -64,7 +65,7 @@ function shouldDropRelateCardBytes(bytes: Uint8Array): boolean {
 function transformViewUniteModule(
   moduleFields: ProtoField[]
 ): { fields: ProtoField[]; changed: boolean } | null {
-  const moduleType = getFirstVarint(moduleFields, 1);
+  const moduleType = getLastVarint(moduleFields, 1);
   if (moduleType !== undefined && VIEWUNITE_DROP_MODULE_TYPES.has(moduleType)) {
     return null;
   }
@@ -134,7 +135,7 @@ export function handleViewUniteAIRelateAsyncGrpc(
 
   // Filter RelateCards or Modules in field 2 (relates/modules)
   const listRes = mapNestedMessageFields(fields, 2, (itemFields) => {
-    const typeVal = getFirstVarint(itemFields, 1);
+    const typeVal = getLastVarint(itemFields, 1);
     if (
       typeVal !== undefined &&
       (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) || typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND)
@@ -173,8 +174,7 @@ function isLegacyAdRelate(relateBytes: Uint8Array): boolean {
   try {
     const relateFields = decodeFields(relateBytes);
     // field 28: cm (non-empty)
-    const cm = getFirstBytes(relateFields, 28);
-    return Boolean(cm && cm.length > 0);
+    return hasNonEmptyMessageField(relateFields, 28);
   } catch {
     return false;
   }

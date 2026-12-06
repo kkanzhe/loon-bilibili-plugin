@@ -33,6 +33,8 @@ const FORBIDDEN_PATTERNS = [
   { label: 'unrequested account/myinfo tampering', regex: /account\/myinfo/i },
 ];
 
+const IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
 async function fileExists(filePath) {
   try {
     await access(filePath);
@@ -56,7 +58,7 @@ async function collectFiles(dir) {
   return out;
 }
 
-function parsePluginFile(content) {
+export function parsePluginFile(content) {
   const lines = content.split(/\r?\n/);
   const headers = new Map();
   const sections = new Map();
@@ -104,7 +106,6 @@ function extractHostsFromPattern(pattern) {
       hosts.add(host);
     }
   }
-  // Handle shorthand (?:app|api)\.bilibili\.com
   if (pattern.includes('(?:app|api)\\.bilibili\\.com') || pattern.includes('(app|api)\\.bilibili\\.com')) {
     hosts.add('app.bilibili.com');
     hosts.add('api.bilibili.com');
@@ -112,11 +113,158 @@ function extractHostsFromPattern(pattern) {
   return hosts;
 }
 
-async function validatePlugin(filePath) {
+/**
+ * Splits a Loon [Script] parameter list on top-level commas while preserving commas inside
+ * `{...}`, `[...]`, and quoted strings.
+ */
+function splitScriptParams(paramsStr) {
+  const parts = [];
+  let current = '';
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let quoteChar = '';
+
+  for (let i = 0; i < paramsStr.length; i += 1) {
+    const ch = paramsStr[i];
+    if (quoteChar) {
+      current += ch;
+      if (ch === quoteChar && paramsStr[i - 1] !== '\\') {
+        quoteChar = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth -= 1;
+    else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') bracketDepth -= 1;
+
+    if (ch === ',' && braceDepth === 0 && bracketDepth === 0) {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+
+  if (current.trim()) {
+    parts.push(current.trim());
+  }
+  return { parts, unbalanced: braceDepth !== 0 || bracketDepth !== 0 || quoteChar !== '' };
+}
+
+/**
+ * Validates `argument=...` syntax for Loon classic http-request / http-response script rules.
+ *
+ * Valid forms in Loon:
+ *   1. Plugin variable list: `argument={arg1,arg2}` where every token is a bare identifier
+ *      declared in `[Argument]` (no `${...}`, no `k:v`, no `k=v`).
+ *   2. Bracket template string: `argument=[k1={arg1}&k2={arg2}]` where every `{arg}` references
+ *      a declared `[Argument]` identifier and no `${...}` template is used.
+ */
+export function validateClassicScriptArgument(argValue, declaredArgs, usedArgs, ctxPrefix) {
   const errors = [];
-  const relPath = path.relative(ROOT_DIR, filePath);
+  const trimmed = argValue.trim();
+
+  if (!trimmed) {
+    errors.push(`${ctxPrefix}: empty argument= value`);
+    return errors;
+  }
+
+  // `${...}` is only valid inside Loon Script v2 `script("...", {${a}})`, never in http-request/http-response.
+  if (trimmed.includes('${')) {
+    errors.push(
+      `${ctxPrefix}: invalid-plugin-variable: '\${...}' syntax is invalid inside http-request/http-response argument= (use argument={var1,var2} or argument=[k={var1}])`
+    );
+    return errors;
+  }
+
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) {
+      errors.push(`${ctxPrefix}: invalid-plugin-variable: argument={} cannot be empty`);
+      return errors;
+    }
+    const seen = new Set();
+    for (const rawItem of inner.split(',')) {
+      const item = rawItem.trim();
+      if (!IDENTIFIER_REGEX.test(item)) {
+        errors.push(
+          `${ctxPrefix}: invalid-plugin-variable: '${item}' inside argument={...} must be a bare [Argument] identifier (e.g. argument={removeSplashAd,logLevel})`
+        );
+        continue;
+      }
+      if (seen.has(item)) {
+        errors.push(`${ctxPrefix}: duplicate variable '${item}' in argument={...}`);
+      }
+      seen.add(item);
+      usedArgs.add(item);
+      if (!declaredArgs.has(item)) {
+        errors.push(`${ctxPrefix}: argument variable '${item}' has no matching [Argument] entry`);
+      }
+    }
+    return errors;
+  }
+
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1);
+    let depth = 0;
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === '{') {
+        depth += 1;
+        if (depth > 1) {
+          errors.push(`${ctxPrefix}: invalid-plugin-variable: nested '{' inside argument=[...]`);
+          return errors;
+        }
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth < 0) {
+          errors.push(`${ctxPrefix}: invalid-plugin-variable: unmatched '}' inside argument=[...]`);
+          return errors;
+        }
+      }
+    }
+    if (depth !== 0) {
+      errors.push(`${ctxPrefix}: invalid-plugin-variable: unmatched '{' inside argument=[...]`);
+      return errors;
+    }
+
+    const placeholderRegex = /\{([^}]*)\}/g;
+    let phMatch;
+    while ((phMatch = placeholderRegex.exec(inner)) !== null) {
+      const argName = phMatch[1].trim();
+      if (!IDENTIFIER_REGEX.test(argName)) {
+        errors.push(
+          `${ctxPrefix}: invalid-plugin-variable: placeholder '${phMatch[0]}' inside argument=[...] is not a valid identifier`
+        );
+        continue;
+      }
+      usedArgs.add(argName);
+      if (!declaredArgs.has(argName)) {
+        errors.push(
+          `${ctxPrefix}: placeholder '${phMatch[0]}' has no matching [Argument] entry`
+        );
+      }
+    }
+    return errors;
+  }
+
+  errors.push(
+    `${ctxPrefix}: invalid-plugin-variable: unsupported argument= syntax '${trimmed}' (expected argument={var1,var2} or argument=[...])`
+  );
+  return errors;
+}
+
+export async function validatePluginContent(content, filePath, options = {}) {
+  const { checkLocalPaths = true, rootDir = ROOT_DIR } = options;
+  const errors = [];
+  const relPath = path.isAbsolute(filePath) ? path.relative(rootDir, filePath) : filePath;
   const isLpx = filePath.endsWith('.lpx');
-  const content = await readFile(filePath, 'utf8');
   const { headers, sections } = parsePluginFile(content);
 
   // 1. Required headers
@@ -145,7 +293,12 @@ async function validatePlugin(filePath) {
       errors.push(`${relPath}:${entry.lineNumber}: malformed [Argument] line`);
       continue;
     }
-    declaredArgs.add(entry.line.slice(0, eqIdx).trim());
+    const argKey = entry.line.slice(0, eqIdx).trim();
+    if (!IDENTIFIER_REGEX.test(argKey)) {
+      errors.push(`${relPath}:${entry.lineNumber}: invalid [Argument] name '${argKey}'`);
+      continue;
+    }
+    declaredArgs.add(argKey);
   }
   for (const reqArg of REQUIRED_ARGUMENTS) {
     if (!declaredArgs.has(reqArg)) {
@@ -181,58 +334,73 @@ async function validatePlugin(filePath) {
   }
 
   for (const entry of scriptLines) {
+    const ctxPrefix = `${relPath}:${entry.lineNumber}`;
     const match = /^(http-request|http-response)\s+(\S+)\s+(.+)$/.exec(entry.line);
     if (!match) {
-      errors.push(`${relPath}:${entry.lineNumber}: invalid [Script] rule syntax`);
+      errors.push(`${ctxPrefix}: invalid [Script] rule syntax`);
       continue;
     }
     const pattern = match[2];
     const paramsStr = match[3];
 
     if (pattern.endsWith(',')) {
-      errors.push(`${relPath}:${entry.lineNumber}: URL regex must be separated from script-path by space, not comma`);
+      errors.push(`${ctxPrefix}: URL regex must be separated from script-path by space, not comma`);
     }
 
-    // Compile regex
     try {
       new RegExp(pattern);
     } catch (err) {
-      errors.push(`${relPath}:${entry.lineNumber}: invalid URL regex '${pattern}': ${err.message}`);
+      errors.push(`${ctxPrefix}: invalid URL regex '${pattern}': ${err.message}`);
     }
 
-    // Check hosts covered by MitM
     for (const host of extractHostsFromPattern(pattern)) {
       if (!mitmHosts.has(host)) {
-        errors.push(`${relPath}:${entry.lineNumber}: targeted host '${host}' is not covered by [${mitmKey}]`);
+        errors.push(`${ctxPrefix}: targeted host '${host}' is not covered by [${mitmKey}]`);
       }
     }
 
-    // Check script-path resolves
-    const spMatch = /script-path=([^,\s]+)/.exec(paramsStr);
-    if (!spMatch) {
-      errors.push(`${relPath}:${entry.lineNumber}: missing script-path`);
-    } else {
-      const scriptPathVal = spMatch[1];
-      if (!/^https?:\/\//i.test(scriptPathVal)) {
-        const relToPlugin = path.resolve(path.dirname(filePath), scriptPathVal);
-        const relToRoot = path.resolve(ROOT_DIR, scriptPathVal);
-        if (!(await fileExists(relToPlugin)) && !(await fileExists(relToRoot))) {
-          errors.push(`${relPath}:${entry.lineNumber}: local script-path '${scriptPathVal}' does not exist`);
-        }
-      }
+    const { parts, unbalanced } = splitScriptParams(paramsStr);
+    if (unbalanced) {
+      errors.push(`${ctxPrefix}: unbalanced braces, brackets, or quotes in [Script] parameters`);
+      continue;
     }
 
-    // Check argument placeholders
-    const argPlaceholderRegex = isLpx ? /\$\{([a-zA-Z0-9_]+)\}/g : /\{([a-zA-Z0-9_]+)\}/g;
-    let phMatch;
-    while ((phMatch = argPlaceholderRegex.exec(paramsStr)) !== null) {
-      const argName = phMatch[1];
-      usedArgs.add(argName);
-      if (!declaredArgs.has(argName)) {
+    let scriptPathVal = '';
+    let hasArgumentParam = false;
+
+    for (const param of parts) {
+      const eqIdx = param.indexOf('=');
+      if (eqIdx <= 0) {
+        errors.push(`${ctxPrefix}: malformed [Script] parameter '${param}'`);
+        continue;
+      }
+      const key = param.slice(0, eqIdx).trim();
+      const val = param.slice(eqIdx + 1).trim();
+
+      if (key === 'script-path') {
+        scriptPathVal = val;
+      } else if (key === 'argument') {
+        hasArgumentParam = true;
+        errors.push(...validateClassicScriptArgument(val, declaredArgs, usedArgs, ctxPrefix));
+      } else if (val.includes('${')) {
         errors.push(
-          `${relPath}:${entry.lineNumber}: placeholder '${phMatch[0]}' has no matching [Argument] entry`
+          `${ctxPrefix}: invalid-plugin-variable: '\${...}' is not valid in parameter '${key}' of http-request/http-response`
         );
       }
+    }
+
+    if (!scriptPathVal) {
+      errors.push(`${ctxPrefix}: missing script-path`);
+    } else if (checkLocalPaths && !/^https?:\/\//i.test(scriptPathVal)) {
+      const relToPlugin = path.resolve(path.dirname(filePath), scriptPathVal);
+      const relToRoot = path.resolve(rootDir, scriptPathVal);
+      if (!(await fileExists(relToPlugin)) && !(await fileExists(relToRoot))) {
+        errors.push(`${ctxPrefix}: local script-path '${scriptPathVal}' does not exist`);
+      }
+    }
+
+    if (!hasArgumentParam) {
+      errors.push(`${ctxPrefix}: missing argument= binding on [Script] rule`);
     }
   }
 
@@ -243,6 +411,11 @@ async function validatePlugin(filePath) {
   }
 
   return errors;
+}
+
+async function validatePlugin(filePath) {
+  const content = await readFile(filePath, 'utf8');
+  return validatePluginContent(content, filePath, { checkLocalPaths: true, rootDir: ROOT_DIR });
 }
 
 async function scanForbiddenReferences() {
@@ -304,7 +477,9 @@ async function main() {
   );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

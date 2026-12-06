@@ -645,16 +645,75 @@
       ;
     return st + (flg & 2);
   };
-  var gzl = function(d) {
-    var l = d.length;
-    return (d[l - 4] | d[l - 3] << 8 | d[l - 2] << 16 | d[l - 1] << 24) >>> 0;
-  };
-  function gunzipSync(data, opts) {
-    var st = gzs(data);
-    if (st + 8 > data.length)
-      err(6, "invalid gzip data");
-    return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(gzl(data)), opts && opts.dictionary);
-  }
+  var Inflate = /* @__PURE__ */ (function() {
+    function Inflate2(opts, cb) {
+      if (typeof opts == "function")
+        cb = opts, opts = {};
+      this.ondata = cb;
+      var dict = opts && opts.dictionary && opts.dictionary.subarray(-32768);
+      this.s = { i: 0, b: dict ? dict.length : 0 };
+      this.o = new u8(32768);
+      this.p = new u8(0);
+      if (dict)
+        this.o.set(dict);
+    }
+    Inflate2.prototype.e = function(c) {
+      if (!this.ondata)
+        err(5);
+      if (this.d)
+        err(4);
+      if (!this.p.length)
+        this.p = c;
+      else if (c.length) {
+        var n = new u8(this.p.length + c.length);
+        n.set(this.p), n.set(c, this.p.length), this.p = n;
+      }
+    };
+    Inflate2.prototype.c = function(final) {
+      this.s.i = +(this.d = final || false);
+      var bts = this.s.b;
+      var dt = inflt(this.p, this.s, this.o);
+      this.ondata(slc(dt, bts, this.s.b), this.d);
+      this.o = slc(dt, this.s.b - 32768), this.s.b = this.o.length;
+      this.p = slc(this.p, this.s.p / 8 | 0), this.s.p &= 7;
+    };
+    Inflate2.prototype.push = function(chunk, final) {
+      this.e(chunk), this.c(final);
+    };
+    return Inflate2;
+  })();
+  var Gunzip = /* @__PURE__ */ (function() {
+    function Gunzip2(opts, cb) {
+      this.v = 1;
+      this.r = 0;
+      Inflate.call(this, opts, cb);
+    }
+    Gunzip2.prototype.push = function(chunk, final) {
+      Inflate.prototype.e.call(this, chunk);
+      this.r += chunk.length;
+      if (this.v) {
+        var p = this.p.subarray(this.v - 1);
+        var s = p.length > 3 ? gzs(p) : 4;
+        if (s > p.length) {
+          if (!final)
+            return;
+        } else if (this.v > 1 && this.onmember) {
+          this.onmember(this.r - p.length);
+        }
+        this.p = p.subarray(s), this.v = 0;
+      }
+      Inflate.prototype.c.call(this, 0);
+      if (this.s.f && !this.s.l) {
+        this.v = shft(this.s.p) + 9;
+        this.s = { i: 0 };
+        this.o = new u8(0);
+        this.push(new u8(0), final);
+      } else if (final) {
+        Inflate.prototype.c.call(this, final);
+      }
+    };
+    return Gunzip2;
+  })();
   var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
   var tds = 0;
   try {
@@ -664,19 +723,79 @@
   }
 
   // src/proto/grpc.ts
-  function unwrapGrpcFrame(body, httpStatus) {
+  var MAX_GRPC_FRAME_BYTES = 4 * 1024 * 1024;
+  var MAX_GRPC_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
+  var GZIP_MIN_BYTES = 18;
+  var GZIP_STREAM_CHUNK_BYTES = 256;
+  function readGzipIsize(rawPayload) {
+    const n = rawPayload.length;
+    return (rawPayload[n - 4] | rawPayload[n - 3] << 8 | rawPayload[n - 2] << 16 | rawPayload[n - 1] << 24) >>> 0;
+  }
+  function boundedGunzip(rawPayload, maxDecompressedBytes) {
+    if (rawPayload.length < GZIP_MIN_BYTES) {
+      return null;
+    }
+    if (rawPayload[0] !== 31 || rawPayload[1] !== 139 || rawPayload[2] !== 8) {
+      return null;
+    }
+    const expectedIsize = readGzipIsize(rawPayload);
+    if (expectedIsize > maxDecompressedBytes) {
+      return null;
+    }
+    const chunks = [];
+    let totalBytes = 0;
+    let limitExceeded = false;
+    let ended = false;
+    const gunzip = new Gunzip((chunk, final) => {
+      if (chunk.length > 0) {
+        totalBytes += chunk.length;
+        if (totalBytes > maxDecompressedBytes) {
+          limitExceeded = true;
+          throw new Error("GRPC_DECOMPRESS_LIMIT_EXCEEDED");
+        }
+        chunks.push(chunk.slice());
+      }
+      if (final) {
+        ended = true;
+      }
+    });
+    try {
+      for (let offset = 0; offset < rawPayload.length; offset += GZIP_STREAM_CHUNK_BYTES) {
+        const end = Math.min(offset + GZIP_STREAM_CHUNK_BYTES, rawPayload.length);
+        gunzip.push(rawPayload.subarray(offset, end), end === rawPayload.length);
+        if (limitExceeded) {
+          return null;
+        }
+      }
+    } catch {
+      return null;
+    }
+    if (limitExceeded || !ended || totalBytes >>> 0 !== expectedIsize) {
+      return null;
+    }
+    const out = new Uint8Array(totalBytes);
+    let pos = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, pos);
+      pos += chunk.length;
+    }
+    return out;
+  }
+  function unwrapGrpcFrame(body, httpStatus, options = {}) {
     if (typeof httpStatus === "number" && httpStatus !== 200) {
       return null;
     }
     if (!(body instanceof Uint8Array) || body.length < 5) {
       return null;
     }
+    const maxFrameBytes = options.maxFrameBytes ?? MAX_GRPC_FRAME_BYTES;
+    const maxDecompressedBytes = options.maxDecompressedBytes ?? MAX_GRPC_DECOMPRESSED_BYTES;
     const flag = body[0];
     if (flag !== 0 && flag !== 1) {
       return null;
     }
     const frameLen = (body[1] << 24 >>> 0) + (body[2] << 16) + (body[3] << 8) + body[4] >>> 0;
-    if (5 + frameLen > body.length) {
+    if (frameLen > maxFrameBytes || 5 + frameLen > body.length) {
       return null;
     }
     const rawPayload = body.subarray(5, 5 + frameLen);
@@ -686,9 +805,16 @@
       if (rawPayload.length === 0) {
         payload = new Uint8Array(0);
       } else {
-        payload = gunzipSync(rawPayload);
+        const decompressed = boundedGunzip(rawPayload, maxDecompressedBytes);
+        if (!decompressed) {
+          return null;
+        }
+        payload = decompressed;
       }
     } else {
+      if (frameLen > maxDecompressedBytes) {
+        return null;
+      }
       payload = rawPayload;
     }
     return {
@@ -791,9 +917,14 @@
     }
     return fields;
   }
-  function getFirstVarint(fields, fieldNumber) {
-    const f = fields.find((item) => item.fieldNumber === fieldNumber && item.wireType === WIRE_TYPE_VARINT);
-    return f?.varint;
+  function getLastVarint(fields, fieldNumber) {
+    for (let i = fields.length - 1; i >= 0; i -= 1) {
+      const f = fields[i];
+      if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_VARINT) {
+        return f.varint;
+      }
+    }
+    return void 0;
   }
 
   // src/sponsorblock/bvid.ts
@@ -829,10 +960,8 @@
 
   // src/sponsorblock/client.ts
   var CACHE_STORE_KEY = "bsb:cache:v1";
-  var LATEST_PREFIX = "bsb:latest:";
   var MAX_CACHE_ENTRIES = 30;
   var CACHE_TTL_MS = 10 * 60 * 1e3;
-  var LATEST_TTL_MS = 15 * 1e3;
   var BSB_TIMEOUT_MS = 3e3;
   function normalizeBsbServer(raw) {
     if (typeof raw !== "string") {
@@ -925,7 +1054,7 @@
     return merged;
   }
   function makeCacheKey(server, categories, bvid, cid) {
-    return `${server}|${categories.join(",")}|${bvid}|${cid || "0"}`;
+    return `${server}|${categories.join(",")}|${bvid}|${cid}`;
   }
   function readCacheMap(now) {
     const raw = storeRead(CACHE_STORE_KEY);
@@ -975,9 +1104,6 @@
     map[key] = { segments, ts: now };
     writeCacheMap(map);
   }
-  function writeLatestContext(kind, ctx) {
-    storeWrite(`${LATEST_PREFIX}${kind}`, JSON.stringify(ctx));
-  }
   async function fetchSegmentsForVideo(config, bvid, cid, logger, now = Date.now()) {
     const cached = readCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, now);
     if (cached !== null) {
@@ -1007,14 +1133,54 @@
   }
 
   // src/handlers/sponsorblock.ts
+  var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
+  function parsePositiveBigInt(value) {
+    if (!value || !/^\d+$/.test(value.trim())) return null;
+    try {
+      const parsed = BigInt(value.trim());
+      return parsed > 0n ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  function parseQueryParams(url) {
+    const out = {};
+    const qIdx = url.indexOf("?");
+    if (qIdx === -1) return out;
+    const hashIdx = url.indexOf("#", qIdx);
+    const query = hashIdx === -1 ? url.slice(qIdx + 1) : url.slice(qIdx + 1, hashIdx);
+    for (const pair of query.split("&")) {
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx <= 0) continue;
+      let key = pair.slice(0, eqIdx);
+      let val = pair.slice(eqIdx + 1);
+      try {
+        key = decodeURIComponent(key);
+        val = decodeURIComponent(val);
+      } catch {
+      }
+      out[key.toLowerCase()] = val;
+    }
+    return out;
+  }
+  function getHeaderCaseInsensitive(headers, name) {
+    if (!headers) return void 0;
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target && typeof v === "string" && v.trim()) {
+        return v.trim();
+      }
+    }
+    return void 0;
+  }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);
     if (!frame || frame.payload.length === 0) return null;
     try {
       const fields = decodeFields(frame.payload);
-      const aid = getFirstVarint(fields, 1);
-      const cid = getFirstVarint(fields, 2) ?? 0n;
-      if (!aid || aid <= 0n) return null;
+      const aid = getLastVarint(fields, 1);
+      const cid = getLastVarint(fields, 2);
+      if (!aid || aid <= 0n || !cid || cid <= 0n) return null;
       return { aid, cid };
     } catch {
       return null;
@@ -1025,57 +1191,95 @@
     if (!frame || frame.payload.length === 0) return null;
     try {
       const fields = decodeFields(frame.payload);
-      const pid = getFirstVarint(fields, 1);
-      const oid = getFirstVarint(fields, 2) ?? 0n;
-      const dmType = getFirstVarint(fields, 3);
-      const segIdx = getFirstVarint(fields, 4) ?? 1n;
-      if (dmType !== 1n || !pid || pid <= 0n) return null;
+      const pid = getLastVarint(fields, 1);
+      const oid = getLastVarint(fields, 2);
+      const dmType = getLastVarint(fields, 3);
+      const segIdx = getLastVarint(fields, 4) ?? 1n;
+      if (dmType !== 1n || !pid || pid <= 0n || !oid || oid <= 0n) return null;
       const segmentIndex = segIdx >= 1n ? Number(segIdx) : 1;
       return { aid: pid, cid: oid, segmentIndex };
     } catch {
       return null;
     }
   }
-  async function handleSponsorBlockRequest(url, reqBody, config, logger) {
+  function resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg) {
+    const query = parseQueryParams(url);
+    if (isDmSeg && query.type !== void 0 && query.type !== "1") {
+      return null;
+    }
+    const rawBvid = query.bvid ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-bvid");
+    const rawAid = (isDmSeg ? query.pid : void 0) ?? query.aid ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-aid");
+    const rawCid = (isDmSeg ? query.oid : void 0) ?? query.cid ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-cid");
+    const rawSegIdx = query.segment_index ?? getHeaderCaseInsensitive(reqHeaders, "x-bili-segment-index");
+    const cidBigInt = parsePositiveBigInt(rawCid);
+    if (!cidBigInt) {
+      return null;
+    }
+    let bvid = null;
+    if (rawBvid && BVID_REGEX.test(rawBvid.trim())) {
+      bvid = rawBvid.trim();
+    } else {
+      const aidBigInt = parsePositiveBigInt(rawAid);
+      if (aidBigInt) {
+        try {
+          bvid = aidToBvid(aidBigInt);
+        } catch {
+          bvid = null;
+        }
+      }
+    }
+    if (!bvid) {
+      return null;
+    }
+    const parsedSeg = parsePositiveBigInt(rawSegIdx);
+    const segmentIndex = parsedSeg ? Number(parsedSeg) : 1;
+    return {
+      bvid,
+      cid: cidBigInt.toString(),
+      segmentIndex
+    };
+  }
+  async function handleSponsorBlockRequest(url, reqBody, config, logger, reqHeaders) {
     if (!config.enableSponsorBlock) return;
     const isDmSeg = url.includes("/bilibili.community.service.dm.v1.DM/DmSegMobile");
     const isViewProgress = url.includes("/bilibili.app.viewunite.v1.View/ViewProgress") || url.includes("/bilibili.app.view.v1.View/ViewProgress");
     if (!isDmSeg && !isViewProgress) return;
     if (isDmSeg && !config.bsbDanmakuHint) return;
-    let kind;
-    let aid;
-    let cid;
-    let segmentIndex;
+    let identity = null;
     if (isDmSeg) {
       const decoded = decodeDmSegMobileReq(reqBody);
-      if (!decoded) return;
-      kind = "dmseg";
-      aid = decoded.aid;
-      cid = decoded.cid;
-      segmentIndex = decoded.segmentIndex;
+      if (decoded) {
+        try {
+          identity = {
+            bvid: aidToBvid(decoded.aid),
+            cid: decoded.cid.toString(),
+            segmentIndex: decoded.segmentIndex
+          };
+        } catch (err2) {
+          logger.warn("Failed to convert aid to bvid:", err2);
+        }
+      }
     } else {
       const decoded = decodeViewProgressReq(reqBody);
-      if (!decoded) return;
-      kind = "viewprogress";
-      aid = decoded.aid;
-      cid = decoded.cid;
+      if (decoded) {
+        try {
+          identity = {
+            bvid: aidToBvid(decoded.aid),
+            cid: decoded.cid.toString(),
+            segmentIndex: 1
+          };
+        } catch (err2) {
+          logger.warn("Failed to convert aid to bvid:", err2);
+        }
+      }
     }
-    let bvid;
-    try {
-      bvid = aidToBvid(aid);
-    } catch (err2) {
-      logger.warn("Failed to convert aid to bvid:", err2);
+    if (!identity) {
+      identity = resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg);
+    }
+    if (!identity) {
       return;
     }
-    const cidStr = cid.toString();
-    writeLatestContext(kind, {
-      bvid,
-      aid: aid.toString(),
-      cid: cidStr,
-      segmentIndex,
-      ts: Date.now()
-    });
-    await fetchSegmentsForVideo(config, bvid, cidStr, logger);
+    await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
   }
 
   // src/entries/bilibili.request.ts
@@ -1088,7 +1292,7 @@
         safeDone({});
         return;
       }
-      await handleSponsorBlockRequest(url, $request?.body, config, logger);
+      await handleSponsorBlockRequest(url, $request?.body, config, logger, $request?.headers);
     } catch (err2) {
       logger.error("Request handler error:", err2);
     }

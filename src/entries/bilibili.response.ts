@@ -238,7 +238,14 @@ async function main(): Promise<void> {
       url.includes('/bilibili.app.view.v1.View/ViewProgress') ||
       url.includes('/bilibili.community.service.dm.v1.DM/DmSegMobile')
     ) {
-      const res = await handleSponsorBlockResponse(url, $request?.body, frame.payload, config, logger);
+      const res = await handleSponsorBlockResponse(
+        url,
+        $request?.body,
+        frame.payload,
+        config,
+        logger,
+        $request?.headers
+      );
       if (res.changed) {
         logger.info(`Injected SponsorBlock data for ${url}`);
         safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
