@@ -1083,6 +1083,175 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(dmDisabled.doneResult).toEqual({});
   });
 
+  it('6c) clamps DmSegMobile forward/returnJump danmaku & notifications to videoDuration (end-of-video visibility, OOB skip, and 359s/360s 6-min boundary)', async () => {
+    const aid = 114782732553975n; // BV1Yo3sz6EbG
+
+    // Case A: [90, 110] + OOB [110, 120] on videoDuration=100 -> chapters [0..90, 90..100],
+    // forward jumps to 100000 (01:40), returnJump placed at 99000 (strictly < 100s) -> airborne:90000
+    {
+      const store = new Map<string, string>();
+      const cid = 111222333n;
+      const mockJson = JSON.stringify([
+        { actionType: 'skip', category: 'outro', segment: [90, 110], cid: '111222333', videoDuration: 100 },
+        { actionType: 'skip', category: 'sponsor', segment: [110, 120], cid: '111222333', videoDuration: 100 },
+      ]);
+      const vpReq = wrapGrpcFrame(encodeFields([makeVarintField(1, aid), makeVarintField(2, cid)]), 0);
+      const dmReq1 = wrapGrpcFrame(
+        encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 1)]),
+        0
+      );
+      const arg = {
+        enableSponsorBlock: true,
+        bsbDanmakuHint: true,
+        bsbReturnJump: true,
+        bsbNotify: true,
+        logLevel: 'off',
+      };
+
+      const vpResp = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress', body: vpReq },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: arg,
+        store,
+        httpMock: () => ({ status: 200, body: mockJson }),
+      });
+      expect(extractViewProgressPoints(vpResp.doneResult.body)).toEqual([
+        { from: 0, to: 90, content: '正片' },
+        { from: 90, to: 100, content: '🔵 片尾' },
+      ]);
+      expect(vpResp.notifications).toHaveLength(1);
+      expect(vpResp.notifications[0]?.content).toContain('🔵 片尾 01:30→01:40');
+      expect(vpResp.notifications[0]?.content).not.toContain('01:50');
+
+      const dmResp = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile', body: dmReq1 },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: arg,
+        store,
+      });
+      const elems = decodeFields(unwrapGrpcFrame(dmResp.doneResult.body, 200)!.payload)
+        .filter((f) => f.fieldNumber === 1)
+        .map((f) => decodeFields(f.bytes!));
+      expect(elems.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([90000, 96000, 99000]);
+      expect(getLastString(elems[0]!, 10)).toBe('airborne:100000');
+      expect(getLastString(elems[0]!, 7)).toBe('【🪂空降 ▸ 🔵片尾】点此跳至 01:40 ⏩');
+      expect(getLastString(elems[2]!, 10)).toBe('airborne:90000');
+      expect(getLastString(elems[2]!, 7)).toBe('【↩回看 ▸ 🔵片尾起点】点此回到 01:30');
+    }
+
+    // Case B: Pure OOB [110, 120] on videoDuration=100 -> both ViewProgress and DmSegMobile pass through {}
+    {
+      const store = new Map<string, string>();
+      const cid = 111222334n;
+      const mockOob = JSON.stringify([
+        { actionType: 'skip', category: 'sponsor', segment: [110, 120], cid: '111222334', videoDuration: 100 },
+      ]);
+      const dmReq1 = wrapGrpcFrame(
+        encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 1)]),
+        0
+      );
+      const dmOob = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile', body: dmReq1 },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: { enableSponsorBlock: true, bsbDanmakuHint: true, bsbReturnJump: true, bsbNotify: true, logLevel: 'off' },
+        store,
+        httpMock: () => ({ status: 200, body: mockOob }),
+      });
+      expect(dmOob.doneResult).toEqual({});
+      expect(dmOob.notifications).toHaveLength(0);
+    }
+
+    // Case C: [350, 380] on videoDuration=359 -> seg1 gets forward (350s, 356s -> 05:59) + return @ 358s;
+    // non-existent seg2 passes through {} untouched!
+    {
+      const store = new Map<string, string>();
+      const cid = 111222335n;
+      const mock359 = JSON.stringify([
+        { actionType: 'skip', category: 'outro', segment: [350, 380], cid: '111222335', videoDuration: 359 },
+      ]);
+      const dmReq1 = wrapGrpcFrame(
+        encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 1)]),
+        0
+      );
+      const dmReq2 = wrapGrpcFrame(
+        encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 2)]),
+        0
+      );
+      const arg = { enableSponsorBlock: true, bsbDanmakuHint: true, bsbReturnJump: true, bsbNotify: false, logLevel: 'off' };
+
+      const seg1Resp = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile', body: dmReq1 },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: arg,
+        store,
+        httpMock: () => ({ status: 200, body: mock359 }),
+      });
+      const elems1 = decodeFields(unwrapGrpcFrame(seg1Resp.doneResult.body, 200)!.payload)
+        .filter((f) => f.fieldNumber === 1)
+        .map((f) => decodeFields(f.bytes!));
+      expect(elems1.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([350000, 356000, 358000]);
+      expect(getLastString(elems1[0]!, 10)).toBe('airborne:359000');
+      expect(getLastString(elems1[0]!, 7)).toBe('【🪂空降 ▸ 🔵片尾】点此跳至 05:59 ⏩');
+      expect(getLastString(elems1[2]!, 10)).toBe('airborne:350000');
+      expect(getLastString(elems1[2]!, 7)).toBe('【↩回看 ▸ 🔵片尾起点】点此回到 05:50');
+
+      const seg2Resp = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile', body: dmReq2 },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: arg,
+        store,
+      });
+      expect(seg2Resp.doneResult).toEqual({});
+    }
+
+    // Case D: [350, 365] on exact 6-min videoDuration=360 -> return lands at 359000 in seg1, seg2 untouched {}
+    {
+      const store = new Map<string, string>();
+      const cid = 111222336n;
+      const mock360 = JSON.stringify([
+        { actionType: 'skip', category: 'outro', segment: [350, 365], cid: '111222336', videoDuration: 360 },
+      ]);
+      const dmReq1 = wrapGrpcFrame(
+        encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 1)]),
+        0
+      );
+      const dmReq2 = wrapGrpcFrame(
+        encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 2)]),
+        0
+      );
+      const arg = { enableSponsorBlock: true, bsbDanmakuHint: true, bsbReturnJump: true, bsbNotify: false, logLevel: 'off' };
+
+      const seg1Resp = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile', body: dmReq1 },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: arg,
+        store,
+        httpMock: () => ({ status: 200, body: mock360 }),
+      });
+      const elems1 = decodeFields(unwrapGrpcFrame(seg1Resp.doneResult.body, 200)!.payload)
+        .filter((f) => f.fieldNumber === 1)
+        .map((f) => decodeFields(f.bytes!));
+      expect(elems1.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([350000, 356000, 359000]);
+      expect(getLastString(elems1[0]!, 10)).toBe('airborne:360000');
+      expect(getLastString(elems1[2]!, 10)).toBe('airborne:350000');
+
+      const seg2Resp = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile', body: dmReq2 },
+        response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+        argument: arg,
+        store,
+      });
+      expect(seg2Resp.doneResult).toEqual({});
+    }
+  });
+
   it('7) prevents cross-video and cross-cid SponsorBlock leakage on interleaved/missing-body requests', async () => {
     const sharedStore = new Map<string, string>();
     const aidA = 170001n; // BV17x411w7KC

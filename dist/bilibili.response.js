@@ -2829,6 +2829,7 @@
   var SEGMENT_WINDOW_MS = 36e4;
   var REMINDER_INTERVAL_MS = 6e3;
   var REMINDER_END_GUARD_MS = 3e3;
+  var RETURN_END_MARGIN_MS = 1e3;
   var MAX_REMINDERS_PER_SEGMENT = 3;
   var AIRBORNE_DANMAKU_ATTR = 1048576;
   var AIRBORNE_DANMAKU_FONTSIZE = 36;
@@ -2860,14 +2861,33 @@
       return { payload, changed: false };
     }
     const returnJump = options?.returnJump === true;
+    const resolvedDuration = resolveMaxVideoDuration(segments, options?.videoDuration);
+    const durationMs = resolvedDuration !== void 0 ? Math.floor(resolvedDuration * 1e3) : void 0;
     const idx = segmentIndex >= 1 ? Math.floor(segmentIndex) : 1;
     const windowStartMs = (idx - 1) * SEGMENT_WINDOW_MS;
     const windowEndMs = idx * SEGMENT_WINDOW_MS;
     const planned = [];
     for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
       const seg = segments[segIdx];
-      const startMs = Math.max(0, Math.floor(seg.start * 1e3));
-      const endMs = Math.max(startMs + 1e3, Math.floor(seg.end * 1e3));
+      if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) {
+        continue;
+      }
+      const effectiveStart = Math.max(0, seg.start);
+      let effectiveEnd = seg.end;
+      if (resolvedDuration !== void 0) {
+        effectiveEnd = Math.min(resolvedDuration, effectiveEnd);
+      }
+      if (effectiveEnd - effectiveStart < 1) {
+        continue;
+      }
+      const startMs = Math.max(0, Math.floor(effectiveStart * 1e3));
+      let endMs = Math.floor(effectiveEnd * 1e3);
+      if (durationMs !== void 0) {
+        endMs = Math.min(durationMs, endMs);
+      }
+      if (endMs - startMs < 1e3) {
+        continue;
+      }
       for (let k = 0; k < MAX_REMINDERS_PER_SEGMENT; k += 1) {
         const progressMs = startMs + k * REMINDER_INTERVAL_MS;
         if (k > 0 && progressMs > endMs - REMINDER_END_GUARD_MS) {
@@ -2881,20 +2901,23 @@
             progressMs,
             targetMs: endMs,
             category: seg.category,
-            targetSec: seg.end
+            targetSec: effectiveEnd
           });
         }
       }
-      if (returnJump && endMs >= windowStartMs && endMs < windowEndMs) {
-        const returnId = RETURN_DANMAKU_ID_BASE + BigInt(endMs) * 1000n + BigInt(segIdx);
-        planned.push({
-          kind: "return",
-          id: returnId,
-          progressMs: endMs,
-          targetMs: startMs,
-          category: seg.category,
-          targetSec: seg.start
-        });
+      if (returnJump) {
+        const returnProgressMs = durationMs !== void 0 && endMs > durationMs - RETURN_END_MARGIN_MS ? Math.max(startMs, durationMs - RETURN_END_MARGIN_MS) : endMs;
+        if (returnProgressMs >= windowStartMs && returnProgressMs < windowEndMs) {
+          const returnId = RETURN_DANMAKU_ID_BASE + BigInt(returnProgressMs) * 1000n + BigInt(segIdx);
+          planned.push({
+            kind: "return",
+            id: returnId,
+            progressMs: returnProgressMs,
+            targetMs: startMs,
+            category: seg.category,
+            targetSec: effectiveStart
+          });
+        }
       }
     }
     if (planned.length === 0) {
@@ -3187,21 +3210,31 @@
     storeWrite(NOTIFY_STORE_KEY, JSON.stringify(map));
   }
   function maybeNotifySponsorBlockHit(bvid, cid, segments, now) {
-    if (segments.length === 0) return;
+    const resolvedDuration = resolveMaxVideoDuration(segments);
+    const effectiveSegments = [];
+    for (const seg of segments) {
+      if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) continue;
+      const start = Math.max(0, seg.start);
+      const end = resolvedDuration !== void 0 ? Math.min(resolvedDuration, seg.end) : seg.end;
+      if (end - start >= 1) {
+        effectiveSegments.push({ start, end, category: seg.category });
+      }
+    }
+    if (effectiveSegments.length === 0) return;
     const dedupKey = `${bvid}:${cid}`;
     const map = readNotifyDedupMap(now);
     if (map[dedupKey] !== void 0) {
       return;
     }
-    const first = segments[0];
+    const first = effectiveSegments[0];
     let content;
-    if (segments.length === 1) {
+    if (effectiveSegments.length === 1) {
       content = `已标记 ${getCategoryChapterLabel(first.category)} ${formatTimestamp(first.start)}→${formatTimestamp(
         first.end
       )}，开启弹幕可点击空降或拖动进度条跳过`;
     } else {
-      const preview = segments.slice(0, 3).map((s) => `${getCategoryChapterLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`).join(" · ");
-      const suffix = segments.length > 3 ? ` 等 ${segments.length} 处` : "";
+      const preview = effectiveSegments.slice(0, 3).map((s) => `${getCategoryChapterLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`).join(" · ");
+      const suffix = effectiveSegments.length > 3 ? ` 等 ${effectiveSegments.length} 处` : "";
       content = `已标记 ${preview}${suffix}，开启弹幕可点击空降或拖动进度条跳过`;
     }
     const sent = notify("B站空降助手", bvid, content);

@@ -1228,6 +1228,63 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     const seg1RetAgain = injectDmSegMobile(seg1Ret.payload, segments, 1, '123456', 1700000000, { returnJump: true });
     expect(seg1RetAgain.changed).toBe(false);
     expect(decodeFields(seg1RetAgain.payload).filter((f) => f.fieldNumber === 1)).toHaveLength(8);
+
+    // P2 regression: videoDuration clamping for forward & returnJump danmaku
+    // 1) [90, 110] with videoDuration=100 -> clamped to [90, 100]; forward targets 100000 (01:40);
+    //    returnJump placed at 99000 (1s before video end, strictly inside playable timeline) -> airborne:90000
+    // 2) [110, 120] with videoDuration=100 -> completely out-of-bounds, skipped entirely!
+    const clampedSegs = [
+      { start: 90, end: 110, category: 'outro', videoDuration: 100 },
+      { start: 110, end: 120, category: 'sponsor', videoDuration: 100 },
+    ];
+    const clampedRes = injectDmSegMobile(baseReply, clampedSegs, 1, '123456', 1700000000, { returnJump: true });
+    expect(clampedRes.changed).toBe(true);
+    const clampedElems = decodeFields(clampedRes.payload).filter((f) => f.fieldNumber === 1).slice(1).map((f) => decodeFields(f.bytes!));
+    // 2 forward (90000, 96000) + 1 return (99000); [110, 120] completely skipped
+    expect(clampedElems).toHaveLength(3);
+    expect(Number(getLastVarint(clampedElems[0]!, 2))).toBe(90000);
+    expect(getLastString(clampedElems[0]!, 10)).toBe('airborne:100000');
+    expect(getLastString(clampedElems[0]!, 7)).toBe('【🪂空降 ▸ 🔵片尾】点此跳至 01:40 ⏩');
+    expect(Number(getLastVarint(clampedElems[1]!, 2))).toBe(96000);
+    expect(getLastString(clampedElems[1]!, 10)).toBe('airborne:100000');
+    expect(Number(getLastVarint(clampedElems[2]!, 2))).toBe(99000);
+    expect(getLastString(clampedElems[2]!, 10)).toBe('airborne:90000');
+    expect(getLastString(clampedElems[2]!, 7)).toBe('【↩回看 ▸ 🔵片尾起点】点此回到 01:30');
+
+    // Pure out-of-bounds segment returns changed: false (zero forward, zero return)
+    const pureOob = injectDmSegMobile(
+      baseReply,
+      [{ start: 110, end: 120, category: 'sponsor', videoDuration: 100 }],
+      1,
+      '123456',
+      1700000000,
+      { returnJump: true }
+    );
+    expect(pureOob.changed).toBe(false);
+
+    // 3) [350, 380] with videoDuration=359 -> clamped to [350, 359]:
+    //    seg1 gets forward (350000, 356000 -> airborne:359000, 05:59) + return @ 358000 -> airborne:350000;
+    //    seg2 (non-existent 2nd 6-min window) gets NOTHING (changed: false)!
+    const overhang359 = [{ start: 350, end: 380, category: 'outro', videoDuration: 359 }];
+    const ov359Seg1 = injectDmSegMobile(baseReply, overhang359, 1, '123456', 1700000000, { returnJump: true });
+    expect(ov359Seg1.changed).toBe(true);
+    const ov359Elems1 = decodeFields(ov359Seg1.payload).filter((f) => f.fieldNumber === 1).slice(1).map((f) => decodeFields(f.bytes!));
+    expect(ov359Elems1.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([350000, 356000, 358000]);
+    expect(getLastString(ov359Elems1[0]!, 10)).toBe('airborne:359000');
+    expect(getLastString(ov359Elems1[0]!, 7)).toBe('【🪂空降 ▸ 🔵片尾】点此跳至 05:59 ⏩');
+    expect(getLastString(ov359Elems1[2]!, 10)).toBe('airborne:350000');
+    expect(getLastString(ov359Elems1[2]!, 7)).toBe('【↩回看 ▸ 🔵片尾起点】点此回到 05:50');
+    const ov359Seg2 = injectDmSegMobile(baseReply, overhang359, 2, '123456', 1700000000, { returnJump: true });
+    expect(ov359Seg2.changed).toBe(false);
+
+    // 4) [350, 365] with exact 6-minute videoDuration=360 -> return lands at 359000 in seg1, NOT seg2!
+    const exact360 = [{ start: 350, end: 365, category: 'outro', videoDuration: 360 }];
+    const ex360Seg1 = injectDmSegMobile(baseReply, exact360, 1, '123456', 1700000000, { returnJump: true });
+    const ex360Elems1 = decodeFields(ex360Seg1.payload).filter((f) => f.fieldNumber === 1).slice(1).map((f) => decodeFields(f.bytes!));
+    expect(ex360Elems1.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([350000, 356000, 359000]);
+    expect(getLastString(ex360Elems1[0]!, 10)).toBe('airborne:360000');
+    expect(getLastString(ex360Elems1[2]!, 10)).toBe('airborne:350000');
+    expect(injectDmSegMobile(baseReply, exact360, 2, '123456', 1700000000, { returnJump: true }).changed).toBe(false);
   });
 
   it('uses fixed 32-slot trace keys with Loon null-delete contract, conflict tombstones, write-failure fallback, and 130-request physical bound', async () => {

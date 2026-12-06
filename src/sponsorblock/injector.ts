@@ -42,6 +42,7 @@ export interface VideoPointData {
 
 export interface InjectDmSegMobileOptions {
   returnJump?: boolean;
+  videoDuration?: number;
 }
 
 export function formatTimestamp(seconds: number): string {
@@ -86,7 +87,7 @@ export function encodeVideoPoint(point: VideoPointData): ProtoField[] {
   return fields;
 }
 
-function resolveMaxVideoDuration(
+export function resolveMaxVideoDuration(
   segments: readonly SkipSegment[],
   explicitDuration?: number
 ): number | undefined {
@@ -346,6 +347,7 @@ export function injectLegacyViewProgress(
 const SEGMENT_WINDOW_MS = 360000; // 6 minutes per danmaku segment
 const REMINDER_INTERVAL_MS = 6000;
 const REMINDER_END_GUARD_MS = 3000;
+const RETURN_END_MARGIN_MS = 1000; // Keep end-of-video return danmaku inside playable timeline
 const MAX_REMINDERS_PER_SEGMENT = 3;
 const AIRBORNE_DANMAKU_ATTR = 1048576; // 1 << 20
 const AIRBORNE_DANMAKU_FONTSIZE = 36; // Large Bilibili danmaku font for low-opacity visibility
@@ -388,6 +390,8 @@ export function injectDmSegMobile(
   }
 
   const returnJump = options?.returnJump === true;
+  const resolvedDuration = resolveMaxVideoDuration(segments, options?.videoDuration);
+  const durationMs = resolvedDuration !== undefined ? Math.floor(resolvedDuration * 1000) : undefined;
   const idx = segmentIndex >= 1 ? Math.floor(segmentIndex) : 1;
   const windowStartMs = (idx - 1) * SEGMENT_WINDOW_MS;
   const windowEndMs = idx * SEGMENT_WINDOW_MS;
@@ -404,8 +408,27 @@ export function injectDmSegMobile(
   const planned: PlannedDanmaku[] = [];
   for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
     const seg = segments[segIdx]!;
-    const startMs = Math.max(0, Math.floor(seg.start * 1000));
-    const endMs = Math.max(startMs + 1000, Math.floor(seg.end * 1000));
+    if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) {
+      continue;
+    }
+
+    const effectiveStart = Math.max(0, seg.start);
+    let effectiveEnd = seg.end;
+    if (resolvedDuration !== undefined) {
+      effectiveEnd = Math.min(resolvedDuration, effectiveEnd);
+    }
+    if (effectiveEnd - effectiveStart < 1) {
+      continue;
+    }
+
+    const startMs = Math.max(0, Math.floor(effectiveStart * 1000));
+    let endMs = Math.floor(effectiveEnd * 1000);
+    if (durationMs !== undefined) {
+      endMs = Math.min(durationMs, endMs);
+    }
+    if (endMs - startMs < 1000) {
+      continue;
+    }
 
     for (let k = 0; k < MAX_REMINDERS_PER_SEGMENT; k += 1) {
       const progressMs = startMs + k * REMINDER_INTERVAL_MS;
@@ -423,24 +446,33 @@ export function injectDmSegMobile(
           progressMs,
           targetMs: endMs,
           category: seg.category,
-          targetSec: seg.end,
+          targetSec: effectiveEnd,
         });
       }
     }
 
-    if (returnJump && endMs >= windowStartMs && endMs < windowEndMs) {
-      const returnId =
-        RETURN_DANMAKU_ID_BASE +
-        BigInt(endMs) * 1000n +
-        BigInt(segIdx);
-      planned.push({
-        kind: 'return',
-        id: returnId,
-        progressMs: endMs,
-        targetMs: startMs,
-        category: seg.category,
-        targetSec: seg.start,
-      });
+    if (returnJump) {
+      // Keep return-jump danmaku inside the playable timeline (at least 1s before known video end,
+      // clamped to startMs) so end-of-video outros remain visible and never spill into a non-existent
+      // next 6-minute window (e.g. exact 360s video or segment.end > videoDuration).
+      const returnProgressMs =
+        durationMs !== undefined && endMs > durationMs - RETURN_END_MARGIN_MS
+          ? Math.max(startMs, durationMs - RETURN_END_MARGIN_MS)
+          : endMs;
+      if (returnProgressMs >= windowStartMs && returnProgressMs < windowEndMs) {
+        const returnId =
+          RETURN_DANMAKU_ID_BASE +
+          BigInt(returnProgressMs) * 1000n +
+          BigInt(segIdx);
+        planned.push({
+          kind: 'return',
+          id: returnId,
+          progressMs: returnProgressMs,
+          targetMs: startMs,
+          category: seg.category,
+          targetSec: effectiveStart,
+        });
+      }
     }
   }
 

@@ -16,6 +16,7 @@ import {
   injectDmSegMobile,
   injectLegacyViewProgress,
   injectViewUniteViewProgress,
+  resolveMaxVideoDuration,
 } from '../sponsorblock/injector.js';
 
 export interface DecodedViewProgressReq {
@@ -471,25 +472,35 @@ function maybeNotifySponsorBlockHit(
   segments: readonly SkipSegment[],
   now: number
 ): void {
-  if (segments.length === 0) return;
+  const resolvedDuration = resolveMaxVideoDuration(segments);
+  const effectiveSegments: Array<{ start: number; end: number; category: string }> = [];
+  for (const seg of segments) {
+    if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) continue;
+    const start = Math.max(0, seg.start);
+    const end = resolvedDuration !== undefined ? Math.min(resolvedDuration, seg.end) : seg.end;
+    if (end - start >= 1) {
+      effectiveSegments.push({ start, end, category: seg.category });
+    }
+  }
+  if (effectiveSegments.length === 0) return;
   const dedupKey = `${bvid}:${cid}`;
   const map = readNotifyDedupMap(now);
   if (map[dedupKey] !== undefined) {
     return;
   }
 
-  const first = segments[0]!;
+  const first = effectiveSegments[0]!;
   let content: string;
-  if (segments.length === 1) {
+  if (effectiveSegments.length === 1) {
     content = `已标记 ${getCategoryChapterLabel(first.category)} ${formatTimestamp(first.start)}→${formatTimestamp(
       first.end
     )}，开启弹幕可点击空降或拖动进度条跳过`;
   } else {
-    const preview = segments
+    const preview = effectiveSegments
       .slice(0, 3)
       .map((s) => `${getCategoryChapterLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`)
       .join(' · ');
-    const suffix = segments.length > 3 ? ` 等 ${segments.length} 处` : '';
+    const suffix = effectiveSegments.length > 3 ? ` 等 ${effectiveSegments.length} 处` : '';
     content = `已标记 ${preview}${suffix}，开启弹幕可点击空降或拖动进度条跳过`;
   }
 
