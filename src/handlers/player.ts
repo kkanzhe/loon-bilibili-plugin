@@ -254,15 +254,12 @@ const COMMERCIAL_URL_HOST_SUFFIXES = [
 ] as const;
 
 const COMMERCIAL_APP_SCHEME_PATTERN =
-  /(?:^|[\s"'<>()[\]{}])(?:(?:tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning):\/\/|bilibili:\/\/(?:mall|cm|ad|goods|vip\/buy)(?:[/?#]|$))/i;
+  /(?:^|[\s"'<>()[\]{}])(?:(?:tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao):\/\/|bilibili:\/\/(?:mall|cm|ad|goods|vip\/buy)(?:[/?#]|$))/i;
 
 const HTTP_URL_EXTRACT_REGEX = /https?:\/\/[^\s"'<>()[\]{}]+/gi;
 
-const COMMERCIAL_COMMAND_DM_URL_PATTERN =
-  /(?:(?:^|[/.])(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com)(?:[:/?#]|$)|b23\.tv\/cm)/i;
-
-const COMMERCIAL_COMMAND_DM_PATTERN =
-  /(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
+const COMMERCIAL_BARE_TEXT_PATTERN =
+  /(?:(?:^|[^a-z0-9.-])(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com)(?:$|[^a-z0-9.-])|(?:^|[^a-z0-9.-])b23\.tv\/cm(?:[/?#-]|$)|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
 
 const STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
   'ad_id',
@@ -278,6 +275,11 @@ function hostMatchesSuffix(host: string, suffix: string): boolean {
   return host === suffix || host.endsWith(`.${suffix}`);
 }
 
+/**
+ * Pure-JS HTTP(S) URL commercial host parser (no `globalThis.URL` dependency).
+ * Extracts real hostname after stripping optional `userinfo@`, `:port`, and trailing `.`,
+ * and matches strictly on DNS label boundaries. Never scans pathname/query/hash of non-commercial hosts.
+ */
 function isCommercialHttpUrl(rawUrl: string): boolean {
   const match = /^https?:\/\/([^/?#]+)(\/[^?#]*)?/i.exec(rawUrl);
   if (!match) return false;
@@ -288,6 +290,7 @@ function isCommercialHttpUrl(rawUrl: string): boolean {
   }
   const colonIdx = authority.indexOf(':');
   const host = (colonIdx !== -1 ? authority.slice(0, colonIdx) : authority).replace(/\.+$/, '');
+  if (!host) return false;
   const pathname = (match[2] ?? '').toLowerCase();
 
   for (const suffix of COMMERCIAL_URL_HOST_SUFFIXES) {
@@ -295,7 +298,7 @@ function isCommercialHttpUrl(rawUrl: string): boolean {
       return true;
     }
   }
-  if (hostMatchesSuffix(host, 'b23.tv') && pathname.startsWith('/cm')) {
+  if (host === 'b23.tv' && /^\/cm(?:[/?#-]|$)/i.test(pathname)) {
     return true;
   }
   return false;
@@ -316,12 +319,36 @@ function containsCommercialUrl(text: string): boolean {
   return false;
 }
 
+function stripHttpUrls(text: string): string {
+  if (!text) return '';
+  return text.replace(HTTP_URL_EXTRACT_REGEX, ' ');
+}
+
 function hasNonEmptyValue(val: unknown): boolean {
   if (val === null || val === undefined || val === false || val === 0) return false;
   if (typeof val === 'string') return val.trim().length > 0;
   if (Array.isArray(val)) return val.length > 0;
   if (typeof val === 'object') return Object.keys(val as Record<string, unknown>).length > 0;
   return true;
+}
+
+function collectExtraStringValues(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (value.trim().length > 0) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectExtraStringValues(item, out, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      collectExtraStringValues(v, out, depth + 1);
+    }
+  }
 }
 
 function isCommercialCommandDm(bytes: Uint8Array): boolean {
@@ -343,9 +370,8 @@ function isCommercialCommandDm(bytes: Uint8Array): boolean {
     const content = getLastString(fields, 5) ?? '';
     const extra = getLastString(fields, 9) ?? '';
 
-    // Always drop if content or extra contains an actual commercial/promotional URL (with scheme),
-    // even when extra JSON claims is_ad === false.
-    if (containsCommercialUrl(content) || containsCommercialUrl(extra)) {
+    // Always drop if content contains an actual commercial HTTP(S) URL or commercial app scheme.
+    if (containsCommercialUrl(content)) {
       return true;
     }
 
@@ -363,24 +389,51 @@ function isCommercialCommandDm(bytes: Uint8Array): boolean {
               return true;
             }
           }
+          // Check decoded URL fields with the unified pure-JS hostname & app-scheme parser
+          // (handles JSON \/ and \u002f escapes without unanchored substring false positives).
           for (const urlKey of EXTRA_URL_KEYS) {
             const urlVal = obj[urlKey];
-            if (typeof urlVal === 'string' && COMMERCIAL_COMMAND_DM_URL_PATTERN.test(urlVal)) {
+            if (typeof urlVal === 'string' && containsCommercialUrl(urlVal)) {
               return true;
             }
           }
-          // When extra JSON explicitly declares is_ad === false with no actual commercial URL
-          // and no structured commercial fields, do not drop solely because prose mentions a bare domain.
+          // Also check any other decoded string values in extra for commercial URLs/schemes.
+          const extraStrings: string[] = [];
+          collectExtraStringValues(obj, extraStrings);
+          for (const s of extraStrings) {
+            if (containsCommercialUrl(s)) {
+              return true;
+            }
+          }
+          // When extra JSON explicitly declares is_ad === false with no commercial URLs or
+          // structured commercial fields, preserve prose mentions of bare domains and doc URLs.
           if (obj.is_ad === false) {
             return false;
           }
+          // When is_ad is not explicitly false, strip already-verified non-commercial HTTP(S)
+          // URLs before fallback bare-domain text matching so path/query segments never false-match.
+          if (COMMERCIAL_BARE_TEXT_PATTERN.test(stripHttpUrls(content))) {
+            return true;
+          }
+          for (const s of extraStrings) {
+            if (COMMERCIAL_BARE_TEXT_PATTERN.test(stripHttpUrls(s))) {
+              return true;
+            }
+          }
+          return false;
         }
       } catch {
-        // Fall through to pattern check for malformed JSON
+        // Fall through to non-JSON extra handling
       }
     }
 
-    return COMMERCIAL_COMMAND_DM_PATTERN.test(extra) || COMMERCIAL_COMMAND_DM_PATTERN.test(content);
+    if (containsCommercialUrl(extra)) {
+      return true;
+    }
+    return (
+      COMMERCIAL_BARE_TEXT_PATTERN.test(stripHttpUrls(extra)) ||
+      COMMERCIAL_BARE_TEXT_PATTERN.test(stripHttpUrls(content))
+    );
   } catch {
     return false;
   }

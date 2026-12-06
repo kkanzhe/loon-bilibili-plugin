@@ -524,6 +524,84 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     ]);
   });
 
+  it('4c) DmView bundle (no global URL/URLSearchParams): parses real hostnames & JSON-escaped schemes across url/link/jump_url/target_url without path/query false positives', async () => {
+    const keepDefs: Array<{ cmd: string; label: string; extra: string; unknown?: Uint8Array }> = [
+      { cmd: '#LINK#', label: 'keep-url-vip-path-false', extra: '{"is_ad":false,"url":"https://docs.example.test/vip.com/manual"}' },
+      { cmd: '#LINK#', label: 'keep-link-3cn-query-false', extra: '{"is_ad":false,"link":"https://docs.example.test/?topic=/3.cn/manual"}' },
+      { cmd: '#LINK#', label: 'keep-jump-jd-path-false', extra: '{"is_ad":false,"jump_url":"https://docs.example.test/jd.com/guide"}' },
+      { cmd: '#LINK#', label: 'keep-target-vip-path-noflag', extra: '{"target_url":"https://docs.example.test/vip.com/manual"}' },
+      { cmd: '#LINK#', label: 'keep-url-3cn-query-noflag', extra: '{"url":"https://docs.example.test/?topic=/3.cn/manual"}' },
+      { cmd: '#LINK#', label: 'keep-link-jd-path-noflag', extra: '{"link":"https://docs.example.test/jd.com/guide"}' },
+      { cmd: '#LINK#', label: 'keep-notjd', extra: '{"url":"https://notjd.com/"}' },
+      { cmd: '#LINK#', label: 'keep-jd-prefix-host', extra: '{"url":"https://jd.com.example.test/"}' },
+      { cmd: '#LINK#', label: 'keep-userinfo', extra: '{"url":"https://jd.com@docs.example.test/"}' },
+      { cmd: '#LINK#', label: 'keep-bili-video', extra: '{"jump_url":"bilibili://video/123"}' },
+      { cmd: '#VOTE#', label: 'keep-vote', extra: '{"q":"1"}', unknown: new Uint8Array([0x11, 0x22]) },
+      { cmd: '#ATTENTION#', label: 'keep-attention', extra: '{"type":2}' },
+      { cmd: '#UP#', label: 'keep-up', extra: '{"icon":"x"}' },
+      { cmd: '#GRADE#', label: 'keep-grade', extra: '{"score":5}' },
+    ];
+
+    const dropDefs: Array<{ label: string; extra: string }> = [
+      { label: 'drop-upper-port-dot', extra: '{"is_ad":false,"url":"HTTPS://ITEM.JD.COM.:8443/p"}' },
+      { label: 'drop-3cn', extra: '{"is_ad":false,"link":"https://3.cn/abc"}' },
+      { label: 'drop-vip', extra: '{"is_ad":false,"jump_url":"https://vip.com/x"}' },
+      { label: 'drop-b23-cm-ad', extra: '{"is_ad":false,"target_url":"https://b23.tv/cm-ad"}' },
+      { label: 'drop-tbopen-slash', extra: '{"is_ad":false,"url":"tbopen:\\/\\/item"}' },
+      { label: 'drop-tbopen-unicode', extra: '{"is_ad":false,"url":"tbopen:\\u002f\\u002fitem"}' },
+    ];
+
+    const allCmds = [
+      ...keepDefs.map((d) =>
+        makeMessageField(1, [
+          makeStringField(4, d.cmd),
+          makeStringField(5, d.label),
+          makeStringField(9, d.extra),
+          ...(d.unknown ? [makeBytesField(909, d.unknown)] : []),
+        ])
+      ),
+      ...dropDefs.map((d) =>
+        makeMessageField(1, [
+          makeStringField(4, '#LINK#'),
+          makeStringField(5, d.label),
+          makeStringField(9, d.extra),
+        ])
+      ),
+    ];
+
+    const payload = encodeFields([
+      makeMessageField(22, [...allCmds, makeBytesField(778, new Uint8Array([0xaa, 0xbb]))]),
+      makeBytesField(889, new Uint8Array([0xcc, 0xdd])),
+    ]);
+
+    const res = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmView' },
+      response: { status: 200, body: wrapGrpcFrame(payload, 0) },
+      argument: { removePauseAd: true, logLevel: 'off' },
+    });
+
+    const outFields = decodeFields(unwrapGrpcFrame(res.doneResult.body, 200)!.payload);
+    expect(getLastBytes(outFields, 889)).toEqual(new Uint8Array([0xcc, 0xdd]));
+
+    const cmdFields = decodeFields(getLastBytes(outFields, 22)!);
+    expect(getLastBytes(cmdFields, 778)).toEqual(new Uint8Array([0xaa, 0xbb]));
+
+    const kept = cmdFields
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => {
+        const ef = decodeFields(f.bytes!);
+        return {
+          cmd: getLastString(ef, 4),
+          label: getLastString(ef, 5),
+          unknown: getLastBytes(ef, 909),
+        };
+      });
+
+    expect(kept.map((k) => k.label)).toEqual(keepDefs.map((d) => d.label));
+    expect(kept.find((k) => k.label === 'keep-vote')?.unknown).toEqual(new Uint8Array([0x11, 0x22]));
+  });
+
   it('5) removes comment top ads while preserving normal UP pinned reply (gRPC and JSON)', async () => {
     const replyPayload = encodeFields([
       makeBytesField(11, new Uint8Array([1])),

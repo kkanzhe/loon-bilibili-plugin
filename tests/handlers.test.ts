@@ -460,6 +460,53 @@ describe('Player & Comment ad handlers', () => {
       { command: '#ATTENTION#', content: '关注UP主' },
     ]);
     expect(getLastVarint(cmdFields, 2)).toBe(99n);
+
+    // DmView URL-field & hostname boundary matrix (covers url/link/jump_url/target_url,
+    // path/query domain mentions, userinfo@, non-matching suffixes, JSON escapes, and uppercase/port/trailing dot)
+    const keepCases: Array<{ label: string; extra: string; command?: string }> = [
+      { label: 'url-path-vip-isAdFalse', extra: '{"is_ad":false,"url":"https://docs.example.test/vip.com/manual"}' },
+      { label: 'link-query-3cn-isAdFalse', extra: '{"is_ad":false,"link":"https://docs.example.test/?topic=/3.cn/manual"}' },
+      { label: 'jump-path-jd-isAdFalse', extra: '{"is_ad":false,"jump_url":"https://docs.example.test/jd.com/guide"}' },
+      { label: 'target-path-vip-noIsAd', extra: '{"target_url":"https://docs.example.test/vip.com/manual"}' },
+      { label: 'url-query-3cn-noIsAd', extra: '{"url":"https://docs.example.test/?topic=/3.cn/manual"}' },
+      { label: 'link-path-jd-noIsAd', extra: '{"link":"https://docs.example.test/jd.com/guide"}' },
+      { label: 'non-target-notjd', extra: '{"url":"https://notjd.com/"}' },
+      { label: 'non-target-subdomain-prefix', extra: '{"url":"https://jd.com.example.test/"}' },
+      { label: 'userinfo-at-docs', extra: '{"jump_url":"https://jd.com@docs.example.test/"}' },
+      { label: 'bili-video-scheme', extra: '{"target_url":"bilibili://video/123"}' },
+      { label: 'grade-preserved', command: '#GRADE#', extra: '{"url":"https://jd.com/ignored"}' },
+    ];
+    const dropCases: Array<{ label: string; extra: string }> = [
+      { label: 'drop-upper-port-dot', extra: '{"is_ad":false,"url":"HTTPS://ITEM.JD.COM.:8443/p"}' },
+      { label: 'drop-3cn', extra: '{"is_ad":false,"link":"https://3.cn/abc"}' },
+      { label: 'drop-vip', extra: '{"is_ad":false,"jump_url":"https://vip.com/x"}' },
+      { label: 'drop-b23-cm-ad', extra: '{"is_ad":false,"target_url":"https://b23.tv/cm-ad"}' },
+      { label: 'drop-tbopen-slash-escape', extra: '{"is_ad":false,"url":"tbopen:\\/\\/item"}' },
+      { label: 'drop-tbopen-unicode-escape', extra: '{"is_ad":false,"url":"tbopen:\\u002f\\u002fitem"}' },
+    ];
+
+    const matrixCmds = [
+      ...keepCases.map((c) =>
+        makeMessageField(1, [
+          makeStringField(4, c.command ?? '#LINK#'),
+          makeStringField(5, c.label),
+          makeStringField(9, c.extra),
+        ])
+      ),
+      ...dropCases.map((c) =>
+        makeMessageField(1, [
+          makeStringField(4, '#LINK#'),
+          makeStringField(5, c.label),
+          makeStringField(9, c.extra),
+        ])
+      ),
+    ];
+    const matrixRes = handleDmViewGrpc(encodeFields([makeMessageField(22, matrixCmds)]));
+    expect(matrixRes.changed).toBe(true);
+    const matrixKeptLabels = decodeFields(getLastBytes(decodeFields(matrixRes.payload), 22)!)
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => getLastString(decodeFields(f.bytes!), 5));
+    expect(matrixKeptLabels).toEqual(keepCases.map((c) => c.label));
   });
 
   it('cleans Reply/MainList gRPC and JSON comment ads while preserving genuine UP-pinned comments', () => {
