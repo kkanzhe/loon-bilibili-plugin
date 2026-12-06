@@ -244,6 +244,84 @@ describe('gRPC framing & bounded streaming gzip decompression', () => {
     expect(unwrapGrpcFrame(hugeHeader, 200)).toBeNull();
   });
 
+  it('rejects empty and non-empty gzip frames truncated by 1..8 bytes (incomplete RFC 1952 trailer)', () => {
+    const makeRawGrpcFrame = (inner: Uint8Array): Uint8Array => {
+      const frame = new Uint8Array(5 + inner.length);
+      frame[0] = 1;
+      new DataView(frame.buffer).setUint32(1, inner.length, false);
+      frame.set(inner, 5);
+      return frame;
+    };
+
+    const samples = [
+      new Uint8Array(0),
+      encodeFields([makeStringField(1, 'bilibili-grpc-payload'), makeVarintField(2, 123456n)]),
+    ];
+
+    for (const sample of samples) {
+      const validGz = gzipSync(sample);
+      expect(unwrapGrpcFrame(makeRawGrpcFrame(validGz), 200)?.payload).toEqual(sample);
+
+      for (let cut = 1; cut <= 8; cut += 1) {
+        const truncated = validGz.subarray(0, validGz.length - cut);
+        expect(
+          unwrapGrpcFrame(makeRawGrpcFrame(truncated), 200),
+          `sample len=${sample.length} truncated by ${cut} byte(s) must return null`
+        ).toBeNull();
+      }
+    }
+  });
+
+  it('rejects trailing garbage, 1-bit CRC32 corruption, ISIZE corruption, and malformed RFC 1952 headers', () => {
+    const makeRawGrpcFrame = (inner: Uint8Array): Uint8Array => {
+      const frame = new Uint8Array(5 + inner.length);
+      frame[0] = 1;
+      new DataView(frame.buffer).setUint32(1, inner.length, false);
+      frame.set(inner, 5);
+      return frame;
+    };
+
+    const payload = encodeFields([makeStringField(1, 'integrity-check')]);
+    const validGz = gzipSync(payload);
+
+    // Trailing 1 byte of garbage after valid 8-byte trailer
+    const withGarbage = new Uint8Array(validGz.length + 1);
+    withGarbage.set(validGz, 0);
+    withGarbage[validGz.length] = 0x00;
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(withGarbage), 200)).toBeNull();
+
+    // 1-bit flip in CRC32 (offset length - 8)
+    const badCrc = new Uint8Array(validGz);
+    badCrc[badCrc.length - 8] = badCrc[badCrc.length - 8]! ^ 0x01;
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(badCrc), 200)).toBeNull();
+
+    // 1-bit flip in ISIZE (offset length - 4)
+    const badIsize = new Uint8Array(validGz);
+    badIsize[badIsize.length - 4] = badIsize[badIsize.length - 4]! ^ 0x01;
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(badIsize), 200)).toBeNull();
+
+    // Reserved FLG bit (bit 5) set
+    const badFlg = new Uint8Array(validGz);
+    badFlg[3] = badFlg[3]! | 0x20;
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(badFlg), 200)).toBeNull();
+
+    // Truncated header (only 9 bytes)
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(validGz.subarray(0, 9)), 200)).toBeNull();
+
+    // Unterminated FNAME in header
+    const badFname = new Uint8Array([0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 3, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69]);
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(badFname), 200)).toBeNull();
+
+    // Valid concatenated 2-member gzip succeeds; truncating 2nd member by 1 byte fails
+    const gz1 = gzipSync(new Uint8Array([1, 2, 3]));
+    const gz2 = gzipSync(new Uint8Array([4, 5, 6]));
+    const multi = new Uint8Array(gz1.length + gz2.length);
+    multi.set(gz1, 0);
+    multi.set(gz2, gz1.length);
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(multi), 200)?.payload).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6]));
+    expect(unwrapGrpcFrame(makeRawGrpcFrame(multi.subarray(0, multi.length - 1)), 200)).toBeNull();
+  });
+
   it('returns null gracefully on 0-byte, truncated, non-Uint8Array, invalid flag, or HTTP 500', () => {
     expect(unwrapGrpcFrame(new Uint8Array(0), 200)).toBeNull();
     expect(unwrapGrpcFrame(new Uint8Array([0, 0, 0]), 200)).toBeNull();

@@ -312,10 +312,36 @@ describe('Player & Comment ad handlers', () => {
     expect(hasField(aiFields, 1)).toBe(false);
     expect(aiFields.filter((f) => f.fieldNumber === 2)).toHaveLength(1);
 
-    // RelatesFeed
-    const rfRes = handleViewUniteRelatesFeedGrpc(encodeFields([goodCard, gameCard]));
+    // RelatesFeed: including split multi-instance cm_stock (field 11: google.protobuf.Any)
+    const cmStockNonEmptyThenEmpty = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeBytesField(11, new Uint8Array([0x0a, 0x02, 0x61, 0x64])),
+      makeBytesField(11, new Uint8Array(0)),
+    ]);
+    const cmStockEmptyThenNonEmpty = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeBytesField(11, new Uint8Array(0)),
+      makeBytesField(11, new Uint8Array([0x0a, 0x02, 0x61, 0x64])),
+    ]);
+    const cmStockEmptyEmpty = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeBytesField(11, new Uint8Array(0)),
+      makeBytesField(11, new Uint8Array(0)),
+      makeStringField(2, 'keep-empty-cm-stock'),
+    ]);
+    const rfRes = handleViewUniteRelatesFeedGrpc(
+      encodeFields([
+        goodCard,
+        gameCard,
+        cmStockNonEmptyThenEmpty,
+        cmStockEmptyThenNonEmpty,
+        cmStockEmptyEmpty,
+      ])
+    );
     expect(rfRes.changed).toBe(true);
-    expect(decodeFields(rfRes.payload)).toHaveLength(1);
+    const rfRemaining = decodeFields(rfRes.payload);
+    expect(rfRemaining).toHaveLength(2);
+    expect(getLastString(decodeFields(rfRemaining[1]!.bytes!), 2)).toBe('keep-empty-cm-stock');
 
     // Legacy view.v1 View + RelatesFeed
     const legacyGood = makeMessageField(10, [makeStringField(1, 'Good')]);

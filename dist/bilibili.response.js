@@ -989,17 +989,6 @@
         c[i + 10] = fn.charCodeAt(i);
     }
   };
-  var gzs = function(d) {
-    if (d[0] != 31 || d[1] != 139 || d[2] != 8)
-      err(6, "invalid gzip data");
-    var flg = d[3];
-    var st = 10;
-    if (flg & 4)
-      st += (d[10] | d[11] << 8) + 2;
-    for (var zs = (flg >> 3 & 1) + (flg >> 4 & 1); zs > 0; zs -= !d[st++])
-      ;
-    return st + (flg & 2);
-  };
   var gzhl = function(o) {
     return 10 + (o.filename ? o.filename.length + 1 : 0);
   };
@@ -1048,38 +1037,6 @@
     var d = dopt(data, opts, gzhl(opts), 8), s = d.length;
     return gzh(d, opts), wbytes(d, s - 8, c.d()), wbytes(d, s - 4, l), d;
   }
-  var Gunzip = /* @__PURE__ */ (function() {
-    function Gunzip2(opts, cb) {
-      this.v = 1;
-      this.r = 0;
-      Inflate.call(this, opts, cb);
-    }
-    Gunzip2.prototype.push = function(chunk, final) {
-      Inflate.prototype.e.call(this, chunk);
-      this.r += chunk.length;
-      if (this.v) {
-        var p = this.p.subarray(this.v - 1);
-        var s = p.length > 3 ? gzs(p) : 4;
-        if (s > p.length) {
-          if (!final)
-            return;
-        } else if (this.v > 1 && this.onmember) {
-          this.onmember(this.r - p.length);
-        }
-        this.p = p.subarray(s), this.v = 0;
-      }
-      Inflate.prototype.c.call(this, 0);
-      if (this.s.f && !this.s.l) {
-        this.v = shft(this.s.p) + 9;
-        this.s = { i: 0 };
-        this.o = new u8(0);
-        this.push(new u8(0), final);
-      } else if (final) {
-        Inflate.prototype.c.call(this, final);
-      }
-    };
-    return Gunzip2;
-  })();
   var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
   var tds = 0;
   try {
@@ -1093,55 +1050,146 @@
   var MAX_GRPC_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
   var GZIP_MIN_BYTES = 18;
   var GZIP_STREAM_CHUNK_BYTES = 256;
-  function readGzipIsize(rawPayload) {
-    const n = rawPayload.length;
-    return (rawPayload[n - 4] | rawPayload[n - 3] << 8 | rawPayload[n - 2] << 16 | rawPayload[n - 1] << 24) >>> 0;
+  var CRC32_TABLE = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    }
+    CRC32_TABLE[i] = c >>> 0;
+  }
+  function updateCrc32(current, chunk) {
+    let c = (current ^ 4294967295) >>> 0;
+    for (let i = 0; i < chunk.length; i += 1) {
+      c = (CRC32_TABLE[(c ^ chunk[i]) & 255] ^ c >>> 8) >>> 0;
+    }
+    return (c ^ 4294967295) >>> 0;
+  }
+  function readUint16LE(buf, offset) {
+    return buf[offset] | buf[offset + 1] << 8;
+  }
+  function readUint32LE(buf, offset) {
+    return (buf[offset] | buf[offset + 1] << 8 | buf[offset + 2] << 16 | buf[offset + 3] << 24) >>> 0;
+  }
+  function parseGzipHeader(buf, start) {
+    if (start + 10 > buf.length) {
+      return null;
+    }
+    if (buf[start] !== 31 || buf[start + 1] !== 139 || buf[start + 2] !== 8) {
+      return null;
+    }
+    const flg = buf[start + 3];
+    if ((flg & 224) !== 0) {
+      return null;
+    }
+    let pos = start + 10;
+    if ((flg & 4) !== 0) {
+      if (pos + 2 > buf.length) return null;
+      const xlen = readUint16LE(buf, pos);
+      pos += 2 + xlen;
+      if (pos > buf.length) return null;
+    }
+    if ((flg & 8) !== 0) {
+      while (pos < buf.length && buf[pos] !== 0) {
+        pos += 1;
+      }
+      if (pos >= buf.length) return null;
+      pos += 1;
+    }
+    if ((flg & 16) !== 0) {
+      while (pos < buf.length && buf[pos] !== 0) {
+        pos += 1;
+      }
+      if (pos >= buf.length) return null;
+      pos += 1;
+    }
+    if ((flg & 2) !== 0) {
+      if (pos + 2 > buf.length) return null;
+      const expectedCrc16 = readUint16LE(buf, pos);
+      const actualCrc16 = updateCrc32(0, buf.subarray(start, pos)) & 65535;
+      if (expectedCrc16 !== actualCrc16) return null;
+      pos += 2;
+    }
+    if (pos + 8 > buf.length) {
+      return null;
+    }
+    return pos;
   }
   function boundedGunzip(rawPayload, maxDecompressedBytes) {
     if (rawPayload.length < GZIP_MIN_BYTES) {
       return null;
     }
-    if (rawPayload[0] !== 31 || rawPayload[1] !== 139 || rawPayload[2] !== 8) {
-      return null;
-    }
-    const expectedIsize = readGzipIsize(rawPayload);
-    if (expectedIsize > maxDecompressedBytes) {
-      return null;
-    }
-    const chunks = [];
+    const allChunks = [];
     let totalBytes = 0;
-    let limitExceeded = false;
-    let ended = false;
-    const gunzip = new Gunzip((chunk, final) => {
-      if (chunk.length > 0) {
-        totalBytes += chunk.length;
-        if (totalBytes > maxDecompressedBytes) {
-          limitExceeded = true;
-          throw new Error("GRPC_DECOMPRESS_LIMIT_EXCEEDED");
+    let offset = 0;
+    while (offset < rawPayload.length) {
+      const deflateStart = parseGzipHeader(rawPayload, offset);
+      if (deflateStart === null) {
+        return null;
+      }
+      let memberBytes = 0;
+      let memberCrc = 0;
+      let limitExceeded = false;
+      const inflator = new Inflate((chunk) => {
+        if (chunk.length > 0) {
+          memberBytes += chunk.length;
+          totalBytes += chunk.length;
+          if (totalBytes > maxDecompressedBytes) {
+            limitExceeded = true;
+            throw new Error("GRPC_DECOMPRESS_LIMIT_EXCEEDED");
+          }
+          memberCrc = updateCrc32(memberCrc, chunk);
+          allChunks.push(chunk.slice());
         }
-        chunks.push(chunk.slice());
-      }
-      if (final) {
-        ended = true;
-      }
-    });
-    try {
-      for (let offset = 0; offset < rawPayload.length; offset += GZIP_STREAM_CHUNK_BYTES) {
-        const end = Math.min(offset + GZIP_STREAM_CHUNK_BYTES, rawPayload.length);
-        gunzip.push(rawPayload.subarray(offset, end), end === rawPayload.length);
-        if (limitExceeded) {
-          return null;
+      });
+      const internal = inflator;
+      let pushedEnd = deflateStart;
+      try {
+        while (pushedEnd < rawPayload.length) {
+          const chunkEnd = Math.min(pushedEnd + GZIP_STREAM_CHUNK_BYTES, rawPayload.length);
+          inflator.push(rawPayload.subarray(pushedEnd, chunkEnd), false);
+          pushedEnd = chunkEnd;
+          if (limitExceeded) {
+            return null;
+          }
+          if (internal.s?.f && !internal.s.l) {
+            break;
+          }
         }
+      } catch {
+        return null;
       }
-    } catch {
-      return null;
+      if (limitExceeded) {
+        return null;
+      }
+      const state = internal.s;
+      const pending = internal.p;
+      if (!state || !state.f || state.l || !(pending instanceof Uint8Array)) {
+        return null;
+      }
+      const bitPos = typeof state.p === "number" ? state.p : 0;
+      const padBytes = bitPos + 7 >> 3;
+      const unconsumedInPending = pending.length - padBytes;
+      if (unconsumedInPending < 0) {
+        return null;
+      }
+      const deflateEnd = pushedEnd - unconsumedInPending;
+      if (deflateEnd < deflateStart || deflateEnd + 8 > rawPayload.length) {
+        return null;
+      }
+      const expectedCrc = readUint32LE(rawPayload, deflateEnd);
+      const expectedIsize = readUint32LE(rawPayload, deflateEnd + 4);
+      if (memberCrc >>> 0 !== expectedCrc || memberBytes >>> 0 !== expectedIsize) {
+        return null;
+      }
+      offset = deflateEnd + 8;
     }
-    if (limitExceeded || !ended || totalBytes >>> 0 !== expectedIsize) {
+    if (offset !== rawPayload.length) {
       return null;
     }
     const out = new Uint8Array(totalBytes);
     let pos = 0;
-    for (const chunk of chunks) {
+    for (const chunk of allChunks) {
       out.set(chunk, pos);
       pos += chunk.length;
     }
@@ -1715,8 +1763,7 @@
     if (cardType !== void 0 && VIEWUNITE_DROP_RELATE_CARD_TYPES.has(cardType)) {
       return true;
     }
-    const cmStock = getLastBytes(cardFields, 11);
-    if (cmStock && cmStock.length > 0) {
+    if (hasNonEmptyMessageField(cardFields, 11)) {
       return true;
     }
     try {

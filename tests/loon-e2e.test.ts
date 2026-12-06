@@ -708,6 +708,77 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(rBomb.doneResult).toEqual({});
   });
 
+  it('9) passes through truncated gzip trailers (1..8 bytes cut) untouched on ModeStatus & non-empty frames', async () => {
+    const makeRawGrpcFrame = (inner: Uint8Array): Uint8Array => {
+      const frame = new Uint8Array(5 + inner.length);
+      frame[0] = 1;
+      new DataView(frame.buffer).setUint32(1, inner.length, false);
+      frame.set(inner, 5);
+      return frame;
+    };
+
+    const emptyGz = gzipSync(new Uint8Array(0)); // 20 bytes
+    const nonEmptyGz = gzipSync(encodeFields([makeVarintField(1, 1), makeStringField(2, 'test')]));
+
+    for (const gz of [emptyGz, nonEmptyGz]) {
+      for (let cut = 1; cut <= 8; cut += 1) {
+        const truncatedFrame = makeRawGrpcFrame(gz.subarray(0, gz.length - cut));
+        const res = await runInLoonVm({
+          script: RESPONSE_BUNDLE,
+          request: { url: 'https://grpc.biliapi.net/bilibili.app.interface.v1.Teenagers/ModeStatus' },
+          response: { status: 200, body: truncatedFrame },
+          argument: { removeTeenagerPopup: true, logLevel: 'off' },
+        });
+        expect(res.doneResult, `Expected pass-through {} when gzip truncated by ${cut} bytes`).toEqual({});
+      }
+    }
+  });
+
+  it('10) handles split multi-instance cm_stock ([non-empty, empty], [empty, non-empty], [empty, empty]) in RelatesFeed E2E', async () => {
+    const cardNonEmptyThenEmpty = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeBytesField(11, new Uint8Array([0x0a, 0x03, 0x63, 0x6d, 0x31])),
+      makeBytesField(11, new Uint8Array(0)),
+      makeStringField(2, 'ad-1'),
+    ]);
+    const cardEmptyThenNonEmpty = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeBytesField(11, new Uint8Array(0)),
+      makeBytesField(11, new Uint8Array([0x0a, 0x03, 0x63, 0x6d, 0x32])),
+      makeStringField(2, 'ad-2'),
+    ]);
+    const cardEmptyEmpty = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeBytesField(11, new Uint8Array(0)),
+      makeBytesField(11, new Uint8Array(0)),
+      makeStringField(2, 'normal-empty-empty'),
+    ]);
+    const cardNormal = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeStringField(2, 'normal-clean'),
+    ]);
+
+    const res = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/RelatesFeed' },
+      response: {
+        status: 200,
+        body: wrapGrpcFrame(
+          encodeFields([cardNonEmptyThenEmpty, cardEmptyThenNonEmpty, cardEmptyEmpty, cardNormal]),
+          1
+        ),
+      },
+      argument: { removePauseAd: true, logLevel: 'off' },
+    });
+
+    const outFrame = unwrapGrpcFrame(res.doneResult.body, 200)!;
+    expect(outFrame.compressedFlag).toBe(1);
+    const remaining = decodeFields(outFrame.payload);
+    expect(remaining).toHaveLength(2);
+    const titles = remaining.map((f) => getLastString(decodeFields(f.bytes!), 2));
+    expect(titles).toEqual(['normal-empty-empty', 'normal-clean']);
+  });
+
   it('passes through cleanly on HTTP 500, 0-byte body, or disabled switch', async () => {
     const r500 = await runInLoonVm({
       script: RESPONSE_BUNDLE,

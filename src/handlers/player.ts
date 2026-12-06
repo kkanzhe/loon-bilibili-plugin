@@ -34,9 +34,8 @@ export function shouldDropRelateCard(cardFields: readonly ProtoField[]): boolean
   if (cardType !== undefined && VIEWUNITE_DROP_RELATE_CARD_TYPES.has(cardType)) {
     return true;
   }
-  // field 11: cm_stock (non-empty)
-  const cmStock = getLastBytes(cardFields, 11);
-  if (cmStock && cmStock.length > 0) {
+  // field 11: cm_stock (google.protobuf.Any embedded message; any non-empty wire instance means non-empty after MergeFrom)
+  if (hasNonEmptyMessageField(cardFields, 11)) {
     return true;
   }
   // field 12: basic_info -> field 6: unique_id (non-empty)
