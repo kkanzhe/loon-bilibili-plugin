@@ -30,7 +30,13 @@ import {
   handleViewUniteViewGrpc,
 } from '../src/handlers/player.js';
 import { handleSplashJson } from '../src/handlers/splash.js';
-import { decodeDmSegMobileReq, decodeViewProgressReq } from '../src/handlers/sponsorblock.js';
+import {
+  consumeTraceIdentity,
+  decodeDmSegMobileReq,
+  decodeViewProgressReq,
+  extractValidTraceId,
+  recordTraceIdentity,
+} from '../src/handlers/sponsorblock.js';
 import { buildTeenagerModeStatusPayload, handleTeenagerJson } from '../src/handlers/teenager.js';
 import { wrapGrpcFrame } from '../src/proto/grpc.js';
 import {
@@ -63,13 +69,16 @@ describe('Runtime argument parsing & SponsorBlock URL normalization', () => {
       bsbServer: 'https://bsb.mugendaimewtype.com',
       bsbCategories: 'sponsor,selfpromo,intro',
       bsbDanmakuHint: false,
+      bsbNotify: false,
       logLevel: 'debug',
     });
     expect(fromLoonObject.enableSponsorBlock).toBe(true);
     expect(fromLoonObject.bsbServer).toBe('https://bsb.mugendaimewtype.com');
     expect(fromLoonObject.bsbCategories).toEqual(['sponsor', 'selfpromo', 'intro']);
     expect(fromLoonObject.bsbDanmakuHint).toBe(false);
+    expect(fromLoonObject.bsbNotify).toBe(false);
     expect(fromLoonObject.logLevel).toBe('debug');
+    expect(defaults.bsbNotify).toBe(true);
 
     const fromObj = parseArguments({
       removeSplashAd: false,
@@ -509,10 +518,10 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     });
   });
 
-  it('filters actionType, cid mismatch, short segments, and merges overlapping segments', () => {
+  it('filters actionType, cid mismatch, short segments, merges overlapping segments, and preserves videoDuration', () => {
     const raw = JSON.stringify([
-      { actionType: 'skip', category: 'sponsor', segment: [10, 30], cid: '100' },
-      { actionType: 'skip', category: 'sponsor', segment: [25, 45], cid: '100' },
+      { actionType: 'skip', category: 'sponsor', segment: [10, 30], cid: '100', videoDuration: 240.8 },
+      { actionType: 'skip', category: 'sponsor', segment: [25, 45], cid: '100', videoDuration: 241.2 },
       { actionType: 'mute', category: 'sponsor', segment: [50, 60], cid: '100' },
       { actionType: 'skip', category: 'sponsor', segment: [70, 70.5], cid: '100' },
       { actionType: 'skip', category: 'sponsor', segment: [80, 100], cid: '999' },
@@ -520,7 +529,7 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     ]);
     const segments = parseAndMergeSegments(raw, '100');
     expect(segments).toEqual([
-      { start: 10, end: 45, category: 'sponsor', uuid: undefined },
+      { start: 10, end: 45, category: 'sponsor', uuid: undefined, videoDuration: 241.2 },
       { start: 120, end: 150, category: 'selfpromo', uuid: undefined },
     ]);
   });
@@ -606,47 +615,174 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       { from: 81, to: 200, content: '第二章' },
     ]);
 
-    // Legacy view.v1.ViewProgressReply
+    // Legacy view.v1.ViewProgressReply (no existing chapters -> fills continuous 0..10 正片 + 10..25 intro + 25..120 正片)
     const legacyReply = encodeFields([makeBytesField(1, new Uint8Array([1, 2]))]);
-    const legacyRes = injectLegacyViewProgress(legacyReply, [{ start: 10, end: 25, category: 'intro' }]);
+    const legacyRes = injectLegacyViewProgress(legacyReply, [
+      { start: 10, end: 25, category: 'intro', videoDuration: 120.9 },
+    ]);
     const legacyRoot = decodeFields(legacyRes.payload);
     expect(hasField(legacyRoot, 1)).toBe(false);
     expect(getLastVarint(legacyRoot, 6)).toBe(1n);
-    expect(legacyRoot.filter((f) => f.fieldNumber === 4)).toHaveLength(1);
+    const legacyPts = legacyRoot
+      .filter((f) => f.fieldNumber === 4)
+      .map((f) => {
+        const pf = decodeFields(f.bytes!);
+        return {
+          type: Number(getLastVarint(pf, 1)),
+          from: Number(getLastVarint(pf, 2)),
+          to: Number(getLastVarint(pf, 3)),
+          content: getLastString(pf, 4),
+        };
+      });
+    expect(legacyPts).toEqual([
+      { type: 2, from: 0, to: 10, content: '正片' },
+      { type: 2, from: 10, to: 25, content: '空降助手 · 片头' },
+      { type: 2, from: 25, to: 120, content: '正片' },
+    ]);
   });
 
-  it('injects DmSegMobile danmaku strictly within the 6-minute segment window', () => {
+  it('fills continuous chapters starting from 0 when video has no UP chapters (multi-segment & zero-start edge cases)', () => {
+    const emptyReply = new Uint8Array(0);
+
+    // Multi-segment with gap & videoDuration
+    const res1 = injectViewUniteViewProgress(emptyReply, [
+      { start: 30, end: 45.979, category: 'sponsor', videoDuration: 141.233 },
+      { start: 90, end: 105, category: 'selfpromo', videoDuration: 141.233 },
+    ]);
+    const vp1 = decodeFields(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(res1.payload), 1)!), 2)!
+    );
+    const pts1 = vp1
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => {
+        const pf = decodeFields(f.bytes!);
+        return {
+          from: Number(getLastVarint(pf, 2)),
+          to: Number(getLastVarint(pf, 3)),
+          content: getLastString(pf, 4),
+        };
+      });
+    expect(pts1).toEqual([
+      { from: 0, to: 30, content: '正片' },
+      { from: 30, to: 46, content: '空降助手 · 赞助片段' },
+      { from: 46, to: 90, content: '正片' },
+      { from: 90, to: 105, content: '空降助手 · 自我推广' },
+      { from: 105, to: 141, content: '正片' },
+    ]);
+
+    // Segment starting at 0 should not create an empty [0, 0] chapter
+    const res2 = injectViewUniteViewProgress(emptyReply, [
+      { start: 0, end: 15, category: 'intro', videoDuration: 100 },
+    ]);
+    const vp2 = decodeFields(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(res2.payload), 1)!), 2)!
+    );
+    const pts2 = vp2
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => {
+        const pf = decodeFields(f.bytes!);
+        return {
+          from: Number(getLastVarint(pf, 2)),
+          to: Number(getLastVarint(pf, 3)),
+          content: getLastString(pf, 4),
+        };
+      });
+    expect(pts2).toEqual([
+      { from: 0, to: 15, content: '空降助手 · 片头' },
+      { from: 15, to: 100, content: '正片' },
+    ]);
+  });
+
+  it('injects DmSegMobile scrolling airborne danmaku (mode=1, weight=10, attr=1048576) with spaced reminders and cross-window split', () => {
     const segments = [
-      { start: 30, end: 60, category: 'sponsor' },
-      { start: 400, end: 430, category: 'selfpromo' },
+      { start: 30, end: 60, category: 'sponsor' }, // long (30s) -> 3 reminders: 30000, 36000, 42000
+      { start: 100, end: 105, category: 'interaction' }, // short (5s) -> 1 reminder: 100000 (106000 > 102000)
+      { start: 358, end: 380, category: 'selfpromo' }, // crosses 360s boundary -> 358000 in seg1; 364000, 370000 in seg2
     ];
     const baseReply = encodeFields([makeMessageField(1, [makeStringField(7, '原有弹幕')])]);
 
     const seg1 = injectDmSegMobile(baseReply, segments, 1, '123456', 1700000000);
     expect(seg1.changed).toBe(true);
     const elems1 = decodeFields(seg1.payload).filter((f) => f.fieldNumber === 1);
-    expect(elems1).toHaveLength(2);
-    const injected1 = decodeFields(elems1[1]!.bytes!);
-    expect(getLastVarint(injected1, 2)).toBe(30000n);
-    expect(getLastVarint(injected1, 3)).toBe(5n);
-    expect(getLastVarint(injected1, 4)).toBe(25n);
-    expect(getLastVarint(injected1, 5)).toBe(16777215n);
-    expect(getLastVarint(injected1, 9)).toBe(11n);
-    expect(getLastString(injected1, 10)).toBe('airborne:60000');
-    expect(getLastVarint(injected1, 13)).toBe(1310724n);
-    expect(getLastVarint(injected1, 25)).toBe(1n);
-    expect(getLastVarint(injected1, 26)).toBe(123456n);
-    expect(getLastVarint(injected1, 27)).toBe(1n);
+    // 1 original + 3 (seg0) + 1 (seg1) + 1 (seg2 @ 358s) = 6
+    expect(elems1).toHaveLength(6);
+
+    const injected1 = elems1.slice(1).map((f) => decodeFields(f.bytes!));
+    expect(injected1.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([
+      30000, 36000, 42000, 100000, 358000,
+    ]);
+    // Every injected danmaku has unique deterministic id, mode=1, weight=10, attr=1048576
+    const ids1 = new Set(injected1.map((ef) => getLastVarint(ef, 1)!.toString()));
+    expect(ids1.size).toBe(5);
+    for (const ef of injected1) {
+      expect(getLastVarint(ef, 3)).toBe(1n); // mode = 1 (scrolling)
+      expect(getLastVarint(ef, 4)).toBe(25n);
+      expect(getLastVarint(ef, 5)).toBe(16777215n);
+      expect(getLastVarint(ef, 9)).toBe(10n); // weight = 10
+      expect(getLastVarint(ef, 13)).toBe(1048576n); // attr = 1 << 20
+      expect(getLastVarint(ef, 25)).toBe(1n);
+      expect(getLastVarint(ef, 26)).toBe(123456n);
+      expect(getLastVarint(ef, 27)).toBe(1n);
+    }
+    expect(getLastString(injected1[0]!, 10)).toBe('airborne:60000');
+    expect(getLastString(injected1[3]!, 10)).toBe('airborne:105000');
+    expect(getLastString(injected1[4]!, 10)).toBe('airborne:380000');
 
     const seg2 = injectDmSegMobile(baseReply, segments, 2, '123456', 1700000000);
     expect(seg2.changed).toBe(true);
     const elems2 = decodeFields(seg2.payload).filter((f) => f.fieldNumber === 1);
-    expect(elems2).toHaveLength(2);
-    const injected2 = decodeFields(elems2[1]!.bytes!);
-    expect(getLastVarint(injected2, 2)).toBe(400000n);
-    expect(getLastString(injected2, 10)).toBe('airborne:430000');
+    // 1 original + 2 reminders from cross-boundary segment (364000, 370000)
+    expect(elems2).toHaveLength(3);
+    const injected2 = elems2.slice(1).map((f) => decodeFields(f.bytes!));
+    expect(injected2.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([364000, 370000]);
+    expect(getLastString(injected2[0]!, 10)).toBe('airborne:380000');
 
     const seg3 = injectDmSegMobile(baseReply, segments, 3, '123456', 1700000000);
     expect(seg3.changed).toBe(false);
+  });
+
+  it('validates x-bili-trace-id, enforces 1:1 consumption, endpoint isolation, 60s TTL, and 64-entry bound', () => {
+    const store = new Map<string, string>();
+    const prevStore = globalThis.$persistentStore;
+    globalThis.$persistentStore = {
+      read: (k: string) => store.get(k) ?? null,
+      write: (v: string, k: string) => {
+        store.set(k, v);
+        return true;
+      },
+    };
+    try {
+      expect(extractValidTraceId({ 'X-Bili-Trace-Id': '1cd031bade6b1512abcdef1234567890' })).toBe(
+        '1cd031bade6b1512abcdef1234567890'
+      );
+      expect(extractValidTraceId({ 'x-bili-trace-id': 'short' })).toBeNull();
+      expect(extractValidTraceId({ 'x-bili-trace-id': 'a'.repeat(129) })).toBeNull();
+      expect(extractValidTraceId({ 'x-bili-trace-id': 'bad trace id' })).toBeNull();
+
+      const idObj = { aid: '170001', bvid: 'BV17x411w7KC', cid: '1001', segmentIndex: 1 };
+      recordTraceIdentity('view_progress', 'trace-12345678', idObj, 1000);
+
+      // Endpoint kind isolation: dm_seg cannot consume view_progress trace
+      expect(consumeTraceIdentity('dm_seg', 'trace-12345678', 2000)).toBeNull();
+      // Exact match consumes once
+      expect(consumeTraceIdentity('view_progress', 'trace-12345678', 2000)).toEqual(idObj);
+      // 1:1 single-use: second consume returns null
+      expect(consumeTraceIdentity('view_progress', 'trace-12345678', 2001)).toBeNull();
+
+      // 60s TTL expiry
+      recordTraceIdentity('dm_seg', 'trace-ttl-12345', idObj, 10000);
+      expect(consumeTraceIdentity('dm_seg', 'trace-ttl-12345', 70001)).toBeNull();
+
+      // 64-entry bound evicts oldest entries
+      for (let i = 0; i < 70; i += 1) {
+        recordTraceIdentity('view_progress', `trace-cap-${String(i).padStart(4, '0')}`, idObj, 100000 + i);
+      }
+      expect(consumeTraceIdentity('view_progress', 'trace-cap-0000', 100100)).toBeNull();
+      expect(consumeTraceIdentity('view_progress', 'trace-cap-0005', 100100)).toBeNull();
+      expect(consumeTraceIdentity('view_progress', 'trace-cap-0006', 100100)).toEqual(idObj);
+      expect(consumeTraceIdentity('view_progress', 'trace-cap-0069', 100100)).toEqual(idObj);
+    } finally {
+      globalThis.$persistentStore = prevStore;
+    }
   });
 });

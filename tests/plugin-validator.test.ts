@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error JS ESM validator module
-import { validateClassicScriptArgument, validatePluginContent } from '../scripts/validate-plugin.mjs';
+import { validateClassicScriptArgument, validatePluginContent, validateRuleLine } from '../scripts/validate-plugin.mjs';
 
 const ROOT_DIR = path.resolve(process.cwd());
 
@@ -106,5 +106,31 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
       'test:8'
     );
     expect(err6.some((e) => e.includes('duplicate'))).toBe(true);
+  });
+
+  it('validates [Rule] QUIC/HTTPDNS syntax and rejects Surge-only h2=true in [MitM]', async () => {
+    expect(validateRuleLine('DOMAIN, httpdns.bilivideo.com, REJECT', 'rule:1')).toEqual([]);
+    expect(validateRuleLine('IP-CIDR, 203.107.1.0/24, REJECT, no-resolve', 'rule:2')).toEqual([]);
+    expect(
+      validateRuleLine('AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT', 'rule:3')
+    ).toEqual([]);
+    expect(
+      validateRuleLine(
+        'URL-REGEX, ^https?:\\/\\/(?:app|api)\\.bili(?:bili\\.com|api\\.net)\\/x\\/resource\\/ip(?:\\?.*)?$, REJECT',
+        'rule:4'
+      )
+    ).toEqual([]);
+    expect(validateRuleLine('AND,((DOMAIN-SUFFIX,biliapi.net),(PROTOCOL,BOGUS)),REJECT', 'rule:5').length).toBeGreaterThan(
+      0
+    );
+    expect(validateRuleLine('IP-CIDR, 999.1.1.1/24, REJECT', 'rule:6').length).toBeGreaterThan(0);
+
+    const validLpx = readFileSync(path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'), 'utf8');
+    const withSurgeH2 = `${validLpx.trimEnd()}\nh2 = true\n`;
+    const h2Errors = await validatePluginContent(withSurgeH2, path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'), {
+      checkLocalPaths: true,
+      rootDir: ROOT_DIR,
+    });
+    expect(h2Errors.some((e: string) => e.includes('h2 ='))).toBe(true);
   });
 });

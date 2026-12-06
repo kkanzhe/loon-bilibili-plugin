@@ -39,13 +39,21 @@ interface LoonVmRunOptions {
   isLoon?: boolean;
 }
 
+interface MockNotificationCall {
+  title: string;
+  subtitle: string;
+  content: string;
+}
+
 function runInLoonVm(options: LoonVmRunOptions): Promise<{
   doneResult: Record<string, unknown>;
   httpCalls: MockHttpCall[];
+  notifications: MockNotificationCall[];
   store: Map<string, string>;
 }> {
   const store = options.store ?? new Map<string, string>();
   const httpCalls: MockHttpCall[] = [];
+  const notifications: MockNotificationCall[] = [];
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -80,6 +88,11 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
           return true;
         },
       },
+      $notification: {
+        post: (title: string, subtitle: string, content: string) => {
+          notifications.push({ title, subtitle, content });
+        },
+      },
       $httpClient: {
         get: (
           opts: MockHttpCall | string,
@@ -98,7 +111,7 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
       $done: (val?: Record<string, unknown>) => {
         if (!settled) {
           settled = true;
-          resolve({ doneResult: val ?? {}, httpCalls, store });
+          resolve({ doneResult: val ?? {}, httpCalls, notifications, store });
         }
       },
     };
@@ -159,7 +172,12 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       'https://grpc.biliapi.net/bilibili.main.community.reply.v1.Reply/MainList',
       'https://api.bilibili.com/x/v2/reply/main?oid=123',
       'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+      'https://app.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+      'https://grpc.bilibili.com/bilibili.app.viewunite.v1.View/ViewProgress?foo=1',
+      'https://app.biliapi.com/bilibili.community.service.dm.v1.DM/DmSegMobile',
       'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+      'https://app.biliapi.net/x/v2/feed/index?idx=1',
+      'https://api.biliapi.net/x/v2/reply/main?oid=123',
     ];
 
     for (const url of expectedUrls) {
@@ -424,8 +442,8 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const aid = 114782732553975n; // BV1Yo3sz6EbG
     const cid = 987654321n;
     const mockSegmentsJson = JSON.stringify([
-      { actionType: 'skip', category: 'sponsor', segment: [45.4, 92.2], cid: '987654321' },
-      { actionType: 'skip', category: 'selfpromo', segment: [410, 440], cid: '987654321' },
+      { actionType: 'skip', category: 'sponsor', segment: [45.4, 92.2], cid: '987654321', videoDuration: 500.4 },
+      { actionType: 'skip', category: 'selfpromo', segment: [410, 440], cid: '987654321', videoDuration: 500.4 },
     ]);
 
     const viewProgressReqBody = wrapGrpcFrame(
@@ -438,6 +456,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       bsbServer: 'https://bsb.mugendaimewtype.com/',
       bsbCategories: 'sponsor,selfpromo',
       bsbDanmakuHint: true,
+      bsbNotify: true,
       logLevel: 'off',
     };
 
@@ -481,6 +500,13 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
 
     // Zero extra HTTP calls because keyed cache hit!
     expect(respRun.httpCalls).toHaveLength(0);
+    // Notification sent once on hit!
+    expect(respRun.notifications).toHaveLength(1);
+    expect(respRun.notifications[0]?.title).toBe('B站空降助手');
+    expect(respRun.notifications[0]?.subtitle).toBe('BV1Yo3sz6EbG');
+    expect(respRun.notifications[0]?.content).toContain('00:45');
+    expect(respRun.notifications[0]?.content).toContain('01:32');
+
     const vpOut = unwrapGrpcFrame(respRun.doneResult.body, 200)!;
     expect(vpOut.compressedFlag).toBe(1);
     const vpRoot = decodeFields(vpOut.payload);
@@ -488,13 +514,21 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const videoPoint = decodeFields(getLastBytes(decodeFields(getLastBytes(vpRoot, 1)!), 2)!);
     expect(getLastVarint(videoPoint, 3)).toBe(1n);
     const points = videoPoint.filter((f) => f.fieldNumber === 1);
-    expect(points).toHaveLength(2);
-    const pt0 = decodeFields(points[0]!.bytes!);
-    expect(pt0.find((f) => f.fieldNumber === 1)?.wireType).toBe(WIRE_TYPE_VARINT);
-    expect(pt0.find((f) => f.fieldNumber === 2)?.wireType).toBe(WIRE_TYPE_VARINT);
-    expect(pt0.find((f) => f.fieldNumber === 3)?.wireType).toBe(WIRE_TYPE_VARINT);
-    expect(getLastVarint(pt0, 2)).toBe(45n);
-    expect(getLastVarint(pt0, 3)).toBe(93n);
+    // Continuous chapters: [0..45] 正片, [45..93] sponsor, [93..410] 正片, [410..440] selfpromo, [440..500] 正片
+    expect(points).toHaveLength(5);
+    const pt1 = decodeFields(points[1]!.bytes!);
+    expect(pt1.find((f) => f.fieldNumber === 1)?.wireType).toBe(WIRE_TYPE_VARINT);
+    expect(pt1.find((f) => f.fieldNumber === 2)?.wireType).toBe(WIRE_TYPE_VARINT);
+    expect(pt1.find((f) => f.fieldNumber === 3)?.wireType).toBe(WIRE_TYPE_VARINT);
+    expect(getLastVarint(pt1, 2)).toBe(45n);
+    expect(getLastVarint(pt1, 3)).toBe(93n);
+    expect(extractViewProgressPoints(respRun.doneResult.body)).toEqual([
+      { from: 0, to: 45, content: '正片' },
+      { from: 45, to: 93, content: '空降助手 · 赞助片段' },
+      { from: 93, to: 410, content: '正片' },
+      { from: 410, to: 440, content: '空降助手 · 自我推广' },
+      { from: 440, to: 500, content: '正片' },
+    ]);
 
     // Step C: DmSegMobile with verifiable $request.body for segment_index=1 (0..360s)
     const dmSegReqBody = wrapGrpcFrame(
@@ -517,11 +551,17 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       store: sharedStore,
       isLoon: true,
     });
+    // Notification deduplicated within 120s for same (bvid, cid)!
+    expect(dmSegRespRun.notifications).toHaveLength(0);
     const dmElems = decodeFields(unwrapGrpcFrame(dmSegRespRun.doneResult.body, 200)!.payload).filter(
       (f) => f.fieldNumber === 1
     );
-    expect(dmElems).toHaveLength(1);
+    // Long sponsor [45.4..92.2] emits 3 reminders: 45400, 51400, 57400
+    expect(dmElems).toHaveLength(3);
     const elemFields = decodeFields(dmElems[0]!.bytes!);
+    expect(getLastVarint(elemFields, 3)).toBe(1n); // mode = 1
+    expect(getLastVarint(elemFields, 9)).toBe(10n); // weight = 10
+    expect(getLastVarint(elemFields, 13)).toBe(1048576n); // attr = 1 << 20
     expect(getLastString(elemFields, 10)).toBe('airborne:92200');
     expect(getLastVarint(elemFields, 2)).toBe(45400n);
   });
@@ -612,6 +652,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       httpMock,
     });
     expect(extractViewProgressPoints(respA1.doneResult.body)).toEqual([
+      { from: 0, to: 10, content: '正片' },
       { from: 10, to: 20, content: '空降助手 · 赞助片段' },
     ]);
 
@@ -625,6 +666,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       httpMock,
     });
     expect(extractViewProgressPoints(respA2.doneResult.body)).toEqual([
+      { from: 0, to: 55, content: '正片' },
       { from: 55, to: 75, content: '空降助手 · 赞助片段' },
     ]);
 
@@ -638,6 +680,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       httpMock,
     });
     expect(extractViewProgressPoints(respB.doneResult.body)).toEqual([
+      { from: 0, to: 200, content: '正片' },
       { from: 200, to: 220, content: '空降助手 · 赞助片段' },
     ]);
 
@@ -674,6 +717,248 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       httpMock,
     });
     expect(dmMismatch.doneResult).toEqual({});
+  });
+
+  it('7b) correlates real iOS Loon responses (missing $request.body) strictly via x-bili-trace-id under concurrent out-of-order replay, and respects bsbNotify', async () => {
+    const sharedStore = new Map<string, string>();
+    const aidA = 170001n; // BV17x411w7KC
+    const cidA1 = 1001n;
+    const cidA2 = 1002n;
+    const aidB = 455017605n; // BV1Q541167Qg
+    const cidB = 2002n;
+
+    const httpMock = (call: MockHttpCall) => {
+      if (call.url.includes('BV17x411w7KC')) {
+        return {
+          status: 200,
+          body: JSON.stringify([
+            { actionType: 'skip', category: 'sponsor', segment: [10, 22], cid: '1001', videoDuration: 120 },
+            { actionType: 'skip', category: 'sponsor', segment: [55, 75], cid: '1002', videoDuration: 180 },
+          ]),
+        };
+      }
+      if (call.url.includes('BV1Q541167Qg')) {
+        return {
+          status: 200,
+          body: JSON.stringify([
+            { actionType: 'skip', category: 'sponsor', segment: [200, 220], cid: '2002', videoDuration: 300 },
+          ]),
+        };
+      }
+      return { status: 404, body: 'Not Found' };
+    };
+
+    const argNotifyOn = {
+      enableSponsorBlock: true,
+      bsbServer: 'https://bsb.mugendaimewtype.com',
+      bsbCategories: 'sponsor',
+      bsbDanmakuHint: true,
+      bsbNotify: true,
+      logLevel: 'off',
+    };
+    const argNotifyOff = { ...argNotifyOn, bsbNotify: false };
+
+    const reqBodyA1 = wrapGrpcFrame(encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA1)]), 0);
+    const reqBodyA2 = wrapGrpcFrame(encodeFields([makeVarintField(1, aidA), makeVarintField(2, cidA2)]), 0);
+    const reqBodyB = wrapGrpcFrame(encodeFields([makeVarintField(1, aidB), makeVarintField(2, cidB)]), 0);
+    const dmReqA1 = wrapGrpcFrame(
+      encodeFields([
+        makeVarintField(1, aidA),
+        makeVarintField(2, cidA1),
+        makeVarintField(3, 1),
+        makeVarintField(4, 1),
+      ]),
+      0
+    );
+
+    // Interleaved http-request calls with unique x-bili-trace-id; ALL must return {} (no upstream header mutation!)
+    const rReqA1 = await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://app.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-a1-1111111111111111' },
+        body: reqBodyA1,
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(rReqA1.doneResult).toEqual({});
+
+    const rReqB = await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-b0-2222222222222222' },
+        body: reqBodyB,
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(rReqB.doneResult).toEqual({});
+
+    const rReqA2 = await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-a2-3333333333333333' },
+        body: reqBodyA2,
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(rReqA2.doneResult).toEqual({});
+
+    const rReqDmA1 = await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        headers: { 'x-bili-trace-id': 'trace-dm-4444444444444444' },
+        body: dmReqA1,
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(rReqDmA1.doneResult).toEqual({});
+
+    // Out-of-order responses WITHOUT $request.body (real iOS Loon http-response behavior!)
+    // 1) Resp B arrives first (with bsbNotify: false -> must NOT send notification)
+    const respB = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'X-Bili-Trace-Id': 'trace-b0-2222222222222222' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: argNotifyOff,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respB.notifications).toHaveLength(0);
+    expect(extractViewProgressPoints(respB.doneResult.body)).toEqual([
+      { from: 0, to: 200, content: '正片' },
+      { from: 200, to: 220, content: '空降助手 · 赞助片段' },
+      { from: 220, to: 300, content: '正片' },
+    ]);
+
+    // 2) Resp A2 arrives second
+    const respA2 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-a2-3333333333333333' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respA2.notifications).toHaveLength(1);
+    expect(extractViewProgressPoints(respA2.doneResult.body)).toEqual([
+      { from: 0, to: 55, content: '正片' },
+      { from: 55, to: 75, content: '空降助手 · 赞助片段' },
+      { from: 75, to: 180, content: '正片' },
+    ]);
+
+    // 3) Resp A1 arrives third (ViewProgress + DmSegMobile without $request.body)
+    const respA1 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://app.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-a1-1111111111111111' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respA1.notifications).toHaveLength(1);
+    expect(extractViewProgressPoints(respA1.doneResult.body)).toEqual([
+      { from: 0, to: 10, content: '正片' },
+      { from: 10, to: 22, content: '空降助手 · 赞助片段' },
+      { from: 22, to: 120, content: '正片' },
+    ]);
+
+    // 4) DmSegMobile for A1 without $request.body succeeds via trace-dm-4444... and notification is deduped!
+    const respDmA1 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        headers: { 'x-bili-trace-id': 'trace-dm-4444444444444444' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respDmA1.notifications).toHaveLength(0); // deduped with respA1!
+    const dmA1Elems = decodeFields(unwrapGrpcFrame(respDmA1.doneResult.body, 200)!.payload).filter(
+      (f) => f.fieldNumber === 1
+    );
+    expect(dmA1Elems.length).toBeGreaterThanOrEqual(2);
+    expect(getLastString(decodeFields(dmA1Elems[0]!.bytes!), 10)).toBe('airborne:22000');
+
+    // 5) Replay of already-consumed trace ID returns {} (1:1 single-use guarantee!)
+    const respReplay = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://app.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'trace-a1-1111111111111111' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respReplay.doneResult).toEqual({});
+
+    // 6) Response with NO $request.body AND NO x-bili-trace-id returns {} untouched!
+    const respNoTrace = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: {},
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(respNoTrace.doneResult).toEqual({});
+
+    // 7) DmSegMobile via trace ID still aborts if response danmaku oid contradicts cid!
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        headers: { 'x-bili-trace-id': 'trace-dm-guard-55555555' },
+        body: dmReqA1,
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    const dmMismatchTrace = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        headers: { 'x-bili-trace-id': 'trace-dm-guard-55555555' },
+      },
+      response: {
+        status: 200,
+        body: wrapGrpcFrame(
+          encodeFields([makeMessageField(1, [makeVarintField(26, cidB), makeStringField(7, 'from B')])]),
+          0
+        ),
+      },
+      argument: argNotifyOn,
+      store: sharedStore,
+      httpMock,
+    });
+    expect(dmMismatchTrace.doneResult).toEqual({});
   });
 
   it('8) safely passes through forged 25-byte gzip bomb and real deflate bomb without OOM', async () => {

@@ -12,6 +12,7 @@ export interface SkipSegment {
   end: number;
   category: string;
   uuid?: string;
+  videoDuration?: number;
 }
 
 const CACHE_STORE_KEY = 'bsb:cache:v1';
@@ -111,12 +112,17 @@ export function parseAndMergeSegments(rawBody: string, requestCid?: string): Ski
       continue;
     }
 
-    valid.push({
+    const seg: SkipSegment = {
       start,
       end,
       category: typeof rec.category === 'string' && rec.category ? rec.category : 'sponsor',
       uuid: typeof rec.UUID === 'string' ? rec.UUID : undefined,
-    });
+    };
+    const rawDuration = Number(rec.videoDuration);
+    if (Number.isFinite(rawDuration) && rawDuration > 0) {
+      seg.videoDuration = rawDuration;
+    }
+    valid.push(seg);
   }
 
   if (valid.length <= 1) {
@@ -131,6 +137,12 @@ export function parseAndMergeSegments(rawBody: string, requestCid?: string): Ski
     if (prev && seg.start <= prev.end) {
       if (seg.end > prev.end) {
         prev.end = seg.end;
+      }
+      if (
+        seg.videoDuration !== undefined &&
+        (prev.videoDuration === undefined || seg.videoDuration > prev.videoDuration)
+      ) {
+        prev.videoDuration = seg.videoDuration;
       }
     } else {
       merged.push({ ...seg });

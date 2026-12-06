@@ -15,24 +15,34 @@ enableSponsorBlock = switch, true, tag = 启用空降助手, desc = 接入空降
 bsbServer = input, "https://bsb.mugendaimewtype.com", tag = 空降助手服务地址, desc = BilibiliSponsorBlock 服务地址，默认社区公共节点
 bsbCategories = select, "sponsor", "sponsor,selfpromo", "sponsor,selfpromo,intro,outro,interaction,preview", tag = 空降助手跳过类别, desc = 需要跳过标记的片段类别（逗号分隔）
 bsbDanmakuHint = switch, true, tag = 空降助手弹幕提示与直达, desc = 在片段起始位置注入可点击直达的空降弹幕提示
+bsbNotify = switch, true, tag = 空降命中系统通知, desc = 检测到空降片段时发送系统通知提示（同一视频 2 分钟内仅提示一次）
 logLevel = select, "warn", "info", "debug", "error", "off", tag = 日志等级, desc = 调试日志输出级别
 
 [Rule]
 DOMAIN, ad.bilibili.com, REJECT
 DOMAIN, cm.bilibili.com, REJECT
+DOMAIN, httpdns.bilivideo.com, REJECT
+IP-CIDR, 203.107.1.0/24, REJECT, no-resolve
+URL-REGEX, ^https?:\/\/(?:app|api)\.bili(?:bili\.com|api\.net)\/x\/resource\/ip(?:\?.*)?$, REJECT
+AND,((DOMAIN-SUFFIX,biliapi.net),(PROTOCOL,QUIC)),REJECT
+AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT
+AND,((DOMAIN-SUFFIX,bilibili.com),(PROTOCOL,QUIC)),REJECT
+AND,((DOMAIN-SUFFIX,bilibili.com),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT
+AND,((DOMAIN-SUFFIX,biliapi.com),(PROTOCOL,QUIC)),REJECT
+AND,((DOMAIN-SUFFIX,biliapi.com),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT
 
 [Script]
-http-request ^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.(?:app\.(?:viewunite|view)\.v1\.View\/ViewProgress|community\.service\.dm\.v1\.DM\/DmSegMobile)$ script-path=dist/bilibili.request.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-SponsorBlock-Prefetch, argument=[enableSponsorBlock={enableSponsorBlock}&bsbServer={bsbServer}&bsbCategories={bsbCategories}&bsbDanmakuHint={bsbDanmakuHint}&logLevel={logLevel}]
-http-response ^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.app\.interface\.v1\.Teenagers\/ModeStatus$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Teenager, argument=[removeTeenagerPopup={removeTeenagerPopup}&logLevel={logLevel}]
-http-response ^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.app\.splash\.v1\.Splash\/List$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Splash, argument=[removeSplashAd={removeSplashAd}&logLevel={logLevel}]
-http-response ^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.app\.(?:show\.(?:popular\.)?v1\.Popular\/Index|dynamic\.v2\.Dynamic\/(?:DynAll|DynVideo))$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Feed, argument=[removeFeedAd={removeFeedAd}&logLevel={logLevel}]
-http-response ^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.(?:app\.(?:viewunite\.v1\.View\/(?:PlayPause|ViewEndPage|View|AIRelateAsync|RelatesFeed)|view\.v1\.View\/(?:TFInfo|View|RelatesFeed)|playerunite\.v1\.Player\/PlayViewUnite)|community\.service\.dm\.v1\.DM\/DmView)$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Player, argument=[removePauseAd={removePauseAd}&logLevel={logLevel}]
-http-response ^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.main\.community\.reply\.v1\.Reply\/MainList$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Comment, argument=[removeCommentAd={removeCommentAd}&logLevel={logLevel}]
-http-response ^https:\/\/(?:grpc\.biliapi\.net|app\.bilibili\.com)\/bilibili\.(?:app\.(?:viewunite|view)\.v1\.View\/ViewProgress|community\.service\.dm\.v1\.DM\/DmSegMobile)$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-SponsorBlock, argument=[enableSponsorBlock={enableSponsorBlock}&bsbServer={bsbServer}&bsbCategories={bsbCategories}&bsbDanmakuHint={bsbDanmakuHint}&logLevel={logLevel}]
-http-response ^https:\/\/(?:app|api)\.bilibili\.com\/x\/v2\/account\/(?:mode\/status|teenagers\/status)(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Teenager, argument=[removeTeenagerPopup={removeTeenagerPopup}&logLevel={logLevel}]
-http-response ^https:\/\/(?:app|api)\.bilibili\.com\/x\/v2\/splash\/(?:list|show|brand\/list|event\/list2)(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Splash, argument=[removeSplashAd={removeSplashAd}&logLevel={logLevel}]
-http-response ^https:\/\/(?:app|api)\.bilibili\.com\/x\/v2\/feed\/index(?:\/story)?(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Feed, argument=[removeFeedAd={removeFeedAd}&logLevel={logLevel}]
-http-response ^https:\/\/(?:app|api)\.bilibili\.com\/x\/v2\/reply(?:\/main)?(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Comment, argument=[removeCommentAd={removeCommentAd}&logLevel={logLevel}]
+http-request ^https:\/\/(?:grpc|app)\.(?:biliapi\.net|bilibili\.com|biliapi\.com)\/bilibili\.(?:app\.(?:viewunite|view)\.v1\.View\/ViewProgress|community\.service\.dm\.v1\.DM\/DmSegMobile)(?:\?.*)?$ script-path=dist/bilibili.request.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-SponsorBlock-Prefetch, argument=[enableSponsorBlock={enableSponsorBlock}&bsbServer={bsbServer}&bsbCategories={bsbCategories}&bsbDanmakuHint={bsbDanmakuHint}&logLevel={logLevel}]
+http-response ^https:\/\/(?:grpc|app)\.(?:biliapi\.net|bilibili\.com|biliapi\.com)\/bilibili\.app\.interface\.v1\.Teenagers\/ModeStatus(?:\?.*)?$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Teenager, argument=[removeTeenagerPopup={removeTeenagerPopup}&logLevel={logLevel}]
+http-response ^https:\/\/(?:grpc|app)\.(?:biliapi\.net|bilibili\.com|biliapi\.com)\/bilibili\.app\.splash\.v1\.Splash\/List(?:\?.*)?$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Splash, argument=[removeSplashAd={removeSplashAd}&logLevel={logLevel}]
+http-response ^https:\/\/(?:grpc|app)\.(?:biliapi\.net|bilibili\.com|biliapi\.com)\/bilibili\.app\.(?:show\.(?:popular\.)?v1\.Popular\/Index|dynamic\.v2\.Dynamic\/(?:DynAll|DynVideo))(?:\?.*)?$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Feed, argument=[removeFeedAd={removeFeedAd}&logLevel={logLevel}]
+http-response ^https:\/\/(?:grpc|app)\.(?:biliapi\.net|bilibili\.com|biliapi\.com)\/bilibili\.(?:app\.(?:viewunite\.v1\.View\/(?:PlayPause|ViewEndPage|View|AIRelateAsync|RelatesFeed)|view\.v1\.View\/(?:TFInfo|View|RelatesFeed)|playerunite\.v1\.Player\/PlayViewUnite)|community\.service\.dm\.v1\.DM\/DmView)(?:\?.*)?$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Player, argument=[removePauseAd={removePauseAd}&logLevel={logLevel}]
+http-response ^https:\/\/(?:grpc|app)\.(?:biliapi\.net|bilibili\.com|biliapi\.com)\/bilibili\.main\.community\.reply\.v1\.Reply\/MainList(?:\?.*)?$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Comment, argument=[removeCommentAd={removeCommentAd}&logLevel={logLevel}]
+http-response ^https:\/\/(?:grpc|app)\.(?:biliapi\.net|bilibili\.com|biliapi\.com)\/bilibili\.(?:app\.(?:viewunite|view)\.v1\.View\/ViewProgress|community\.service\.dm\.v1\.DM\/DmSegMobile)(?:\?.*)?$ script-path=dist/bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-SponsorBlock, argument=[enableSponsorBlock={enableSponsorBlock}&bsbServer={bsbServer}&bsbCategories={bsbCategories}&bsbDanmakuHint={bsbDanmakuHint}&bsbNotify={bsbNotify}&logLevel={logLevel}]
+http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/account\/(?:mode\/status|teenagers\/status)(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Teenager, argument=[removeTeenagerPopup={removeTeenagerPopup}&logLevel={logLevel}]
+http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/splash\/(?:list|show|brand\/list|event\/list2)(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Splash, argument=[removeSplashAd={removeSplashAd}&logLevel={logLevel}]
+http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/feed\/index(?:\/story)?(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Feed, argument=[removeFeedAd={removeFeedAd}&logLevel={logLevel}]
+http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/reply(?:\/main)?(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Comment, argument=[removeCommentAd={removeCommentAd}&logLevel={logLevel}]
 
 [MITM]
-hostname = grpc.biliapi.net, app.bilibili.com, api.bilibili.com, api.vc.bilibili.com
+hostname = grpc.biliapi.net, grpc.bilibili.com, app.bilibili.com, app.biliapi.net, app.biliapi.com, api.bilibili.com, api.biliapi.net, api.vc.bilibili.com

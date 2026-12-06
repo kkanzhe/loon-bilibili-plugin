@@ -1,9 +1,17 @@
-import type { Logger, PluginConfig } from '../loon/runtime.js';
+import {
+  notify,
+  storeRead,
+  storeWrite,
+  type Logger,
+  type PluginConfig,
+} from '../loon/runtime.js';
 import { unwrapGrpcFrame } from '../proto/grpc.js';
 import { decodeFields, getLastVarint, WIRE_TYPE_BYTES } from '../proto/wire.js';
-import { aidToBvid } from '../sponsorblock/bvid.js';
-import { fetchSegmentsForVideo } from '../sponsorblock/client.js';
+import { aidToBvid, bvidToAid } from '../sponsorblock/bvid.js';
+import { fetchSegmentsForVideo, type SkipSegment } from '../sponsorblock/client.js';
 import {
+  formatTimestamp,
+  getCategoryLabel,
   injectDmSegMobile,
   injectLegacyViewProgress,
   injectViewUniteViewProgress,
@@ -21,12 +29,31 @@ export interface DecodedDmSegMobileReq {
 }
 
 export interface ResolvedVideoIdentity {
+  aid: string;
   bvid: string;
   cid: string;
   segmentIndex: number;
 }
 
+export type SponsorBlockEndpointKind = 'view_progress' | 'dm_seg';
+
+interface TraceIdentityEntry extends ResolvedVideoIdentity {
+  ts: number;
+}
+
+type TraceIdentityMap = Record<string, TraceIdentityEntry>;
+type NotifyDedupMap = Record<string, number>;
+
 const BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
+const TRACE_STORE_KEY = 'bsb:trace:v1';
+const MAX_TRACE_ENTRIES = 64;
+const TRACE_TTL_MS = 60 * 1000;
+const MIN_TRACE_ID_LEN = 8;
+const MAX_TRACE_ID_LEN = 128;
+
+const NOTIFY_STORE_KEY = 'bsb:notify:v1';
+const MAX_NOTIFY_ENTRIES = 64;
+const NOTIFY_DEDUP_TTL_MS = 120 * 1000;
 
 function parsePositiveBigInt(value: string | undefined): bigint | null {
   if (!value || !/^\d+$/.test(value.trim())) return null;
@@ -74,6 +101,174 @@ function getHeaderCaseInsensitive(
   return undefined;
 }
 
+export function extractValidTraceId(headers: Record<string, string> | undefined): string | null {
+  const raw = getHeaderCaseInsensitive(headers, 'x-bili-trace-id');
+  if (!raw) return null;
+  if (raw.length < MIN_TRACE_ID_LEN || raw.length > MAX_TRACE_ID_LEN) return null;
+  if (/[\s\r\n\0]/.test(raw)) return null;
+  return raw;
+}
+
+function makeTraceStoreKey(endpointKind: SponsorBlockEndpointKind, traceId: string): string {
+  return `${endpointKind}:${traceId}`;
+}
+
+function readTraceMap(now: number): TraceIdentityMap {
+  const raw = storeRead(TRACE_STORE_KEY);
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: TraceIdentityMap = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const rec = v as Partial<TraceIdentityEntry>;
+      if (
+        typeof rec.aid === 'string' &&
+        parsePositiveBigInt(rec.aid) !== null &&
+        typeof rec.bvid === 'string' &&
+        BVID_REGEX.test(rec.bvid) &&
+        typeof rec.cid === 'string' &&
+        parsePositiveBigInt(rec.cid) !== null &&
+        typeof rec.segmentIndex === 'number' &&
+        Number.isInteger(rec.segmentIndex) &&
+        rec.segmentIndex >= 1 &&
+        typeof rec.ts === 'number' &&
+        Number.isFinite(rec.ts) &&
+        now - rec.ts < TRACE_TTL_MS
+      ) {
+        out[k] = {
+          aid: rec.aid,
+          bvid: rec.bvid,
+          cid: rec.cid,
+          segmentIndex: rec.segmentIndex,
+          ts: rec.ts,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeTraceMap(map: TraceIdentityMap): void {
+  const entries = Object.entries(map);
+  if (entries.length > MAX_TRACE_ENTRIES) {
+    entries.sort((a, b) => a[1].ts - b[1].ts);
+    const trimmed = entries.slice(entries.length - MAX_TRACE_ENTRIES);
+    const bounded: TraceIdentityMap = {};
+    for (const [k, v] of trimmed) {
+      bounded[k] = v;
+    }
+    storeWrite(TRACE_STORE_KEY, JSON.stringify(bounded));
+    return;
+  }
+  storeWrite(TRACE_STORE_KEY, JSON.stringify(map));
+}
+
+export function recordTraceIdentity(
+  endpointKind: SponsorBlockEndpointKind,
+  traceId: string,
+  identity: ResolvedVideoIdentity,
+  now = Date.now()
+): void {
+  const map = readTraceMap(now);
+  const key = makeTraceStoreKey(endpointKind, traceId);
+  map[key] = {
+    aid: identity.aid,
+    bvid: identity.bvid,
+    cid: identity.cid,
+    segmentIndex: identity.segmentIndex,
+    ts: now,
+  };
+  writeTraceMap(map);
+}
+
+export function consumeTraceIdentity(
+  endpointKind: SponsorBlockEndpointKind,
+  traceId: string,
+  now = Date.now()
+): ResolvedVideoIdentity | null {
+  const map = readTraceMap(now);
+  const key = makeTraceStoreKey(endpointKind, traceId);
+  const entry = map[key];
+  if (!entry) return null;
+  delete map[key];
+  writeTraceMap(map);
+  return {
+    aid: entry.aid,
+    bvid: entry.bvid,
+    cid: entry.cid,
+    segmentIndex: entry.segmentIndex,
+  };
+}
+
+function readNotifyDedupMap(now: number): NotifyDedupMap {
+  const raw = storeRead(NOTIFY_STORE_KEY);
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: NotifyDedupMap = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && now - v < NOTIFY_DEDUP_TTL_MS) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeNotifyDedupMap(map: NotifyDedupMap): void {
+  const entries = Object.entries(map);
+  if (entries.length > MAX_NOTIFY_ENTRIES) {
+    entries.sort((a, b) => a[1] - b[1]);
+    const trimmed = entries.slice(entries.length - MAX_NOTIFY_ENTRIES);
+    const bounded: NotifyDedupMap = {};
+    for (const [k, v] of trimmed) {
+      bounded[k] = v;
+    }
+    storeWrite(NOTIFY_STORE_KEY, JSON.stringify(bounded));
+    return;
+  }
+  storeWrite(NOTIFY_STORE_KEY, JSON.stringify(map));
+}
+
+function maybeNotifySponsorBlockHit(
+  bvid: string,
+  cid: string,
+  segments: readonly SkipSegment[],
+  now: number
+): void {
+  if (segments.length === 0) return;
+  const dedupKey = `${bvid}:${cid}`;
+  const map = readNotifyDedupMap(now);
+  if (map[dedupKey] !== undefined) {
+    return;
+  }
+  map[dedupKey] = now;
+  writeNotifyDedupMap(map);
+
+  const first = segments[0]!;
+  let content: string;
+  if (segments.length === 1) {
+    content = `已标记${getCategoryLabel(first.category)} ${formatTimestamp(first.start)} → ${formatTimestamp(
+      first.end
+    )}，开启弹幕可点击空降或拖动进度条跳过`;
+  } else {
+    const preview = segments
+      .slice(0, 3)
+      .map((s) => `${getCategoryLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`)
+      .join('、');
+    const suffix = segments.length > 3 ? `等 ${segments.length} 处` : '';
+    content = `已标记 ${preview}${suffix}，开启弹幕可点击空降或拖动进度条跳过`;
+  }
+  notify('B站空降助手', bvid, content);
+}
+
 export function decodeViewProgressReq(reqBody: unknown): DecodedViewProgressReq | null {
   const frame = unwrapGrpcFrame(reqBody);
   if (!frame || frame.payload.length === 0) return null;
@@ -109,7 +304,7 @@ export function decodeDmSegMobileReq(reqBody: unknown): DecodedDmSegMobileReq | 
 
 /**
  * Extracts verifiable identity strictly from the current request's URL query parameters or headers.
- * Never consults any cross-request global cache.
+ * Never consults any cross-request global unkeyed cache.
  */
 function resolveIdentityFromUrlOrHeaders(
   url: string,
@@ -140,20 +335,26 @@ function resolveIdentityFromUrlOrHeaders(
   }
 
   let bvid: string | null = null;
+  let aidBigInt: bigint | null = parsePositiveBigInt(rawAid);
+
   if (rawBvid && BVID_REGEX.test(rawBvid.trim())) {
     bvid = rawBvid.trim();
-  } else {
-    const aidBigInt = parsePositiveBigInt(rawAid);
-    if (aidBigInt) {
+    if (!aidBigInt) {
       try {
-        bvid = aidToBvid(aidBigInt);
+        aidBigInt = bvidToAid(bvid);
       } catch {
-        bvid = null;
+        aidBigInt = null;
       }
+    }
+  } else if (aidBigInt) {
+    try {
+      bvid = aidToBvid(aidBigInt);
+    } catch {
+      bvid = null;
     }
   }
 
-  if (!bvid) {
+  if (!bvid || !aidBigInt || aidBigInt <= 0n) {
     return null;
   }
 
@@ -161,6 +362,7 @@ function resolveIdentityFromUrlOrHeaders(
   const segmentIndex = parsedSeg ? Number(parsedSeg) : 1;
 
   return {
+    aid: aidBigInt.toString(),
     bvid,
     cid: cidBigInt.toString(),
     segmentIndex,
@@ -195,7 +397,8 @@ export async function handleSponsorBlockRequest(
   reqBody: unknown,
   config: PluginConfig,
   logger: Logger,
-  reqHeaders?: Record<string, string>
+  reqHeaders?: Record<string, string>,
+  now = Date.now()
 ): Promise<void> {
   if (!config.enableSponsorBlock) return;
 
@@ -207,12 +410,14 @@ export async function handleSponsorBlockRequest(
   if (!isDmSeg && !isViewProgress) return;
   if (isDmSeg && !config.bsbDanmakuHint) return;
 
+  const endpointKind: SponsorBlockEndpointKind = isDmSeg ? 'dm_seg' : 'view_progress';
   let identity: ResolvedVideoIdentity | null = null;
   if (isDmSeg) {
     const decoded = decodeDmSegMobileReq(reqBody);
     if (decoded) {
       try {
         identity = {
+          aid: decoded.aid.toString(),
           bvid: aidToBvid(decoded.aid),
           cid: decoded.cid.toString(),
           segmentIndex: decoded.segmentIndex,
@@ -226,6 +431,7 @@ export async function handleSponsorBlockRequest(
     if (decoded) {
       try {
         identity = {
+          aid: decoded.aid.toString(),
           bvid: aidToBvid(decoded.aid),
           cid: decoded.cid.toString(),
           segmentIndex: 1,
@@ -243,9 +449,18 @@ export async function handleSponsorBlockRequest(
     return;
   }
 
-  // Only warm the strictly (server, categories, bvid, cid)-keyed segment cache.
-  // Never store any cross-request global "latest video" pointer.
-  await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
+  // Record 1:1 request-scoped correlation keyed by (endpointKind, x-bili-trace-id)
+  // BEFORE network prefetch so http-response can safely recover identity when Loon
+  // omits binary $request.body in response phase, without ever mutating upstream headers.
+  const traceId = extractValidTraceId(reqHeaders);
+  if (traceId) {
+    recordTraceIdentity(endpointKind, traceId, identity, now);
+    logger.debug(`Recorded SponsorBlock trace mapping ${endpointKind}:${traceId} -> ${identity.bvid} (cid=${identity.cid})`);
+  }
+
+  // Warm the strictly (server, categories, bvid, cid)-keyed segment cache.
+  // Never store any cross-request global unkeyed "latest video" pointer.
+  await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
 }
 
 export async function handleSponsorBlockResponse(
@@ -254,7 +469,8 @@ export async function handleSponsorBlockResponse(
   resPayload: Uint8Array,
   config: PluginConfig,
   logger: Logger,
-  reqHeaders?: Record<string, string>
+  reqHeaders?: Record<string, string>,
+  now = Date.now()
 ): Promise<{ payload: Uint8Array; changed: boolean }> {
   if (!config.enableSponsorBlock) {
     return { payload: resPayload, changed: false };
@@ -271,8 +487,14 @@ export async function handleSponsorBlockResponse(
     return { payload: resPayload, changed: false };
   }
 
-  // Strictly resolve video identity & cid from the current request itself.
-  // If absent or unverifiable, safely degrade and return the original response untouched.
+  const endpointKind: SponsorBlockEndpointKind = isDmSeg ? 'dm_seg' : 'view_progress';
+  const traceId = extractValidTraceId(reqHeaders);
+
+  // Strictly resolve video identity & cid for THIS request only:
+  // 1) Current $request.body (if binary Uint8Array is present)
+  // 2) Exact 1:1 trace correlation via x-bili-trace-id in bsb:trace:v1 (consumed on match)
+  // 3) Explicit URL query params or x-bili-bvid/aid/cid headers
+  // If none are present/verifiable, safely degrade and return the original response untouched.
   let identity: ResolvedVideoIdentity | null = null;
 
   if (isDmSeg) {
@@ -280,6 +502,7 @@ export async function handleSponsorBlockResponse(
     if (direct) {
       try {
         identity = {
+          aid: direct.aid.toString(),
           bvid: aidToBvid(direct.aid),
           cid: direct.cid.toString(),
           segmentIndex: direct.segmentIndex,
@@ -293,6 +516,7 @@ export async function handleSponsorBlockResponse(
     if (direct) {
       try {
         identity = {
+          aid: direct.aid.toString(),
           bvid: aidToBvid(direct.aid),
           cid: direct.cid.toString(),
           segmentIndex: 1,
@@ -303,12 +527,24 @@ export async function handleSponsorBlockResponse(
     }
   }
 
+  if (identity && traceId) {
+    // Clean up corresponding trace entry if both $request.body and traceId are present.
+    consumeTraceIdentity(endpointKind, traceId, now);
+  }
+
+  if (!identity && traceId) {
+    identity = consumeTraceIdentity(endpointKind, traceId, now);
+    if (identity) {
+      logger.debug(`Resolved SponsorBlock identity via trace ${endpointKind}:${traceId} -> ${identity.bvid} (cid=${identity.cid})`);
+    }
+  }
+
   if (!identity) {
     identity = resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg);
   }
 
   if (!identity) {
-    logger.debug(`SponsorBlock skipped (no verifiable current-request bvid/cid) for ${url}`);
+    logger.info(`SponsorBlock skipped (no verifiable current-request bvid/cid or matching x-bili-trace-id) for ${url}`);
     return { payload: resPayload, changed: false };
   }
 
@@ -319,16 +555,23 @@ export async function handleSponsorBlockResponse(
     return { payload: resPayload, changed: false };
   }
 
-  const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
+  const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
   if (segments.length === 0) {
     return { payload: resPayload, changed: false };
   }
 
+  let result: { payload: Uint8Array; changed: boolean };
   if (isViewUnite) {
-    return injectViewUniteViewProgress(resPayload, segments);
+    result = injectViewUniteViewProgress(resPayload, segments);
+  } else if (isLegacyView) {
+    result = injectLegacyViewProgress(resPayload, segments);
+  } else {
+    result = injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
   }
-  if (isLegacyView) {
-    return injectLegacyViewProgress(resPayload, segments);
+
+  if (result.changed && config.bsbNotify) {
+    maybeNotifySponsorBlockHit(identity.bvid, identity.cid, segments, now);
   }
-  return injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
+
+  return result;
 }

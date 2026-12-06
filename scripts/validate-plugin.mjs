@@ -16,15 +16,33 @@ const REQUIRED_ARGUMENTS = [
   'bsbServer',
   'bsbCategories',
   'bsbDanmakuHint',
+  'bsbNotify',
   'logLevel',
 ];
 
 const EXPECTED_MITM_HOSTS = [
   'grpc.biliapi.net',
+  'grpc.bilibili.com',
   'app.bilibili.com',
+  'app.biliapi.net',
+  'app.biliapi.com',
   'api.bilibili.com',
+  'api.biliapi.net',
   'api.vc.bilibili.com',
 ];
+
+const VALID_PLUGIN_POLICIES = new Set([
+  'DIRECT',
+  'REJECT',
+  'REJECT-TINY',
+  'REJECT-DROP',
+  'REJECT-NO-DROP',
+  'PROXY',
+]);
+
+const VALID_PROTOCOLS = new Set(['HTTP', 'HTTPS', 'TCP', 'QUIC', 'STUN', 'UDP']);
+const IPV4_CIDR_REGEX =
+  /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:3[0-2]|[12]?\d)$/;
 
 const FORBIDDEN_PATTERNS = [
   { label: 'deleted bsbsb.top domain', regex: /bsbsb\.top/i },
@@ -100,10 +118,33 @@ export function parsePluginFile(content) {
 
 function extractHostsFromPattern(pattern) {
   const hosts = new Set();
-  for (const host of ['grpc.biliapi.net', 'app.bilibili.com', 'api.bilibili.com', 'api.vc.bilibili.com']) {
+  for (const host of EXPECTED_MITM_HOSTS) {
     const escaped = host.replace(/\./g, '\\.');
     if (pattern.includes(escaped) || pattern.includes(host)) {
       hosts.add(host);
+    }
+  }
+  if (
+    pattern.includes('(?:grpc|app)\\.(?:biliapi\\.net|bilibili\\.com|biliapi\\.com)') ||
+    pattern.includes('(grpc|app)\\.(biliapi\\.net|bilibili\\.com|biliapi\\.com)')
+  ) {
+    for (const h of [
+      'grpc.biliapi.net',
+      'grpc.bilibili.com',
+      'grpc.biliapi.com',
+      'app.biliapi.net',
+      'app.bilibili.com',
+      'app.biliapi.com',
+    ]) {
+      if (EXPECTED_MITM_HOSTS.includes(h)) hosts.add(h);
+    }
+  }
+  if (
+    pattern.includes('(?:app|api)\\.(?:bilibili\\.com|biliapi\\.net)') ||
+    pattern.includes('(app|api)\\.(bilibili\\.com|biliapi\\.net)')
+  ) {
+    for (const h of ['app.bilibili.com', 'app.biliapi.net', 'api.bilibili.com', 'api.biliapi.net']) {
+      hosts.add(h);
     }
   }
   if (pattern.includes('(?:app|api)\\.bilibili\\.com') || pattern.includes('(app|api)\\.bilibili\\.com')) {
@@ -111,6 +152,168 @@ function extractHostsFromPattern(pattern) {
     hosts.add('api.bilibili.com');
   }
   return hosts;
+}
+
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let current = '';
+  let parenDepth = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') {
+      parenDepth -= 1;
+      if (parenDepth < 0) return { parts: [], unbalanced: true };
+    }
+    if (ch === ',' && parenDepth === 0) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (parenDepth !== 0) return { parts: [], unbalanced: true };
+  if (current.trim()) parts.push(current.trim());
+  return { parts, unbalanced: false };
+}
+
+function validateSubRuleAtom(atom, ctxPrefix) {
+  const errors = [];
+  const trimmed = atom.trim();
+  if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) {
+    errors.push(`${ctxPrefix}: logical sub-rule '${trimmed}' must be wrapped in (...)`);
+    return errors;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  const { parts, unbalanced } = splitTopLevelCommas(inner);
+  if (unbalanced || parts.length < 2) {
+    errors.push(`${ctxPrefix}: malformed logical sub-rule '${trimmed}'`);
+    return errors;
+  }
+  const type = parts[0].toUpperCase();
+  const value = parts[1];
+  if (type === 'DOMAIN' || type === 'DOMAIN-SUFFIX' || type === 'DOMAIN-KEYWORD') {
+    if (!value || /\s/.test(value)) {
+      errors.push(`${ctxPrefix}: invalid ${type} value '${value}'`);
+    }
+  } else if (type === 'PROTOCOL') {
+    if (!VALID_PROTOCOLS.has(value.toUpperCase())) {
+      errors.push(`${ctxPrefix}: unsupported PROTOCOL value '${value}'`);
+    }
+  } else if (type === 'DEST-PORT') {
+    const port = Number(value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      errors.push(`${ctxPrefix}: invalid DEST-PORT value '${value}'`);
+    }
+  } else if (type === 'IP-CIDR') {
+    if (!IPV4_CIDR_REGEX.test(value)) {
+      errors.push(`${ctxPrefix}: invalid IP-CIDR value '${value}'`);
+    }
+  } else if (type === 'AND' || type === 'OR' || type === 'NOT') {
+    if (!value.startsWith('(') || !value.endsWith(')')) {
+      errors.push(`${ctxPrefix}: nested ${type} sub-rule must wrap children in (...)`);
+    } else {
+      const nested = splitTopLevelCommas(value.slice(1, -1));
+      if (nested.unbalanced || nested.parts.length === 0) {
+        errors.push(`${ctxPrefix}: malformed nested ${type} sub-rule '${trimmed}'`);
+      } else {
+        for (const child of nested.parts) {
+          errors.push(...validateSubRuleAtom(child, ctxPrefix));
+        }
+      }
+    }
+  } else {
+    errors.push(`${ctxPrefix}: unsupported logical sub-rule type '${type}'`);
+  }
+  return errors;
+}
+
+export function validateRuleLine(line, ctxPrefix) {
+  const errors = [];
+  const { parts, unbalanced } = splitTopLevelCommas(line);
+  if (unbalanced || parts.length < 3) {
+    errors.push(`${ctxPrefix}: malformed [Rule] line '${line}'`);
+    return errors;
+  }
+
+  const ruleType = parts[0].toUpperCase();
+  if (ruleType === 'AND' || ruleType === 'OR' || ruleType === 'NOT') {
+    if (parts.length !== 3) {
+      errors.push(`${ctxPrefix}: ${ruleType} rule must have 3 top-level parts: ${ruleType},((...)),POLICY`);
+      return errors;
+    }
+    const group = parts[1];
+    const policy = parts[2].toUpperCase();
+    if (!VALID_PLUGIN_POLICIES.has(policy)) {
+      errors.push(`${ctxPrefix}: unsupported plugin rule policy '${parts[2]}'`);
+    }
+    if (!group.startsWith('(') || !group.endsWith(')')) {
+      errors.push(`${ctxPrefix}: ${ruleType} rule conditions must be wrapped in (...)`);
+      return errors;
+    }
+    const children = splitTopLevelCommas(group.slice(1, -1));
+    if (children.unbalanced || children.parts.length === 0) {
+      errors.push(`${ctxPrefix}: malformed ${ruleType} condition group '${group}'`);
+      return errors;
+    }
+    if (ruleType === 'NOT' && children.parts.length !== 1) {
+      errors.push(`${ctxPrefix}: NOT rule must contain exactly 1 sub-rule`);
+    }
+    for (const child of children.parts) {
+      errors.push(...validateSubRuleAtom(child, ctxPrefix));
+    }
+    return errors;
+  }
+
+  if (ruleType === 'DOMAIN' || ruleType === 'DOMAIN-SUFFIX' || ruleType === 'DOMAIN-KEYWORD') {
+    if (!parts[1] || /\s/.test(parts[1])) {
+      errors.push(`${ctxPrefix}: invalid ${ruleType} target '${parts[1]}'`);
+    }
+    if (!VALID_PLUGIN_POLICIES.has(parts[2].toUpperCase())) {
+      errors.push(`${ctxPrefix}: unsupported plugin rule policy '${parts[2]}'`);
+    }
+    return errors;
+  }
+
+  if (ruleType === 'IP-CIDR') {
+    if (!IPV4_CIDR_REGEX.test(parts[1])) {
+      errors.push(`${ctxPrefix}: invalid IP-CIDR '${parts[1]}'`);
+    }
+    if (!VALID_PLUGIN_POLICIES.has(parts[2].toUpperCase())) {
+      errors.push(`${ctxPrefix}: unsupported plugin rule policy '${parts[2]}'`);
+    }
+    if (parts[3] && parts[3].toLowerCase() !== 'no-resolve') {
+      errors.push(`${ctxPrefix}: unsupported IP-CIDR option '${parts[3]}'`);
+    }
+    return errors;
+  }
+
+  if (ruleType === 'URL-REGEX') {
+    const policy = parts[parts.length - 1];
+    const regexStr = parts.slice(1, -1).join(',');
+    if (!VALID_PLUGIN_POLICIES.has(policy.toUpperCase())) {
+      errors.push(`${ctxPrefix}: unsupported plugin rule policy '${policy}'`);
+    }
+    try {
+      new RegExp(regexStr);
+    } catch (err) {
+      errors.push(`${ctxPrefix}: invalid URL-REGEX '${regexStr}': ${err.message}`);
+    }
+    return errors;
+  }
+
+  if (ruleType === 'PROTOCOL') {
+    if (!VALID_PROTOCOLS.has(parts[1].toUpperCase())) {
+      errors.push(`${ctxPrefix}: unsupported PROTOCOL value '${parts[1]}'`);
+    }
+    if (!VALID_PLUGIN_POLICIES.has(parts[2].toUpperCase())) {
+      errors.push(`${ctxPrefix}: unsupported plugin rule policy '${parts[2]}'`);
+    }
+    return errors;
+  }
+
+  errors.push(`${ctxPrefix}: unsupported [Rule] type '${ruleType}'`);
+  return errors;
 }
 
 /**
@@ -306,9 +509,44 @@ export async function validatePluginContent(content, filePath, options = {}) {
     }
   }
 
+  // 3.5. Parse & validate [Rule]
+  const ruleLines = sections.get('Rule') ?? [];
+  if (ruleLines.length === 0) {
+    errors.push(`${relPath}: [Rule] section is empty`);
+  }
+  let hasHttpdnsDomainRule = false;
+  let hasHttpdnsCidrRule = false;
+  let hasQuicRejectRule = false;
+  for (const entry of ruleLines) {
+    const ctxPrefix = `${relPath}:${entry.lineNumber}`;
+    errors.push(...validateRuleLine(entry.line, ctxPrefix));
+    if (/^DOMAIN\s*,\s*httpdns\.bilivideo\.com\s*,\s*REJECT$/i.test(entry.line)) {
+      hasHttpdnsDomainRule = true;
+    }
+    if (/^IP-CIDR\s*,\s*203\.107\.1\.0\/24\s*,\s*REJECT(?:\s*,\s*no-resolve)?$/i.test(entry.line)) {
+      hasHttpdnsCidrRule = true;
+    }
+    if (/PROTOCOL\s*,\s*QUIC/i.test(entry.line) && /,\s*REJECT$/i.test(entry.line)) {
+      hasQuicRejectRule = true;
+    }
+  }
+  if (!hasHttpdnsDomainRule) {
+    errors.push(`${relPath}: [Rule] missing HTTPDNS rule for httpdns.bilivideo.com`);
+  }
+  if (!hasHttpdnsCidrRule) {
+    errors.push(`${relPath}: [Rule] missing HTTPDNS IP-CIDR rule for 203.107.1.0/24`);
+  }
+  if (!hasQuicRejectRule) {
+    errors.push(`${relPath}: [Rule] missing QUIC REJECT rule for Bilibili domains`);
+  }
+
   // 4. Parse [MitM] / [MITM]
   const mitmHosts = new Set();
   for (const entry of sections.get(mitmKey) ?? []) {
+    if (/^h2\s*=/i.test(entry.line)) {
+      errors.push(`${relPath}:${entry.lineNumber}: [${mitmKey}] MUST NOT include Surge-only 'h2 =' directive`);
+      continue;
+    }
     const match = /^hostname\s*=\s*(.+)$/i.exec(entry.line);
     if (match) {
       for (const h of match[1].split(',')) {

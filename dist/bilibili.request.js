@@ -17,6 +17,7 @@
     bsbServer: DEFAULT_BSB_SERVER,
     bsbCategories: ["sponsor"],
     bsbDanmakuHint: true,
+    bsbNotify: true,
     logLevel: "warn"
   };
   var KNOWN_KEYS = /* @__PURE__ */ new Set([
@@ -29,6 +30,7 @@
     "bsbServer",
     "bsbCategories",
     "bsbDanmakuHint",
+    "bsbNotify",
     "logLevel"
   ]);
   var LOG_PRIORITY = {
@@ -186,6 +188,7 @@
       bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
       bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+      bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };
   }
@@ -977,6 +980,7 @@
 
   // src/sponsorblock/bvid.ts
   var XOR_CODE = 23442827791579n;
+  var MASK_CODE = 2251799813685247n;
   var MAX_AID = 1n << 51n;
   var BASE = 58n;
   var ALPHABET = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf";
@@ -1004,6 +1008,27 @@
     chars[4] = chars[7];
     chars[7] = t4;
     return chars.join("");
+  }
+  function bvidToAid(bvid) {
+    if (typeof bvid !== "string" || bvid.length !== 12 || !bvid.startsWith("BV1")) {
+      throw new Error(`Invalid BVID format: ${bvid}`);
+    }
+    const chars = bvid.split("");
+    const t3 = chars[3];
+    chars[3] = chars[9];
+    chars[9] = t3;
+    const t4 = chars[4];
+    chars[4] = chars[7];
+    chars[7] = t4;
+    let tmp = 0n;
+    for (let i = 3; i < 12; i += 1) {
+      const val = CHAR_MAP.get(chars[i]);
+      if (val === void 0) {
+        throw new Error(`Invalid BVID character '${chars[i]}' at index ${i}`);
+      }
+      tmp = tmp * BASE + val;
+    }
+    return tmp & MASK_CODE ^ XOR_CODE;
   }
 
   // src/sponsorblock/client.ts
@@ -1077,12 +1102,17 @@
       if (reqCidStr && itemCidStr && itemCidStr !== reqCidStr) {
         continue;
       }
-      valid.push({
+      const seg = {
         start,
         end,
         category: typeof rec.category === "string" && rec.category ? rec.category : "sponsor",
         uuid: typeof rec.UUID === "string" ? rec.UUID : void 0
-      });
+      };
+      const rawDuration = Number(rec.videoDuration);
+      if (Number.isFinite(rawDuration) && rawDuration > 0) {
+        seg.videoDuration = rawDuration;
+      }
+      valid.push(seg);
     }
     if (valid.length <= 1) {
       return valid;
@@ -1094,6 +1124,9 @@
       if (prev && seg.start <= prev.end) {
         if (seg.end > prev.end) {
           prev.end = seg.end;
+        }
+        if (seg.videoDuration !== void 0 && (prev.videoDuration === void 0 || seg.videoDuration > prev.videoDuration)) {
+          prev.videoDuration = seg.videoDuration;
         }
       } else {
         merged.push({ ...seg });
@@ -1182,6 +1215,12 @@
 
   // src/handlers/sponsorblock.ts
   var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
+  var TRACE_STORE_KEY = "bsb:trace:v1";
+  var MAX_TRACE_ENTRIES = 64;
+  var TRACE_TTL_MS = 60 * 1e3;
+  var MIN_TRACE_ID_LEN = 8;
+  var MAX_TRACE_ID_LEN = 128;
+  var NOTIFY_DEDUP_TTL_MS = 120 * 1e3;
   function parsePositiveBigInt(value) {
     if (!value || !/^\d+$/.test(value.trim())) return null;
     try {
@@ -1220,6 +1259,67 @@
       }
     }
     return void 0;
+  }
+  function extractValidTraceId(headers) {
+    const raw = getHeaderCaseInsensitive(headers, "x-bili-trace-id");
+    if (!raw) return null;
+    if (raw.length < MIN_TRACE_ID_LEN || raw.length > MAX_TRACE_ID_LEN) return null;
+    if (/[\s\r\n\0]/.test(raw)) return null;
+    return raw;
+  }
+  function makeTraceStoreKey(endpointKind, traceId) {
+    return `${endpointKind}:${traceId}`;
+  }
+  function readTraceMap(now) {
+    const raw = storeRead(TRACE_STORE_KEY);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+        const rec = v;
+        if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1 && typeof rec.ts === "number" && Number.isFinite(rec.ts) && now - rec.ts < TRACE_TTL_MS) {
+          out[k] = {
+            aid: rec.aid,
+            bvid: rec.bvid,
+            cid: rec.cid,
+            segmentIndex: rec.segmentIndex,
+            ts: rec.ts
+          };
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+  function writeTraceMap(map) {
+    const entries = Object.entries(map);
+    if (entries.length > MAX_TRACE_ENTRIES) {
+      entries.sort((a, b) => a[1].ts - b[1].ts);
+      const trimmed = entries.slice(entries.length - MAX_TRACE_ENTRIES);
+      const bounded = {};
+      for (const [k, v] of trimmed) {
+        bounded[k] = v;
+      }
+      storeWrite(TRACE_STORE_KEY, JSON.stringify(bounded));
+      return;
+    }
+    storeWrite(TRACE_STORE_KEY, JSON.stringify(map));
+  }
+  function recordTraceIdentity(endpointKind, traceId, identity, now = Date.now()) {
+    const map = readTraceMap(now);
+    const key = makeTraceStoreKey(endpointKind, traceId);
+    map[key] = {
+      aid: identity.aid,
+      bvid: identity.bvid,
+      cid: identity.cid,
+      segmentIndex: identity.segmentIndex,
+      ts: now
+    };
+    writeTraceMap(map);
   }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);
@@ -1264,41 +1364,49 @@
       return null;
     }
     let bvid = null;
+    let aidBigInt = parsePositiveBigInt(rawAid);
     if (rawBvid && BVID_REGEX.test(rawBvid.trim())) {
       bvid = rawBvid.trim();
-    } else {
-      const aidBigInt = parsePositiveBigInt(rawAid);
-      if (aidBigInt) {
+      if (!aidBigInt) {
         try {
-          bvid = aidToBvid(aidBigInt);
+          aidBigInt = bvidToAid(bvid);
         } catch {
-          bvid = null;
+          aidBigInt = null;
         }
       }
+    } else if (aidBigInt) {
+      try {
+        bvid = aidToBvid(aidBigInt);
+      } catch {
+        bvid = null;
+      }
     }
-    if (!bvid) {
+    if (!bvid || !aidBigInt || aidBigInt <= 0n) {
       return null;
     }
     const parsedSeg = parsePositiveBigInt(rawSegIdx);
     const segmentIndex = parsedSeg ? Number(parsedSeg) : 1;
     return {
+      aid: aidBigInt.toString(),
       bvid,
       cid: cidBigInt.toString(),
       segmentIndex
     };
   }
-  async function handleSponsorBlockRequest(url, reqBody, config, logger, reqHeaders) {
+  async function handleSponsorBlockRequest(url, reqBody, config, logger, reqHeaders, now = Date.now()) {
     if (!config.enableSponsorBlock) return;
     const isDmSeg = url.includes("/bilibili.community.service.dm.v1.DM/DmSegMobile");
     const isViewProgress = url.includes("/bilibili.app.viewunite.v1.View/ViewProgress") || url.includes("/bilibili.app.view.v1.View/ViewProgress");
     if (!isDmSeg && !isViewProgress) return;
     if (isDmSeg && !config.bsbDanmakuHint) return;
+    const endpointKind = isDmSeg ? "dm_seg" : "view_progress";
     let identity = null;
     if (isDmSeg) {
       const decoded = decodeDmSegMobileReq(reqBody);
       if (decoded) {
         try {
           identity = {
+            aid: decoded.aid.toString(),
             bvid: aidToBvid(decoded.aid),
             cid: decoded.cid.toString(),
             segmentIndex: decoded.segmentIndex
@@ -1312,6 +1420,7 @@
       if (decoded) {
         try {
           identity = {
+            aid: decoded.aid.toString(),
             bvid: aidToBvid(decoded.aid),
             cid: decoded.cid.toString(),
             segmentIndex: 1
@@ -1327,7 +1436,12 @@
     if (!identity) {
       return;
     }
-    await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
+    const traceId = extractValidTraceId(reqHeaders);
+    if (traceId) {
+      recordTraceIdentity(endpointKind, traceId, identity, now);
+      logger.debug(`Recorded SponsorBlock trace mapping ${endpointKind}:${traceId} -> ${identity.bvid} (cid=${identity.cid})`);
+    }
+    await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
   }
 
   // src/entries/bilibili.request.ts

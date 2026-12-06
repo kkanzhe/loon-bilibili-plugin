@@ -40,6 +40,16 @@ export interface LoonPersistentStore {
   write(value: string, key: string): boolean;
 }
 
+export interface LoonNotification {
+  post(
+    title: string,
+    subtitle: string,
+    content: string,
+    attach?: string | Record<string, string>,
+    delay?: number
+  ): void;
+}
+
 declare global {
   // eslint-disable-next-line no-var
   var $request: LoonRequest | undefined;
@@ -53,6 +63,8 @@ declare global {
   var $httpClient: LoonHttpClient | undefined;
   // eslint-disable-next-line no-var
   var $persistentStore: LoonPersistentStore | undefined;
+  // eslint-disable-next-line no-var
+  var $notification: LoonNotification | undefined;
   // eslint-disable-next-line no-var
   var $loon: string | undefined;
   // eslint-disable-next-line no-var

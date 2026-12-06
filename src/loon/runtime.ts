@@ -12,6 +12,7 @@ export interface PluginConfig {
   bsbServer: string;
   bsbCategories: string[];
   bsbDanmakuHint: boolean;
+  bsbNotify: boolean;
   logLevel: LogLevel;
 }
 
@@ -27,6 +28,7 @@ export const DEFAULT_CONFIG: PluginConfig = {
   bsbServer: DEFAULT_BSB_SERVER,
   bsbCategories: ['sponsor'],
   bsbDanmakuHint: true,
+  bsbNotify: true,
   logLevel: 'warn',
 };
 
@@ -40,6 +42,7 @@ const KNOWN_KEYS = new Set<string>([
   'bsbServer',
   'bsbCategories',
   'bsbDanmakuHint',
+  'bsbNotify',
   'logLevel',
 ]);
 
@@ -226,6 +229,7 @@ export function parseArguments(raw: unknown): PluginConfig {
     bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
     bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
     bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+    bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
     logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel),
   };
 }
@@ -334,6 +338,18 @@ export function storeWrite(key: string, value: string): boolean {
       return false;
     }
     return Boolean($persistentStore.write(value, key));
+  } catch {
+    return false;
+  }
+}
+
+export function notify(title: string, subtitle: string, content: string): boolean {
+  try {
+    if (typeof $notification === 'undefined' || typeof $notification.post !== 'function') {
+      return false;
+    }
+    $notification.post(title, subtitle, content);
+    return true;
   } catch {
     return false;
   }

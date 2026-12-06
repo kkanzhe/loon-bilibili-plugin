@@ -17,6 +17,7 @@
     bsbServer: DEFAULT_BSB_SERVER,
     bsbCategories: ["sponsor"],
     bsbDanmakuHint: true,
+    bsbNotify: true,
     logLevel: "warn"
   };
   var KNOWN_KEYS = /* @__PURE__ */ new Set([
@@ -29,6 +30,7 @@
     "bsbServer",
     "bsbCategories",
     "bsbDanmakuHint",
+    "bsbNotify",
     "logLevel"
   ]);
   var LOG_PRIORITY = {
@@ -186,6 +188,7 @@
       bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
       bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+      bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };
   }
@@ -269,6 +272,17 @@
         return false;
       }
       return Boolean($persistentStore.write(value, key));
+    } catch {
+      return false;
+    }
+  }
+  function notify(title, subtitle, content) {
+    try {
+      if (typeof $notification === "undefined" || typeof $notification.post !== "function") {
+        return false;
+      }
+      $notification.post(title, subtitle, content);
+      return true;
     } catch {
       return false;
     }
@@ -1937,6 +1951,7 @@
 
   // src/sponsorblock/bvid.ts
   var XOR_CODE = 23442827791579n;
+  var MASK_CODE = 2251799813685247n;
   var MAX_AID = 1n << 51n;
   var BASE = 58n;
   var ALPHABET = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf";
@@ -1964,6 +1979,27 @@
     chars[4] = chars[7];
     chars[7] = t4;
     return chars.join("");
+  }
+  function bvidToAid(bvid) {
+    if (typeof bvid !== "string" || bvid.length !== 12 || !bvid.startsWith("BV1")) {
+      throw new Error(`Invalid BVID format: ${bvid}`);
+    }
+    const chars = bvid.split("");
+    const t3 = chars[3];
+    chars[3] = chars[9];
+    chars[9] = t3;
+    const t4 = chars[4];
+    chars[4] = chars[7];
+    chars[7] = t4;
+    let tmp = 0n;
+    for (let i = 3; i < 12; i += 1) {
+      const val = CHAR_MAP.get(chars[i]);
+      if (val === void 0) {
+        throw new Error(`Invalid BVID character '${chars[i]}' at index ${i}`);
+      }
+      tmp = tmp * BASE + val;
+    }
+    return tmp & MASK_CODE ^ XOR_CODE;
   }
 
   // src/sponsorblock/client.ts
@@ -2037,12 +2073,17 @@
       if (reqCidStr && itemCidStr && itemCidStr !== reqCidStr) {
         continue;
       }
-      valid.push({
+      const seg = {
         start,
         end,
         category: typeof rec.category === "string" && rec.category ? rec.category : "sponsor",
         uuid: typeof rec.UUID === "string" ? rec.UUID : void 0
-      });
+      };
+      const rawDuration = Number(rec.videoDuration);
+      if (Number.isFinite(rawDuration) && rawDuration > 0) {
+        seg.videoDuration = rawDuration;
+      }
+      valid.push(seg);
     }
     if (valid.length <= 1) {
       return valid;
@@ -2054,6 +2095,9 @@
       if (prev && seg.start <= prev.end) {
         if (seg.end > prev.end) {
           prev.end = seg.end;
+        }
+        if (seg.videoDuration !== void 0 && (prev.videoDuration === void 0 || seg.videoDuration > prev.videoDuration)) {
+          prev.videoDuration = seg.videoDuration;
         }
       } else {
         merged.push({ ...seg });
@@ -2194,7 +2238,19 @@
     }
     return fields;
   }
-  function mergeVideoPoints(existingPoints, segments) {
+  function resolveMaxVideoDuration(segments, explicitDuration) {
+    if (explicitDuration !== void 0 && Number.isFinite(explicitDuration) && explicitDuration > 0) {
+      return explicitDuration;
+    }
+    let maxDuration = 0;
+    for (const seg of segments) {
+      if (seg.videoDuration !== void 0 && Number.isFinite(seg.videoDuration) && seg.videoDuration > maxDuration) {
+        maxDuration = seg.videoDuration;
+      }
+    }
+    return maxDuration > 0 ? maxDuration : void 0;
+  }
+  function mergeVideoPoints(existingPoints, segments, videoDuration) {
     const sbPoints = segments.map((seg) => {
       const from = Math.max(0, Math.floor(seg.start));
       const to = Math.max(from + 1, Math.ceil(seg.end));
@@ -2205,9 +2261,38 @@
         content: `空降助手 · ${getCategoryLabel(seg.category)}`,
         cover: ""
       };
-    });
+    }).sort((a, b) => a.from - b.from || a.to - b.to);
     if (existingPoints.length === 0) {
-      return sbPoints.sort((a, b) => a.from - b.from || a.to - b.to);
+      const continuous = [];
+      let cursor = 0;
+      for (const sb of sbPoints) {
+        if (sb.from > cursor) {
+          continuous.push({
+            type: 2,
+            from: cursor,
+            to: sb.from,
+            content: "正片",
+            cover: ""
+          });
+        }
+        const effectiveFrom = Math.max(cursor, sb.from);
+        if (sb.to > effectiveFrom) {
+          continuous.push({ ...sb, from: effectiveFrom });
+          cursor = sb.to;
+        }
+      }
+      const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
+      const durationSec = resolvedDuration !== void 0 ? Math.floor(resolvedDuration) : 0;
+      if (durationSec > cursor) {
+        continuous.push({
+          type: 2,
+          from: cursor,
+          to: durationSec,
+          content: "正片",
+          cover: ""
+        });
+      }
+      return continuous;
     }
     let remaining = existingPoints.map((p) => ({ ...p }));
     for (const sb of sbPoints) {
@@ -2230,7 +2315,7 @@
     combined.sort((a, b) => a.from - b.from || a.to - b.to);
     return combined;
   }
-  function replaceVideoPointList(containerFields, pointsFieldNumber, permanentFieldNumber, segments) {
+  function replaceVideoPointList(containerFields, pointsFieldNumber, permanentFieldNumber, segments, videoDuration) {
     const existing = [];
     for (const f of containerFields) {
       if (f.fieldNumber === pointsFieldNumber && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
@@ -2240,7 +2325,7 @@
         }
       }
     }
-    const merged = mergeVideoPoints(existing, segments);
+    const merged = mergeVideoPoints(existing, segments, videoDuration);
     const withoutOldPoints = removeFields(containerFields, [pointsFieldNumber]).fields;
     const withNewPoints = [
       ...withoutOldPoints,
@@ -2248,14 +2333,14 @@
     ];
     return setOrReplaceField(withNewPoints, permanentFieldNumber, makeVarintField(permanentFieldNumber, 1));
   }
-  function injectViewUniteViewProgress(payload, segments) {
+  function injectViewUniteViewProgress(payload, segments, videoDuration) {
     if (segments.length === 0) {
       return { payload, changed: false };
     }
     const rootWithoutDm = removeFields(decodeFields(payload), [4]).fields;
     const videoGuideFields = getMergedMessageFields(rootWithoutDm, 1).fields;
     const videoPointFields = getMergedMessageFields(videoGuideFields, 2).fields;
-    const updatedVideoPoint = replaceVideoPointList(videoPointFields, 1, 3, segments);
+    const updatedVideoPoint = replaceVideoPointList(videoPointFields, 1, 3, segments, videoDuration);
     const updatedVideoGuide = setOrReplaceField(
       videoGuideFields,
       2,
@@ -2268,15 +2353,19 @@
     );
     return { payload: encodeFields(updatedRoot), changed: true };
   }
-  function injectLegacyViewProgress(payload, segments) {
+  function injectLegacyViewProgress(payload, segments, videoDuration) {
     if (segments.length === 0) {
       return { payload, changed: false };
     }
     const rootWithoutGuide = removeFields(decodeFields(payload), [1]).fields;
-    const updatedRoot = replaceVideoPointList(rootWithoutGuide, 4, 6, segments);
+    const updatedRoot = replaceVideoPointList(rootWithoutGuide, 4, 6, segments, videoDuration);
     return { payload: encodeFields(updatedRoot), changed: true };
   }
   var SEGMENT_WINDOW_MS = 36e4;
+  var REMINDER_INTERVAL_MS = 6e3;
+  var REMINDER_END_GUARD_MS = 3e3;
+  var MAX_REMINDERS_PER_SEGMENT = 3;
+  var AIRBORNE_DANMAKU_ATTR = 1048576;
   function injectDmSegMobile(payload, segments, segmentIndex, cid, nowSec = Math.floor(Date.now() / 1e3)) {
     if (segments.length === 0) {
       return { payload, changed: false };
@@ -2284,11 +2373,29 @@
     const idx = segmentIndex >= 1 ? Math.floor(segmentIndex) : 1;
     const windowStartMs = (idx - 1) * SEGMENT_WINDOW_MS;
     const windowEndMs = idx * SEGMENT_WINDOW_MS;
-    const matching = segments.filter((seg) => {
-      const startMs = Math.floor(seg.start * 1e3);
-      return startMs >= windowStartMs && startMs < windowEndMs;
-    });
-    if (matching.length === 0) {
+    const planned = [];
+    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+      const seg = segments[segIdx];
+      const startMs = Math.max(0, Math.floor(seg.start * 1e3));
+      const endMs = Math.max(startMs + 1e3, Math.floor(seg.end * 1e3));
+      for (let k = 0; k < MAX_REMINDERS_PER_SEGMENT; k += 1) {
+        const progressMs = startMs + k * REMINDER_INTERVAL_MS;
+        if (k > 0 && progressMs > endMs - REMINDER_END_GUARD_MS) {
+          break;
+        }
+        if (progressMs >= windowStartMs && progressMs < windowEndMs) {
+          planned.push({
+            segIndex: segIdx,
+            reminderIndex: k,
+            progressMs,
+            endMs,
+            category: seg.category,
+            endSec: seg.end
+          });
+        }
+      }
+    }
+    if (planned.length === 0) {
       return { payload, changed: false };
     }
     const replyFields = decodeFields(payload);
@@ -2298,26 +2405,25 @@
     } catch {
       oidBigInt = 0n;
     }
-    const appended = matching.map((seg, offsetIdx) => {
-      const startMs = Math.floor(seg.start * 1e3);
-      const endMs = Math.floor(seg.end * 1e3);
-      const id = 900000000000000000n + BigInt(startMs) * 100n + BigInt(offsetIdx);
-      const label = getCategoryLabel(seg.category);
-      const content = `⚡ 空降助手: 点击跳过${label} -> ${formatTimestamp(seg.end)}`;
+    const appended = planned.map((item) => {
+      const id = 900000000000000000n + BigInt(item.progressMs) * 1000n + BigInt(item.segIndex * 10 + item.reminderIndex);
+      const label = getCategoryLabel(item.category);
+      const content = `⚡ 空降助手: 点击跳过${label} -> ${formatTimestamp(item.endSec)}`;
       return makeMessageField(1, [
         makeVarintField(1, id),
-        makeVarintField(2, startMs),
-        makeVarintField(3, 5),
+        makeVarintField(2, item.progressMs),
+        makeVarintField(3, 1),
+        // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
         makeVarintField(4, 25),
         makeVarintField(5, 16777215),
         makeStringField(6, "bsb00000"),
         makeStringField(7, content),
         makeVarintField(8, nowSec),
-        makeVarintField(9, 11),
-        makeStringField(10, `airborne:${endMs}`),
+        makeVarintField(9, 10),
+        makeStringField(10, `airborne:${item.endMs}`),
         makeVarintField(11, 0),
         makeStringField(12, id.toString()),
-        makeVarintField(13, 1310724),
+        makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
         makeVarintField(25, 1),
         makeVarintField(26, oidBigInt),
         makeVarintField(27, 1)
@@ -2331,6 +2437,14 @@
 
   // src/handlers/sponsorblock.ts
   var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
+  var TRACE_STORE_KEY = "bsb:trace:v1";
+  var MAX_TRACE_ENTRIES = 64;
+  var TRACE_TTL_MS = 60 * 1e3;
+  var MIN_TRACE_ID_LEN = 8;
+  var MAX_TRACE_ID_LEN = 128;
+  var NOTIFY_STORE_KEY = "bsb:notify:v1";
+  var MAX_NOTIFY_ENTRIES = 64;
+  var NOTIFY_DEDUP_TTL_MS = 120 * 1e3;
   function parsePositiveBigInt(value) {
     if (!value || !/^\d+$/.test(value.trim())) return null;
     try {
@@ -2369,6 +2483,122 @@
       }
     }
     return void 0;
+  }
+  function extractValidTraceId(headers) {
+    const raw = getHeaderCaseInsensitive(headers, "x-bili-trace-id");
+    if (!raw) return null;
+    if (raw.length < MIN_TRACE_ID_LEN || raw.length > MAX_TRACE_ID_LEN) return null;
+    if (/[\s\r\n\0]/.test(raw)) return null;
+    return raw;
+  }
+  function makeTraceStoreKey(endpointKind, traceId) {
+    return `${endpointKind}:${traceId}`;
+  }
+  function readTraceMap(now) {
+    const raw = storeRead(TRACE_STORE_KEY);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+        const rec = v;
+        if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1 && typeof rec.ts === "number" && Number.isFinite(rec.ts) && now - rec.ts < TRACE_TTL_MS) {
+          out[k] = {
+            aid: rec.aid,
+            bvid: rec.bvid,
+            cid: rec.cid,
+            segmentIndex: rec.segmentIndex,
+            ts: rec.ts
+          };
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+  function writeTraceMap(map) {
+    const entries = Object.entries(map);
+    if (entries.length > MAX_TRACE_ENTRIES) {
+      entries.sort((a, b) => a[1].ts - b[1].ts);
+      const trimmed = entries.slice(entries.length - MAX_TRACE_ENTRIES);
+      const bounded = {};
+      for (const [k, v] of trimmed) {
+        bounded[k] = v;
+      }
+      storeWrite(TRACE_STORE_KEY, JSON.stringify(bounded));
+      return;
+    }
+    storeWrite(TRACE_STORE_KEY, JSON.stringify(map));
+  }
+  function consumeTraceIdentity(endpointKind, traceId, now = Date.now()) {
+    const map = readTraceMap(now);
+    const key = makeTraceStoreKey(endpointKind, traceId);
+    const entry = map[key];
+    if (!entry) return null;
+    delete map[key];
+    writeTraceMap(map);
+    return {
+      aid: entry.aid,
+      bvid: entry.bvid,
+      cid: entry.cid,
+      segmentIndex: entry.segmentIndex
+    };
+  }
+  function readNotifyDedupMap(now) {
+    const raw = storeRead(NOTIFY_STORE_KEY);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "number" && Number.isFinite(v) && now - v < NOTIFY_DEDUP_TTL_MS) {
+          out[k] = v;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+  function writeNotifyDedupMap(map) {
+    const entries = Object.entries(map);
+    if (entries.length > MAX_NOTIFY_ENTRIES) {
+      entries.sort((a, b) => a[1] - b[1]);
+      const trimmed = entries.slice(entries.length - MAX_NOTIFY_ENTRIES);
+      const bounded = {};
+      for (const [k, v] of trimmed) {
+        bounded[k] = v;
+      }
+      storeWrite(NOTIFY_STORE_KEY, JSON.stringify(bounded));
+      return;
+    }
+    storeWrite(NOTIFY_STORE_KEY, JSON.stringify(map));
+  }
+  function maybeNotifySponsorBlockHit(bvid, cid, segments, now) {
+    if (segments.length === 0) return;
+    const dedupKey = `${bvid}:${cid}`;
+    const map = readNotifyDedupMap(now);
+    if (map[dedupKey] !== void 0) {
+      return;
+    }
+    map[dedupKey] = now;
+    writeNotifyDedupMap(map);
+    const first = segments[0];
+    let content;
+    if (segments.length === 1) {
+      content = `已标记${getCategoryLabel(first.category)} ${formatTimestamp(first.start)} → ${formatTimestamp(
+        first.end
+      )}，开启弹幕可点击空降或拖动进度条跳过`;
+    } else {
+      const preview = segments.slice(0, 3).map((s) => `${getCategoryLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`).join("、");
+      const suffix = segments.length > 3 ? `等 ${segments.length} 处` : "";
+      content = `已标记 ${preview}${suffix}，开启弹幕可点击空降或拖动进度条跳过`;
+    }
+    notify("B站空降助手", bvid, content);
   }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);
@@ -2413,24 +2643,30 @@
       return null;
     }
     let bvid = null;
+    let aidBigInt = parsePositiveBigInt(rawAid);
     if (rawBvid && BVID_REGEX.test(rawBvid.trim())) {
       bvid = rawBvid.trim();
-    } else {
-      const aidBigInt = parsePositiveBigInt(rawAid);
-      if (aidBigInt) {
+      if (!aidBigInt) {
         try {
-          bvid = aidToBvid(aidBigInt);
+          aidBigInt = bvidToAid(bvid);
         } catch {
-          bvid = null;
+          aidBigInt = null;
         }
       }
+    } else if (aidBigInt) {
+      try {
+        bvid = aidToBvid(aidBigInt);
+      } catch {
+        bvid = null;
+      }
     }
-    if (!bvid) {
+    if (!bvid || !aidBigInt || aidBigInt <= 0n) {
       return null;
     }
     const parsedSeg = parsePositiveBigInt(rawSegIdx);
     const segmentIndex = parsedSeg ? Number(parsedSeg) : 1;
     return {
+      aid: aidBigInt.toString(),
       bvid,
       cid: cidBigInt.toString(),
       segmentIndex
@@ -2454,7 +2690,7 @@
     }
     return true;
   }
-  async function handleSponsorBlockResponse(url, reqBody, resPayload, config, logger, reqHeaders) {
+  async function handleSponsorBlockResponse(url, reqBody, resPayload, config, logger, reqHeaders, now = Date.now()) {
     if (!config.enableSponsorBlock) {
       return { payload: resPayload, changed: false };
     }
@@ -2467,12 +2703,15 @@
     if (isDmSeg && !config.bsbDanmakuHint) {
       return { payload: resPayload, changed: false };
     }
+    const endpointKind = isDmSeg ? "dm_seg" : "view_progress";
+    const traceId = extractValidTraceId(reqHeaders);
     let identity = null;
     if (isDmSeg) {
       const direct = decodeDmSegMobileReq(reqBody);
       if (direct) {
         try {
           identity = {
+            aid: direct.aid.toString(),
             bvid: aidToBvid(direct.aid),
             cid: direct.cid.toString(),
             segmentIndex: direct.segmentIndex
@@ -2486,6 +2725,7 @@
       if (direct) {
         try {
           identity = {
+            aid: direct.aid.toString(),
             bvid: aidToBvid(direct.aid),
             cid: direct.cid.toString(),
             segmentIndex: 1
@@ -2495,11 +2735,20 @@
         }
       }
     }
+    if (identity && traceId) {
+      consumeTraceIdentity(endpointKind, traceId, now);
+    }
+    if (!identity && traceId) {
+      identity = consumeTraceIdentity(endpointKind, traceId, now);
+      if (identity) {
+        logger.debug(`Resolved SponsorBlock identity via trace ${endpointKind}:${traceId} -> ${identity.bvid} (cid=${identity.cid})`);
+      }
+    }
     if (!identity) {
       identity = resolveIdentityFromUrlOrHeaders(url, reqHeaders, isDmSeg);
     }
     if (!identity) {
-      logger.debug(`SponsorBlock skipped (no verifiable current-request bvid/cid) for ${url}`);
+      logger.info(`SponsorBlock skipped (no verifiable current-request bvid/cid or matching x-bili-trace-id) for ${url}`);
       return { payload: resPayload, changed: false };
     }
     if (isDmSeg && !dmSegPayloadMatchesCid(resPayload, identity.cid)) {
@@ -2508,17 +2757,22 @@
       );
       return { payload: resPayload, changed: false };
     }
-    const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger);
+    const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
     if (segments.length === 0) {
       return { payload: resPayload, changed: false };
     }
+    let result;
     if (isViewUnite) {
-      return injectViewUniteViewProgress(resPayload, segments);
+      result = injectViewUniteViewProgress(resPayload, segments);
+    } else if (isLegacyView) {
+      result = injectLegacyViewProgress(resPayload, segments);
+    } else {
+      result = injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
     }
-    if (isLegacyView) {
-      return injectLegacyViewProgress(resPayload, segments);
+    if (result.changed && config.bsbNotify) {
+      maybeNotifySponsorBlockHit(identity.bvid, identity.cid, segments, now);
     }
-    return injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
+    return result;
   }
 
   // src/handlers/teenager.ts

@@ -45,21 +45,34 @@ const ARGUMENTS_BLOCK = [
   'bsbServer = input, "https://bsb.mugendaimewtype.com", tag = 空降助手服务地址, desc = BilibiliSponsorBlock 服务地址，默认社区公共节点',
   'bsbCategories = select, "sponsor", "sponsor,selfpromo", "sponsor,selfpromo,intro,outro,interaction,preview", tag = 空降助手跳过类别, desc = 需要跳过标记的片段类别（逗号分隔）',
   'bsbDanmakuHint = switch, true, tag = 空降助手弹幕提示与直达, desc = 在片段起始位置注入可点击直达的空降弹幕提示',
+  'bsbNotify = switch, true, tag = 空降命中系统通知, desc = 检测到空降片段时发送系统通知提示（同一视频 2 分钟内仅提示一次）',
   'logLevel = select, "warn", "info", "debug", "error", "off", tag = 日志等级, desc = 调试日志输出级别',
 ].join('\n');
 
 const RULE_BLOCK = [
   'DOMAIN, ad.bilibili.com, REJECT',
   'DOMAIN, cm.bilibili.com, REJECT',
+  'DOMAIN, httpdns.bilivideo.com, REJECT',
+  'IP-CIDR, 203.107.1.0/24, REJECT, no-resolve',
+  'URL-REGEX, ^https?:\\/\\/(?:app|api)\\.bili(?:bili\\.com|api\\.net)\\/x\\/resource\\/ip(?:\\?.*)?$, REJECT',
+  'AND,((DOMAIN-SUFFIX,biliapi.net),(PROTOCOL,QUIC)),REJECT',
+  'AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT',
+  'AND,((DOMAIN-SUFFIX,bilibili.com),(PROTOCOL,QUIC)),REJECT',
+  'AND,((DOMAIN-SUFFIX,bilibili.com),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT',
+  'AND,((DOMAIN-SUFFIX,biliapi.com),(PROTOCOL,QUIC)),REJECT',
+  'AND,((DOMAIN-SUFFIX,biliapi.com),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT',
 ].join('\n');
 
-const MITM_HOSTNAMES = 'grpc.biliapi.net, app.bilibili.com, api.bilibili.com, api.vc.bilibili.com';
+const MITM_HOSTNAMES =
+  'grpc.biliapi.net, grpc.bilibili.com, app.bilibili.com, app.biliapi.net, app.biliapi.com, api.bilibili.com, api.biliapi.net, api.vc.bilibili.com';
+
+const GRPC_HOST_PATTERN = '(?:grpc|app)\\.(?:biliapi\\.net|bilibili\\.com|biliapi\\.com)';
+const JSON_HOST_PATTERN = '(?:app|api)\\.(?:bilibili\\.com|biliapi\\.net)';
 
 const SCRIPT_DEFINITIONS = [
   {
     type: 'http-request',
-    pattern:
-      '^https:\\/\\/(?:grpc\\.biliapi\\.net|app\\.bilibili\\.com)\\/bilibili\\.(?:app\\.(?:viewunite|view)\\.v1\\.View\\/ViewProgress|community\\.service\\.dm\\.v1\\.DM\\/DmSegMobile)$',
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.(?:app\\.(?:viewunite|view)\\.v1\\.View\\/ViewProgress|community\\.service\\.dm\\.v1\\.DM\\/DmSegMobile)(?:\\?.*)?$`,
     scriptFile: 'bilibili.request.js',
     requiresBody: true,
     binaryBodyMode: true,
@@ -69,8 +82,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:grpc\\.biliapi\\.net|app\\.bilibili\\.com)\\/bilibili\\.app\\.interface\\.v1\\.Teenagers\\/ModeStatus$',
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.app\\.interface\\.v1\\.Teenagers\\/ModeStatus(?:\\?.*)?$`,
     scriptFile: 'bilibili.response.js',
     requiresBody: true,
     binaryBodyMode: true,
@@ -80,8 +92,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:grpc\\.biliapi\\.net|app\\.bilibili\\.com)\\/bilibili\\.app\\.splash\\.v1\\.Splash\\/List$',
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.app\\.splash\\.v1\\.Splash\\/List(?:\\?.*)?$`,
     scriptFile: 'bilibili.response.js',
     requiresBody: true,
     binaryBodyMode: true,
@@ -91,8 +102,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:grpc\\.biliapi\\.net|app\\.bilibili\\.com)\\/bilibili\\.app\\.(?:show\\.(?:popular\\.)?v1\\.Popular\\/Index|dynamic\\.v2\\.Dynamic\\/(?:DynAll|DynVideo))$',
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.app\\.(?:show\\.(?:popular\\.)?v1\\.Popular\\/Index|dynamic\\.v2\\.Dynamic\\/(?:DynAll|DynVideo))(?:\\?.*)?$`,
     scriptFile: 'bilibili.response.js',
     requiresBody: true,
     binaryBodyMode: true,
@@ -102,8 +112,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:grpc\\.biliapi\\.net|app\\.bilibili\\.com)\\/bilibili\\.(?:app\\.(?:viewunite\\.v1\\.View\\/(?:PlayPause|ViewEndPage|View|AIRelateAsync|RelatesFeed)|view\\.v1\\.View\\/(?:TFInfo|View|RelatesFeed)|playerunite\\.v1\\.Player\\/PlayViewUnite)|community\\.service\\.dm\\.v1\\.DM\\/DmView)$',
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.(?:app\\.(?:viewunite\\.v1\\.View\\/(?:PlayPause|ViewEndPage|View|AIRelateAsync|RelatesFeed)|view\\.v1\\.View\\/(?:TFInfo|View|RelatesFeed)|playerunite\\.v1\\.Player\\/PlayViewUnite)|community\\.service\\.dm\\.v1\\.DM\\/DmView)(?:\\?.*)?$`,
     scriptFile: 'bilibili.response.js',
     requiresBody: true,
     binaryBodyMode: true,
@@ -113,8 +122,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:grpc\\.biliapi\\.net|app\\.bilibili\\.com)\\/bilibili\\.main\\.community\\.reply\\.v1\\.Reply\\/MainList$',
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.main\\.community\\.reply\\.v1\\.Reply\\/MainList(?:\\?.*)?$`,
     scriptFile: 'bilibili.response.js',
     requiresBody: true,
     binaryBodyMode: true,
@@ -124,19 +132,17 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:grpc\\.biliapi\\.net|app\\.bilibili\\.com)\\/bilibili\\.(?:app\\.(?:viewunite|view)\\.v1\\.View\\/ViewProgress|community\\.service\\.dm\\.v1\\.DM\\/DmSegMobile)$',
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.(?:app\\.(?:viewunite|view)\\.v1\\.View\\/ViewProgress|community\\.service\\.dm\\.v1\\.DM\\/DmSegMobile)(?:\\?.*)?$`,
     scriptFile: 'bilibili.response.js',
     requiresBody: true,
     binaryBodyMode: true,
     timeout: 10,
     tag: 'Bilibili-gRPC-SponsorBlock',
-    args: ['enableSponsorBlock', 'bsbServer', 'bsbCategories', 'bsbDanmakuHint', 'logLevel'],
+    args: ['enableSponsorBlock', 'bsbServer', 'bsbCategories', 'bsbDanmakuHint', 'bsbNotify', 'logLevel'],
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:app|api)\\.bilibili\\.com\\/x\\/v2\\/account\\/(?:mode\\/status|teenagers\\/status)(?:\\?.*)?$',
+    pattern: `^https:\\/\\/${JSON_HOST_PATTERN}\\/x\\/v2\\/account\\/(?:mode\\/status|teenagers\\/status)(?:\\?.*)?$`,
     scriptFile: 'bilibili.json.js',
     requiresBody: true,
     binaryBodyMode: false,
@@ -146,8 +152,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:app|api)\\.bilibili\\.com\\/x\\/v2\\/splash\\/(?:list|show|brand\\/list|event\\/list2)(?:\\?.*)?$',
+    pattern: `^https:\\/\\/${JSON_HOST_PATTERN}\\/x\\/v2\\/splash\\/(?:list|show|brand\\/list|event\\/list2)(?:\\?.*)?$`,
     scriptFile: 'bilibili.json.js',
     requiresBody: true,
     binaryBodyMode: false,
@@ -157,8 +162,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:app|api)\\.bilibili\\.com\\/x\\/v2\\/feed\\/index(?:\\/story)?(?:\\?.*)?$',
+    pattern: `^https:\\/\\/${JSON_HOST_PATTERN}\\/x\\/v2\\/feed\\/index(?:\\/story)?(?:\\?.*)?$`,
     scriptFile: 'bilibili.json.js',
     requiresBody: true,
     binaryBodyMode: false,
@@ -168,8 +172,7 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern:
-      '^https:\\/\\/(?:app|api)\\.bilibili\\.com\\/x\\/v2\\/reply(?:\\/main)?(?:\\?.*)?$',
+    pattern: `^https:\\/\\/${JSON_HOST_PATTERN}\\/x\\/v2\\/reply(?:\\/main)?(?:\\?.*)?$`,
     scriptFile: 'bilibili.json.js',
     requiresBody: true,
     binaryBodyMode: false,
