@@ -602,6 +602,135 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(kept.find((k) => k.label === 'keep-vote')?.unknown).toEqual(new Uint8Array([0x11, 0x22]));
   });
 
+  it('4d) DmView bundle (no global URL/URLSearchParams): preserves parenthesized query examples inside doc URLs while dropping standalone parenthesized schemes/commercial URLs', async () => {
+    const urlKeys = ['url', 'link', 'jump_url', 'target_url'] as const;
+    const slashEscapes: Array<{ name: string; encode: (s: string) => string }> = [
+      { name: 'slash', encode: (s) => s.replace(/\//g, '\\/') },
+      { name: 'u002f', encode: (s) => s.replace(/\//g, '\\u002f') },
+    ];
+    const queryExamples = [
+      { name: 'tbopen', raw: 'https://docs.example.test/?example=(tbopen://item)' },
+      { name: 'jd', raw: 'https://docs.example.test/?example=(https://jd.com/item)' },
+      { name: 'vip', raw: 'https://docs.example.test/?q=(vip.com)' },
+    ] as const;
+
+    const keepDefs: Array<{ cmd: string; content: string; extra: string; unknown?: Uint8Array }> = [];
+    for (const key of urlKeys) {
+      for (const esc of slashEscapes) {
+        for (const isAdFalse of [true, false]) {
+          for (const ex of queryExamples) {
+            const label = `keep-${key}-${esc.name}-${isAdFalse ? 'adFalse' : 'noAd'}-${ex.name}`;
+            const escapedUrl = esc.encode(ex.raw);
+            const extra = isAdFalse
+              ? `{"is_ad":false,"${key}":"${escapedUrl}"}`
+              : `{"${key}":"${escapedUrl}"}`;
+            keepDefs.push({ cmd: '#LINK#', content: label, extra });
+          }
+        }
+      }
+    }
+    keepDefs.push(
+      {
+        cmd: '#LINK#',
+        content: '参考 https://docs.example.test/?example=(tbopen://item)',
+        extra: '{}',
+      },
+      {
+        cmd: '#LINK#',
+        content: '参考 https://docs.example.test/?example=(https://jd.com/item)',
+        extra: '{}',
+      },
+      {
+        cmd: '#LINK#',
+        content: '参考 https://docs.example.test/?q=(vip.com)',
+        extra: '{}',
+      },
+      {
+        cmd: '#LINK#',
+        content: '参考 (https://docs.example.test/?example=(tbopen://item))',
+        extra: '{}',
+      },
+      { cmd: '#VOTE#', content: 'keep-vote-4d', extra: '{"q":"1"}', unknown: new Uint8Array([0xde, 0xad]) },
+      { cmd: '#ATTENTION#', content: 'keep-attention-4d', extra: '{"type":2}' },
+      { cmd: '#UP#', content: 'keep-up-4d', extra: '{"icon":"x"}' },
+      { cmd: '#GRADE#', content: 'keep-grade-4d', extra: '{"score":5}' }
+    );
+
+    const dropDefs: Array<{ content: string; extra: string }> = [
+      { content: '点击 (tbopen://item)', extra: '{"is_ad":false}' },
+      { content: '点击 (https://jd.com/item)', extra: '{"is_ad":false}' },
+      { content: '(https://docs.example.test/)(tbopen://item)', extra: '{"is_ad":false}' },
+      { content: '文档 https://docs.example.test/ 优惠 tbopen://item', extra: '{"is_ad":false}' },
+      { content: '优惠 (vip.com)', extra: '{}' },
+      {
+        content: '混合字段-商业链接',
+        extra:
+          '{"is_ad":false,"url":"https://docs.example.test/?example=(tbopen://item)","jump_url":"https://jd.com/item"}',
+      },
+      {
+        content: '混合字段-商业唤端',
+        extra:
+          '{"is_ad":false,"url":"https://docs.example.test/?example=(tbopen://item)","jump_url":"tbopen:\\/\\/item"}',
+      },
+    ];
+    for (const key of urlKeys) {
+      dropDefs.push(
+        { content: `drop-${key}-slash`, extra: `{"is_ad":false,"${key}":"tbopen:\\/\\/item"}` },
+        { content: `drop-${key}-u002f`, extra: `{"is_ad":false,"${key}":"tbopen:\\u002f\\u002fitem"}` }
+      );
+    }
+
+    const allCmds = [
+      ...keepDefs.map((d) =>
+        makeMessageField(1, [
+          makeStringField(4, d.cmd),
+          makeStringField(5, d.content),
+          makeStringField(9, d.extra),
+          ...(d.unknown ? [makeBytesField(911, d.unknown)] : []),
+        ])
+      ),
+      ...dropDefs.map((d) =>
+        makeMessageField(1, [
+          makeStringField(4, '#LINK#'),
+          makeStringField(5, d.content),
+          makeStringField(9, d.extra),
+        ])
+      ),
+    ];
+
+    const payload = encodeFields([
+      makeMessageField(22, [...allCmds, makeBytesField(779, new Uint8Array([0x12, 0x34]))]),
+      makeBytesField(890, new Uint8Array([0x56, 0x78])),
+    ]);
+
+    const res = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmView' },
+      response: { status: 200, body: wrapGrpcFrame(payload, 0) },
+      argument: { removePauseAd: true, logLevel: 'off' },
+    });
+
+    const outFields = decodeFields(unwrapGrpcFrame(res.doneResult.body, 200)!.payload);
+    expect(getLastBytes(outFields, 890)).toEqual(new Uint8Array([0x56, 0x78]));
+
+    const cmdFields = decodeFields(getLastBytes(outFields, 22)!);
+    expect(getLastBytes(cmdFields, 779)).toEqual(new Uint8Array([0x12, 0x34]));
+
+    const kept = cmdFields
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => {
+        const ef = decodeFields(f.bytes!);
+        return {
+          cmd: getLastString(ef, 4),
+          content: getLastString(ef, 5),
+          unknown: getLastBytes(ef, 911),
+        };
+      });
+
+    expect(kept.map((k) => k.content)).toEqual(keepDefs.map((d) => d.content));
+    expect(kept.find((k) => k.content === 'keep-vote-4d')?.unknown).toEqual(new Uint8Array([0xde, 0xad]));
+  });
+
   it('5) removes comment top ads while preserving normal UP pinned reply (gRPC and JSON)', async () => {
     const replyPayload = encodeFields([
       makeBytesField(11, new Uint8Array([1])),

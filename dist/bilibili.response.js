@@ -1958,8 +1958,9 @@
     "mall.bilibili.com",
     "show.bilibili.com"
   ];
-  var COMMERCIAL_APP_SCHEME_PATTERN = /(?:^|[\s"'<>()[\]{}])(?:(?:tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao):\/\/|bilibili:\/\/(?:mall|cm|ad|goods|vip\/buy)(?:[/?#]|$))/i;
-  var HTTP_URL_EXTRACT_REGEX = /https?:\/\/[^\s"'<>()[\]{}]+/gi;
+  var COMMERCIAL_APP_SCHEME_ANCHORED_PATTERN = /^(?:(?:tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao):\/\/|bilibili:\/\/(?:mall|cm|ad|goods|vip\/buy)(?:[/?#]|$))/i;
+  var SINGLE_URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//i;
+  var URI_START_REGEX = /(?:^|[\s"'<>()[\]{}，。；：！？（）【】「」『』,;:!?])((?:https?|tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao|bilibili):\/\/)/gi;
   var COMMERCIAL_BARE_TEXT_PATTERN = /(?:(?:^|[^a-z0-9.-])(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com)(?:$|[^a-z0-9.-])|(?:^|[^a-z0-9.-])b23\.tv\/cm(?:[/?#-]|$)|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
   var STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
     "ad_id",
@@ -1994,15 +1995,107 @@
     }
     return false;
   }
+  function isCommercialAppSchemeUri(uri) {
+    return COMMERCIAL_APP_SCHEME_ANCHORED_PATTERN.test(uri);
+  }
+  function classifySingleUriValue(rawValue) {
+    const trimmed = rawValue.trim();
+    if (!trimmed || /\s/.test(trimmed)) {
+      return "not_single_uri";
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return isCommercialHttpUrl(trimmed) ? "commercial" : "safe";
+    }
+    if (isCommercialAppSchemeUri(trimmed)) {
+      return "commercial";
+    }
+    if (SINGLE_URI_SCHEME_PATTERN.test(trimmed)) {
+      return "safe";
+    }
+    return "not_single_uri";
+  }
+  function isUriStopChar(ch) {
+    if (ch <= 32 || ch === 160 || ch === 12288) return true;
+    if (ch === 34 || ch === 39 || ch === 60 || ch === 62) return true;
+    return ch === 65292 || // ，
+    ch === 12290 || // 。
+    ch === 65307 || // ；
+    ch === 65306 || // ：
+    ch === 65281 || // ！
+    ch === 65311 || // ？
+    ch === 12300 || // 「
+    ch === 12301 || // 」
+    ch === 12302 || // 『
+    ch === 12303 || // 』
+    ch === 65288 || // （
+    ch === 65289 || // ）
+    ch === 12304 || // 【
+    ch === 12305;
+  }
+  function extractUriSpans(text) {
+    if (!text) return [];
+    const spans = [];
+    URI_START_REGEX.lastIndex = 0;
+    let match;
+    while ((match = URI_START_REGEX.exec(text)) !== null) {
+      const schemePrefix = match[1];
+      const start = match.index + match[0].length - schemePrefix.length;
+      let i = start + schemePrefix.length;
+      let parenDepth = 0;
+      let bracketDepth = 0;
+      let braceDepth = 0;
+      while (i < text.length) {
+        const ch = text.charCodeAt(i);
+        if (isUriStopChar(ch)) break;
+        if (ch === 40) {
+          parenDepth++;
+        } else if (ch === 41) {
+          if (parenDepth === 0) break;
+          parenDepth--;
+        } else if (ch === 91) {
+          bracketDepth++;
+        } else if (ch === 93) {
+          if (bracketDepth === 0) break;
+          bracketDepth--;
+        } else if (ch === 123) {
+          braceDepth++;
+        } else if (ch === 125) {
+          if (braceDepth === 0) break;
+          braceDepth--;
+        }
+        i++;
+      }
+      let end = i;
+      while (end > start + schemePrefix.length) {
+        const ch = text.charCodeAt(end - 1);
+        if (ch === 46 || ch === 44 || ch === 59 || ch === 58 || ch === 33 || ch === 63) {
+          end--;
+        } else {
+          break;
+        }
+      }
+      const token = text.slice(start, end);
+      if (token.length > schemePrefix.length) {
+        spans.push({
+          start,
+          end,
+          token,
+          isHttp: /^https?:\/\//i.test(schemePrefix)
+        });
+      }
+      URI_START_REGEX.lastIndex = Math.max(end, start + schemePrefix.length);
+    }
+    return spans;
+  }
   function containsCommercialUrl(text) {
     if (!text) return false;
-    if (COMMERCIAL_APP_SCHEME_PATTERN.test(text)) {
-      return true;
-    }
-    HTTP_URL_EXTRACT_REGEX.lastIndex = 0;
-    let m;
-    while ((m = HTTP_URL_EXTRACT_REGEX.exec(text)) !== null) {
-      if (isCommercialHttpUrl(m[0])) {
+    const spans = extractUriSpans(text);
+    for (const span of spans) {
+      if (span.isHttp) {
+        if (isCommercialHttpUrl(span.token)) {
+          return true;
+        }
+      } else if (isCommercialAppSchemeUri(span.token)) {
         return true;
       }
     }
@@ -2010,7 +2103,18 @@
   }
   function stripHttpUrls(text) {
     if (!text) return "";
-    return text.replace(HTTP_URL_EXTRACT_REGEX, " ");
+    const spans = extractUriSpans(text);
+    if (spans.length === 0) return text;
+    let out = "";
+    let cursor = 0;
+    for (const span of spans) {
+      if (!span.isHttp) continue;
+      out += text.slice(cursor, span.start) + " ";
+      cursor = span.end;
+    }
+    if (cursor === 0) return text;
+    out += text.slice(cursor);
+    return out;
   }
   function hasNonEmptyValue(val) {
     if (val === null || val === void 0 || val === false || val === 0) return false;
@@ -2019,7 +2123,7 @@
     if (typeof val === "object") return Object.keys(val).length > 0;
     return true;
   }
-  function collectExtraStringValues(value, out, depth = 0) {
+  function collectExtraStringValues(value, out, depth = 0, skipTopLevelKeys) {
     if (depth > 4 || value === null || value === void 0) return;
     if (typeof value === "string") {
       if (value.trim().length > 0) out.push(value);
@@ -2032,7 +2136,8 @@
       return;
     }
     if (typeof value === "object") {
-      for (const v of Object.values(value)) {
+      for (const [k, v] of Object.entries(value)) {
+        if (depth === 0 && skipTopLevelKeys?.has(k)) continue;
         collectExtraStringValues(v, out, depth + 1);
       }
     }
@@ -2066,14 +2171,22 @@
                 return true;
               }
             }
+            const classifiedSafeUrlKeys = /* @__PURE__ */ new Set();
             for (const urlKey of EXTRA_URL_KEYS) {
               const urlVal = obj[urlKey];
-              if (typeof urlVal === "string" && containsCommercialUrl(urlVal)) {
+              if (typeof urlVal !== "string") continue;
+              const verdict = classifySingleUriValue(urlVal);
+              if (verdict === "commercial") {
+                return true;
+              }
+              if (verdict === "safe") {
+                classifiedSafeUrlKeys.add(urlKey);
+              } else if (containsCommercialUrl(urlVal)) {
                 return true;
               }
             }
             const extraStrings = [];
-            collectExtraStringValues(obj, extraStrings);
+            collectExtraStringValues(obj, extraStrings, 0, classifiedSafeUrlKeys);
             for (const s of extraStrings) {
               if (containsCommercialUrl(s)) {
                 return true;

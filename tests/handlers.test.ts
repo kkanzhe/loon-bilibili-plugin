@@ -507,6 +507,127 @@ describe('Player & Comment ad handlers', () => {
       .filter((f) => f.fieldNumber === 1)
       .map((f) => getLastString(decodeFields(f.bytes!), 5));
     expect(matrixKeptLabels).toEqual(keepCases.map((c) => c.label));
+
+    // Parenthesized query-example & balanced-URI lexer regression matrix:
+    // 4 URL fields x 2 JSON escapes (\/ and \u002f) x 2 is_ad modes (false / omitted) x 3 query examples,
+    // plus free-text content cases and commercial drop cases.
+    const urlKeys = ['url', 'link', 'jump_url', 'target_url'] as const;
+    const slashEscapes: Array<{ name: string; encode: (s: string) => string }> = [
+      { name: 'slash', encode: (s) => s.replace(/\//g, '\\/') },
+      { name: 'u002f', encode: (s) => s.replace(/\//g, '\\u002f') },
+    ];
+    const queryExamples = [
+      { name: 'tbopen', raw: 'https://docs.example.test/?example=(tbopen://item)' },
+      { name: 'jd', raw: 'https://docs.example.test/?example=(https://jd.com/item)' },
+      { name: 'vip', raw: 'https://docs.example.test/?q=(vip.com)' },
+    ] as const;
+
+    const parenKeepCases: Array<{ label: string; content: string; extra: string; command?: string }> = [];
+    for (const key of urlKeys) {
+      for (const esc of slashEscapes) {
+        for (const isAdFalse of [true, false]) {
+          for (const ex of queryExamples) {
+            const label = `keep-${key}-${esc.name}-${isAdFalse ? 'adFalse' : 'noAd'}-${ex.name}`;
+            const escapedUrl = esc.encode(ex.raw);
+            const extra = isAdFalse
+              ? `{"is_ad":false,"${key}":"${escapedUrl}"}`
+              : `{"${key}":"${escapedUrl}"}`;
+            parenKeepCases.push({ label, content: label, extra });
+          }
+        }
+      }
+    }
+    parenKeepCases.push(
+      {
+        label: 'keep-content-doc-tbopen',
+        content: '参考 https://docs.example.test/?example=(tbopen://item)',
+        extra: '{}',
+      },
+      {
+        label: 'keep-content-doc-jd',
+        content: '参考 https://docs.example.test/?example=(https://jd.com/item)',
+        extra: '{}',
+      },
+      {
+        label: 'keep-content-doc-vip',
+        content: '参考 https://docs.example.test/?q=(vip.com)',
+        extra: '{}',
+      },
+      {
+        label: 'keep-content-nested-parens',
+        content: '参考 (https://docs.example.test/?example=(tbopen://item))',
+        extra: '{}',
+      },
+      { label: 'keep-sibling-vote', command: '#VOTE#', content: 'vote-ok', extra: '{}' },
+      { label: 'keep-sibling-attention', command: '#ATTENTION#', content: 'att-ok', extra: '{}' },
+      { label: 'keep-sibling-up', command: '#UP#', content: 'up-ok', extra: '{}' },
+      { label: 'keep-sibling-grade', command: '#GRADE#', content: 'grade-ok', extra: '{}' }
+    );
+
+    const parenDropCases: Array<{ label: string; content: string; extra: string }> = [
+      { label: 'drop-content-paren-tbopen', content: '点击 (tbopen://item)', extra: '{"is_ad":false}' },
+      { label: 'drop-content-paren-jd', content: '点击 (https://jd.com/item)', extra: '{"is_ad":false}' },
+      {
+        label: 'drop-content-adjacent-parens',
+        content: '(https://docs.example.test/)(tbopen://item)',
+        extra: '{"is_ad":false}',
+      },
+      {
+        label: 'drop-content-mixed-doc-and-scheme',
+        content: '文档 https://docs.example.test/ 优惠 tbopen://item',
+        extra: '{"is_ad":false}',
+      },
+      { label: 'drop-content-bare-vip-paren', content: '优惠 (vip.com)', extra: '{}' },
+      {
+        label: 'drop-mixed-safe-url-commercial-jump',
+        content: '混合字段',
+        extra:
+          '{"is_ad":false,"url":"https://docs.example.test/?example=(tbopen://item)","jump_url":"https://jd.com/item"}',
+      },
+      {
+        label: 'drop-mixed-safe-url-commercial-scheme-jump',
+        content: '混合字段唤端',
+        extra:
+          '{"is_ad":false,"url":"https://docs.example.test/?example=(tbopen://item)","jump_url":"tbopen:\\/\\/item"}',
+      },
+    ];
+    for (const key of urlKeys) {
+      parenDropCases.push(
+        {
+          label: `drop-${key}-tbopen-slash`,
+          content: '跳转',
+          extra: `{"is_ad":false,"${key}":"tbopen:\\/\\/item"}`,
+        },
+        {
+          label: `drop-${key}-tbopen-u002f`,
+          content: '跳转',
+          extra: `{"is_ad":false,"${key}":"tbopen:\\u002f\\u002fitem"}`,
+        }
+      );
+    }
+
+    const parenCmds = [
+      ...parenKeepCases.map((c) =>
+        makeMessageField(1, [
+          makeStringField(4, c.command ?? '#LINK#'),
+          makeStringField(5, c.content),
+          makeStringField(9, c.extra),
+        ])
+      ),
+      ...parenDropCases.map((c) =>
+        makeMessageField(1, [
+          makeStringField(4, '#LINK#'),
+          makeStringField(5, c.content),
+          makeStringField(9, c.extra),
+        ])
+      ),
+    ];
+    const parenRes = handleDmViewGrpc(encodeFields([makeMessageField(22, parenCmds)]));
+    expect(parenRes.changed).toBe(true);
+    const parenKeptContents = decodeFields(getLastBytes(decodeFields(parenRes.payload), 22)!)
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => getLastString(decodeFields(f.bytes!), 5));
+    expect(parenKeptContents).toEqual(parenKeepCases.map((c) => c.content));
   });
 
   it('cleans Reply/MainList gRPC and JSON comment ads while preserving genuine UP-pinned comments', () => {
