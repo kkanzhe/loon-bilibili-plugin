@@ -1,3 +1,4 @@
+import { DEFAULT_BSB_CATEGORIES } from '../sponsorblock/categories.js';
 import type { LoonHttpClientOptions } from './types.js';
 
 export type LogLevel = 'off' | 'error' | 'warn' | 'info' | 'debug';
@@ -12,6 +13,7 @@ export interface PluginConfig {
   bsbServer: string;
   bsbCategories: string[];
   bsbDanmakuHint: boolean;
+  bsbReturnJump: boolean;
   bsbNotify: boolean;
   logLevel: LogLevel;
 }
@@ -26,8 +28,9 @@ export const DEFAULT_CONFIG: PluginConfig = {
   removeCommentAd: true,
   enableSponsorBlock: true,
   bsbServer: DEFAULT_BSB_SERVER,
-  bsbCategories: ['sponsor'],
+  bsbCategories: [...DEFAULT_BSB_CATEGORIES],
   bsbDanmakuHint: true,
+  bsbReturnJump: false,
   bsbNotify: true,
   logLevel: 'warn',
 };
@@ -42,6 +45,7 @@ const KNOWN_KEYS = new Set<string>([
   'bsbServer',
   'bsbCategories',
   'bsbDanmakuHint',
+  'bsbReturnJump',
   'bsbNotify',
   'logLevel',
 ]);
@@ -229,6 +233,7 @@ export function parseArguments(raw: unknown): PluginConfig {
     bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
     bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
     bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+    bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
     bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
     logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel),
   };

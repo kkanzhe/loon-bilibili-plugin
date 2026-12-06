@@ -12,7 +12,7 @@ import { aidToBvid, bvidToAid } from '../sponsorblock/bvid.js';
 import { fetchSegmentsForVideo, type SkipSegment } from '../sponsorblock/client.js';
 import {
   formatTimestamp,
-  getCategoryLabel,
+  getCategoryChapterLabel,
   injectDmSegMobile,
   injectLegacyViewProgress,
   injectViewUniteViewProgress,
@@ -481,15 +481,15 @@ function maybeNotifySponsorBlockHit(
   const first = segments[0]!;
   let content: string;
   if (segments.length === 1) {
-    content = `已标记${getCategoryLabel(first.category)} ${formatTimestamp(first.start)} → ${formatTimestamp(
+    content = `已标记 ${getCategoryChapterLabel(first.category)} ${formatTimestamp(first.start)}→${formatTimestamp(
       first.end
     )}，开启弹幕可点击空降或拖动进度条跳过`;
   } else {
     const preview = segments
       .slice(0, 3)
-      .map((s) => `${getCategoryLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`)
-      .join('、');
-    const suffix = segments.length > 3 ? `等 ${segments.length} 处` : '';
+      .map((s) => `${getCategoryChapterLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`)
+      .join(' · ');
+    const suffix = segments.length > 3 ? ` 等 ${segments.length} 处` : '';
     content = `已标记 ${preview}${suffix}，开启弹幕可点击空降或拖动进度条跳过`;
   }
 
@@ -799,7 +799,14 @@ export async function handleSponsorBlockResponse(
   } else if (isLegacyView) {
     result = injectLegacyViewProgress(resPayload, segments);
   } else {
-    result = injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
+    result = injectDmSegMobile(
+      resPayload,
+      segments,
+      identity.segmentIndex,
+      identity.cid,
+      Math.floor(now / 1000),
+      { returnJump: config.bsbReturnJump }
+    );
   }
 
   if (result.changed && config.bsbNotify) {

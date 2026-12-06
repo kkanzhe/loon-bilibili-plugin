@@ -43,8 +43,9 @@ const ARGUMENTS_BLOCK = [
   'removeCommentAd = switch, true, tag = 移除评论区上方与置顶广告, desc = 移除评论区上方横幅广告、商业置顶卡片与商业置顶评论',
   'enableSponsorBlock = switch, true, tag = 启用空降助手, desc = 接入空降助手服务，在进度条标记高能跳过片段',
   'bsbServer = input, "https://bsb.mugendaimewtype.com", tag = 空降助手服务地址, desc = BilibiliSponsorBlock 服务地址，默认社区公共节点',
-  'bsbCategories = select, "sponsor", "sponsor,selfpromo", "sponsor,selfpromo,intro,outro,interaction,preview", tag = 空降助手跳过类别, desc = 需要跳过标记的片段类别（逗号分隔）',
-  'bsbDanmakuHint = switch, true, tag = 空降助手弹幕提示与直达, desc = 在片段起始位置注入可点击直达的空降弹幕提示',
+  'bsbCategories = select, "sponsor,selfpromo,intro,outro,interaction,preview", "sponsor,selfpromo", "sponsor", tag = 空降助手跳过类别, desc = 需要跳过标记的片段类别（逗号分隔）',
+  'bsbDanmakuHint = switch, true, tag = 空降助手弹幕提示与直达, desc = 在片段起始位置注入大号高亮彩色可点击空降弹幕',
+  'bsbReturnJump = switch, false, tag = 片段结束点手动回跳弹幕, desc = 片段结束点添加手动回看弹幕（默认关闭；防误跳手动回看，非自动跳过）',
   'bsbNotify = switch, true, tag = 空降命中系统通知, desc = 检测到空降片段时发送系统通知提示（同一视频 2 分钟内仅提示一次）',
   'logLevel = select, "warn", "info", "debug", "error", "off", tag = 日志等级, desc = 调试日志输出级别',
 ].join('\n');
@@ -138,7 +139,7 @@ const SCRIPT_DEFINITIONS = [
     binaryBodyMode: true,
     timeout: 10,
     tag: 'Bilibili-gRPC-SponsorBlock',
-    args: ['enableSponsorBlock', 'bsbServer', 'bsbCategories', 'bsbDanmakuHint', 'bsbNotify', 'logLevel'],
+    args: ['enableSponsorBlock', 'bsbServer', 'bsbCategories', 'bsbDanmakuHint', 'bsbReturnJump', 'bsbNotify', 'logLevel'],
   },
   {
     type: 'http-response',

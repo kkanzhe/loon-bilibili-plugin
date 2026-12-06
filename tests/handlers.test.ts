@@ -51,6 +51,11 @@ import {
   parseAndMergeSegments,
 } from '../src/sponsorblock/client.js';
 import {
+  CATEGORY_META,
+  DEFAULT_CATEGORY_META,
+  getCategoryChapterLabel,
+  getCategoryDanmakuColor,
+  getCategoryMeta,
   injectDmSegMobile,
   injectLegacyViewProgress,
   injectViewUniteViewProgress,
@@ -67,14 +72,23 @@ describe('Runtime argument parsing & SponsorBlock URL normalization', () => {
     const defaults = parseArguments(undefined);
     expect(defaults.removeSplashAd).toBe(true);
     expect(defaults.bsbServer).toBe(DEFAULT_BSB_SERVER);
-    expect(defaults.bsbCategories).toEqual(['sponsor']);
+    expect(defaults.bsbCategories).toEqual([
+      'sponsor',
+      'selfpromo',
+      'intro',
+      'outro',
+      'interaction',
+      'preview',
+    ]);
+    expect(defaults.bsbReturnJump).toBe(false);
 
-    // Loon runtime object injected by argument={enableSponsorBlock,bsbServer,bsbCategories,bsbDanmakuHint,logLevel}
+    // Loon runtime object injected by argument={enableSponsorBlock,bsbServer,bsbCategories,bsbDanmakuHint,bsbReturnJump,bsbNotify,logLevel}
     const fromLoonObject = parseArguments({
       enableSponsorBlock: true,
       bsbServer: 'https://bsb.mugendaimewtype.com',
       bsbCategories: 'sponsor,selfpromo,intro',
       bsbDanmakuHint: false,
+      bsbReturnJump: true,
       bsbNotify: false,
       logLevel: 'debug',
     });
@@ -82,6 +96,7 @@ describe('Runtime argument parsing & SponsorBlock URL normalization', () => {
     expect(fromLoonObject.bsbServer).toBe('https://bsb.mugendaimewtype.com');
     expect(fromLoonObject.bsbCategories).toEqual(['sponsor', 'selfpromo', 'intro']);
     expect(fromLoonObject.bsbDanmakuHint).toBe(false);
+    expect(fromLoonObject.bsbReturnJump).toBe(true);
     expect(fromLoonObject.bsbNotify).toBe(false);
     expect(fromLoonObject.logLevel).toBe('debug');
     expect(defaults.bsbNotify).toBe(true);
@@ -98,20 +113,22 @@ describe('Runtime argument parsing & SponsorBlock URL normalization', () => {
     expect(fromObj.logLevel).toBe('debug');
 
     const fromBrace = parseArguments(
-      '{removeSplashAd:false,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,intro,bsbDanmakuHint:true,logLevel:info}'
+      '{removeSplashAd:false,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,intro,bsbDanmakuHint:true,bsbReturnJump:true,logLevel:info}'
     );
     expect(fromBrace.removeSplashAd).toBe(false);
     expect(fromBrace.bsbServer).toBe('https://bsb.mugendaimewtype.com/');
     expect(fromBrace.bsbCategories).toEqual(['sponsor', 'selfpromo', 'intro']);
     expect(fromBrace.bsbDanmakuHint).toBe(true);
+    expect(fromBrace.bsbReturnJump).toBe(true);
     expect(fromBrace.logLevel).toBe('info');
 
     const fromClassic = parseArguments(
-      '[removeFeedAd=0&removeCommentAd=1&bsbCategories=sponsor,outro&logLevel=error]'
+      '[removeFeedAd=0&removeCommentAd=1&bsbCategories=sponsor,outro&bsbReturnJump=1&logLevel=error]'
     );
     expect(fromClassic.removeFeedAd).toBe(false);
     expect(fromClassic.removeCommentAd).toBe(true);
     expect(fromClassic.bsbCategories).toEqual(['sponsor', 'outro']);
+    expect(fromClassic.bsbReturnJump).toBe(true);
     expect(fromClassic.logLevel).toBe('error');
 
     const fromTemplate = parseArguments('{removeSplashAd:${removeSplashAd},bsbServer:${bsbServer}}');
@@ -558,6 +575,31 @@ describe('Player & Comment ad handlers', () => {
         content: '参考 (https://docs.example.test/?example=(tbopen://item))',
         extra: '{}',
       },
+      {
+        label: 'keep-content-query-url-eq-jd',
+        content: '参考 https://docs.example.test/?url=https://jd.com/item',
+        extra: '{"is_ad":false}',
+      },
+      {
+        label: 'keep-extra-desc-query-url-eq-jd',
+        content: '普通标题',
+        extra: '{"is_ad":false,"description":"参考 https://docs.example.test/?url=https://jd.com/item"}',
+      },
+      {
+        label: 'keep-extra-url-query-eq-jd',
+        content: '普通标题',
+        extra: '{"is_ad":false,"url":"https://docs.example.test/?url=https://jd.com/item"}',
+      },
+      {
+        label: 'keep-non-boundary-myhttps',
+        content: '变量 myhttps://jd.com/item 仅示例',
+        extra: '{"is_ad":false}',
+      },
+      {
+        label: 'keep-non-boundary-prefix-tbopen',
+        content: '变量 foo_tbopen://item 仅示例',
+        extra: '{"is_ad":false}',
+      },
       { label: 'keep-sibling-vote', command: '#VOTE#', content: 'vote-ok', extra: '{}' },
       { label: 'keep-sibling-attention', command: '#ATTENTION#', content: 'att-ok', extra: '{}' },
       { label: 'keep-sibling-up', command: '#UP#', content: 'up-ok', extra: '{}' },
@@ -578,6 +620,20 @@ describe('Player & Comment ad handlers', () => {
         extra: '{"is_ad":false}',
       },
       { label: 'drop-content-bare-vip-paren', content: '优惠 (vip.com)', extra: '{}' },
+      { label: 'drop-content-eq-jd', content: 'URL=https://jd.com/item', extra: '{"is_ad":false}' },
+      { label: 'drop-content-cjk-jd', content: '点击https://jd.com/item', extra: '{"is_ad":false}' },
+      {
+        label: 'drop-extra-desc-eq-jd',
+        content: '普通文案',
+        extra: '{"is_ad":false,"description":"URL=https://jd.com/item"}',
+      },
+      {
+        label: 'drop-extra-desc-cjk-jd',
+        content: '普通文案',
+        extra: '{"is_ad":false,"description":"点击https://jd.com/item"}',
+      },
+      { label: 'drop-content-cjk-tbopen', content: '点击tbopen://item', extra: '{"is_ad":false}' },
+      { label: 'drop-content-eq-tbopen', content: 'link=tbopen://item', extra: '{"is_ad":false}' },
       {
         label: 'drop-mixed-safe-url-commercial-jump',
         content: '混合字段',
@@ -744,7 +800,7 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     });
   });
 
-  it('filters actionType, cid mismatch, short segments, merges overlapping segments, and preserves videoDuration', () => {
+  it('filters actionType, cid mismatch, short segments, merges same-category overlaps, and preserves cross-category boundaries', () => {
     const raw = JSON.stringify([
       { actionType: 'skip', category: 'sponsor', segment: [10, 30], cid: '100', videoDuration: 240.8 },
       { actionType: 'skip', category: 'sponsor', segment: [25, 45], cid: '100', videoDuration: 241.2 },
@@ -758,6 +814,58 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       { start: 10, end: 45, category: 'sponsor', uuid: undefined, videoDuration: 241.2 },
       { start: 120, end: 150, category: 'selfpromo', uuid: undefined },
     ]);
+
+    // Adjacent different categories MUST stay distinct: intro [0, 30] + sponsor [30, 60]
+    const adjacentCrossCat = parseAndMergeSegments(
+      JSON.stringify([
+        { actionType: 'skip', category: 'intro', segment: [0, 30], cid: '100', videoDuration: 200 },
+        { actionType: 'skip', category: 'sponsor', segment: [30, 60], cid: '100', videoDuration: 200 },
+      ]),
+      '100'
+    );
+    expect(adjacentCrossCat).toEqual([
+      { start: 0, end: 30, category: 'intro', uuid: undefined, videoDuration: 200 },
+      { start: 30, end: 60, category: 'sponsor', uuid: undefined, videoDuration: 200 },
+    ]);
+
+    // Partially overlapping different categories MUST clip later start without swallowing category:
+    // intro [0, 32] + sponsor [30, 60] -> intro [0, 32], sponsor [32, 60]
+    const overlappingCrossCat = parseAndMergeSegments(
+      JSON.stringify([
+        { actionType: 'skip', category: 'intro', segment: [0, 32], cid: '100', videoDuration: 200 },
+        { actionType: 'skip', category: 'sponsor', segment: [30, 60], cid: '100', videoDuration: 200 },
+        { actionType: 'skip', category: 'sponsor', segment: [55, 75], cid: '100', videoDuration: 200 },
+        { actionType: 'skip', category: 'outro', segment: [74.0, 75.3], cid: '100', videoDuration: 205 },
+      ]),
+      '100'
+    );
+    expect(overlappingCrossCat).toEqual([
+      { start: 0, end: 32, category: 'intro', uuid: undefined, videoDuration: 200 },
+      { start: 32, end: 75, category: 'sponsor', uuid: undefined, videoDuration: 205 },
+    ]);
+  });
+
+  it('exposes complete unified category metadata (emoji, label, bright RGB color) with safe fallback', () => {
+    const expected: Record<string, { chapter: string; color: number }> = {
+      sponsor: { chapter: '🟢 赞助广告', color: 0x00ff66 },
+      selfpromo: { chapter: '🟡 自我推广', color: 0xffee00 },
+      intro: { chapter: '🩵 片头', color: 0x00f0ff },
+      outro: { chapter: '🔵 片尾', color: 0x60a5fa },
+      interaction: { chapter: '🟣 三连提醒', color: 0xff66ff },
+      preview: { chapter: '🔷 预告回顾', color: 0x38bdf8 },
+      filler: { chapter: '🟪 填充闲聊', color: 0xc084fc },
+      music_offtopic: { chapter: '🟠 非音乐部分', color: 0xffaa00 },
+      exclusive_access: { chapter: '🟩 专属合作', color: 0x34d399 },
+      poi_highlight: { chapter: '⭐ 精彩看点', color: 0xffd700 },
+    };
+    for (const [cat, exp] of Object.entries(expected)) {
+      expect(CATEGORY_META[cat]).toBeDefined();
+      expect(getCategoryChapterLabel(cat)).toBe(exp.chapter);
+      expect(getCategoryDanmakuColor(cat)).toBe(exp.color);
+    }
+    expect(getCategoryMeta('unknown_custom_cat')).toEqual(DEFAULT_CATEGORY_META);
+    expect(getCategoryChapterLabel('unknown_custom_cat')).toBe('🟢 跳过片段');
+    expect(getCategoryDanmakuColor('unknown_custom_cat')).toBe(0x00ff66);
   });
 
   it('merges split video_guide & video_point wire instances without losing UP chapters, cards, or unknown fields', () => {
@@ -856,7 +964,7 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     expect(parsedPts).toEqual([
       { from: 0, to: 40, content: '第一章' },
       { from: 40, to: 50, content: '第二章' },
-      { from: 50, to: 81, content: '空降助手 · 赞助片段' },
+      { from: 50, to: 81, content: '🟢 赞助广告' },
       { from: 81, to: 200, content: '第二章' },
     ]);
 
@@ -890,7 +998,7 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       });
     expect(legacyPts).toEqual([
       { type: 2, from: 0, to: 10, content: '正片' },
-      { type: 2, from: 10, to: 25, content: '空降助手 · 片头' },
+      { type: 2, from: 10, to: 25, content: '🩵 片头' },
       { type: 2, from: 25, to: 120, content: '正片' },
     ]);
   });
@@ -918,9 +1026,9 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       });
     expect(pts1).toEqual([
       { from: 0, to: 30, content: '正片' },
-      { from: 30, to: 46, content: '空降助手 · 赞助片段' },
+      { from: 30, to: 46, content: '🟢 赞助广告' },
       { from: 46, to: 90, content: '正片' },
-      { from: 90, to: 105, content: '空降助手 · 自我推广' },
+      { from: 90, to: 105, content: '🟡 自我推广' },
       { from: 105, to: 141, content: '正片' },
     ]);
 
@@ -942,12 +1050,13 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
         };
       });
     expect(pts2).toEqual([
-      { from: 0, to: 15, content: '空降助手 · 片头' },
+      { from: 0, to: 15, content: '🩵 片头' },
       { from: 15, to: 100, content: '正片' },
     ]);
 
     // Duration boundary clipping & post-rounding integer overlap normalization:
-    // [10.1, 20.1] -> [10, 21] and [20.2, 30.2] -> [20, 31] merge cleanly into [10, 31] (zero overlap!)
+    // Same-category [10.1, 20.1] -> [10, 21] and [20.2, 30.2] -> [20, 31] merge cleanly into [10, 31] (zero overlap!)
+    // Different-category intro [0, 30.1] -> [0, 31] and sponsor [30.2, 60] -> [30, 60] align at 31 without merging!
     // [90, 110] clips to [90, 100]; [110, 120] is discarded as out-of-bounds.
     const res3 = injectViewUniteViewProgress(emptyReply, [
       { start: 10.1, end: 20.1, category: 'sponsor', videoDuration: 100 },
@@ -971,9 +1080,38 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       });
     expect(pts3).toEqual([
       { from: 0, to: 10, content: '正片' },
-      { from: 10, to: 31, content: '空降助手 · 赞助片段' },
+      { from: 10, to: 31, content: '🟢 赞助广告' },
       { from: 31, to: 90, content: '正片' },
-      { from: 90, to: 100, content: '空降助手 · 片尾' },
+      { from: 90, to: 100, content: '🔵 片尾' },
+    ]);
+
+    // Cross-category integer rounding overlap: intro [0, 30.1] -> [0, 31] + sponsor [30.2, 60] -> [31, 60]
+    const resCrossRound = injectViewUniteViewProgress(emptyReply, [
+      { start: 0, end: 30.1, category: 'intro', videoDuration: 120 },
+      { start: 30.2, end: 60, category: 'sponsor', videoDuration: 120 },
+      { start: 60, end: 75, category: 'interaction', videoDuration: 120 },
+      { start: 100, end: 125, category: 'outro', videoDuration: 120 },
+    ]);
+    expect(resCrossRound.changed).toBe(true);
+    const vpCross = decodeFields(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(resCrossRound.payload), 1)!), 2)!
+    );
+    const ptsCross = vpCross
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => {
+        const pf = decodeFields(f.bytes!);
+        return {
+          from: Number(getLastVarint(pf, 2)),
+          to: Number(getLastVarint(pf, 3)),
+          content: getLastString(pf, 4),
+        };
+      });
+    expect(ptsCross).toEqual([
+      { from: 0, to: 31, content: '🩵 片头' },
+      { from: 31, to: 60, content: '🟢 赞助广告' },
+      { from: 60, to: 75, content: '🟣 三连提醒' },
+      { from: 75, to: 100, content: '正片' },
+      { from: 100, to: 120, content: '🔵 片尾' },
     ]);
 
     // All-out-of-bounds segments produce changed: false without mutating payload
@@ -984,37 +1122,42 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     expect(resOob.payload).toBe(emptyReply);
   });
 
-  it('injects DmSegMobile scrolling airborne danmaku (mode=1, weight=10, attr=1048576) with spaced reminders and cross-window split', () => {
+  it('injects high-visibility colored DmSegMobile airborne danmaku (fontsize=36, mode=1, weight=10, attr=1048576) and optional returnJump', () => {
     const segments = [
-      { start: 30, end: 60, category: 'sponsor' }, // long (30s) -> 3 reminders: 30000, 36000, 42000
-      { start: 100, end: 105, category: 'interaction' }, // short (5s) -> 1 reminder: 100000 (106000 > 102000)
-      { start: 358, end: 380, category: 'selfpromo' }, // crosses 360s boundary -> 358000 in seg1; 364000, 370000 in seg2
+      { start: 30, end: 60, category: 'sponsor' }, // long (30s) -> 3 reminders: 30000, 36000, 42000; return @ 60000 (seg1)
+      { start: 100, end: 105, category: 'interaction' }, // short (5s) -> 1 reminder: 100000; return @ 105000 (seg1)
+      { start: 358, end: 380, category: 'selfpromo' }, // crosses 360s -> 358000 in seg1; 364000, 370000 & return @ 380000 in seg2
     ];
     const baseReply = encodeFields([makeMessageField(1, [makeStringField(7, '原有弹幕')])]);
 
     const seg1 = injectDmSegMobile(baseReply, segments, 1, '123456', 1700000000);
     expect(seg1.changed).toBe(true);
     const elems1 = decodeFields(seg1.payload).filter((f) => f.fieldNumber === 1);
-    // 1 original + 3 (seg0) + 1 (seg1) + 1 (seg2 @ 358s) = 6
+    // Default returnJump=false: 1 original + 3 (seg0) + 1 (seg1) + 1 (seg2 @ 358s) = 6
     expect(elems1).toHaveLength(6);
 
     const injected1 = elems1.slice(1).map((f) => decodeFields(f.bytes!));
     expect(injected1.map((ef) => Number(getLastVarint(ef, 2)))).toEqual([
       30000, 36000, 42000, 100000, 358000,
     ]);
-    // Every injected danmaku has unique deterministic id, mode=1, weight=10, attr=1048576
+    // Every injected danmaku has unique deterministic id, mode=1, fontsize=36, weight=10, attr=1048576
     const ids1 = new Set(injected1.map((ef) => getLastVarint(ef, 1)!.toString()));
     expect(ids1.size).toBe(5);
-    for (const ef of injected1) {
+    const expectedColors = [65382n, 65382n, 65382n, 16738047n, 16772608n];
+    for (let i = 0; i < injected1.length; i += 1) {
+      const ef = injected1[i]!;
       expect(getLastVarint(ef, 3)).toBe(1n); // mode = 1 (scrolling)
-      expect(getLastVarint(ef, 4)).toBe(25n);
-      expect(getLastVarint(ef, 5)).toBe(16777215n);
+      expect(getLastVarint(ef, 4)).toBe(36n); // fontsize = 36 (large)
+      expect(getLastVarint(ef, 5)).toBe(expectedColors[i]);
       expect(getLastVarint(ef, 9)).toBe(10n); // weight = 10
       expect(getLastVarint(ef, 13)).toBe(1048576n); // attr = 1 << 20
       expect(getLastVarint(ef, 25)).toBe(1n);
       expect(getLastVarint(ef, 26)).toBe(123456n);
       expect(getLastVarint(ef, 27)).toBe(1n);
     }
+    expect(getLastString(injected1[0]!, 7)).toBe('【🪂空降 ▸ 🟢赞助广告】点此跳至 01:00 ⏩');
+    expect(getLastString(injected1[3]!, 7)).toBe('【🪂空降 ▸ 🟣三连提醒】点此跳至 01:45 ⏩');
+    expect(getLastString(injected1[4]!, 7)).toBe('【🪂空降 ▸ 🟡自我推广】点此跳至 06:20 ⏩');
     expect(getLastString(injected1[0]!, 10)).toBe('airborne:60000');
     expect(getLastString(injected1[3]!, 10)).toBe('airborne:105000');
     expect(getLastString(injected1[4]!, 10)).toBe('airborne:380000');
@@ -1035,6 +1178,56 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     const seg1Again = injectDmSegMobile(seg1.payload, segments, 1, '123456', 1700000000);
     expect(seg1Again.changed).toBe(false);
     expect(decodeFields(seg1Again.payload).filter((f) => f.fieldNumber === 1)).toHaveLength(6);
+
+    // Optional returnJump=true: injects 1 return-jump danmaku at endMs in its 6-min window
+    const seg1Ret = injectDmSegMobile(baseReply, segments, 1, '123456', 1700000000, { returnJump: true });
+    expect(seg1Ret.changed).toBe(true);
+    const elems1Ret = decodeFields(seg1Ret.payload).filter((f) => f.fieldNumber === 1).slice(1).map((f) => decodeFields(f.bytes!));
+    // 5 forward + 2 return (60000 & 105000; 380000 belongs to seg2!) = 7
+    expect(elems1Ret).toHaveLength(7);
+    const retIds1 = new Set(elems1Ret.map((ef) => getLastVarint(ef, 1)!.toString()));
+    expect(retIds1.size).toBe(7);
+    const retOnly1 = elems1Ret.filter((ef) => (getLastString(ef, 7) ?? '').startsWith('【↩回看'));
+    expect(retOnly1).toHaveLength(2);
+    expect(Number(getLastVarint(retOnly1[0]!, 2))).toBe(60000);
+    expect(getLastVarint(retOnly1[0]!, 4)).toBe(36n);
+    expect(getLastVarint(retOnly1[0]!, 5)).toBe(65382n);
+    expect(getLastString(retOnly1[0]!, 7)).toBe('【↩回看 ▸ 🟢赞助广告起点】点此回到 00:30');
+    expect(getLastString(retOnly1[0]!, 10)).toBe('airborne:30000');
+    expect(Number(getLastVarint(retOnly1[1]!, 2))).toBe(105000);
+    expect(getLastVarint(retOnly1[1]!, 5)).toBe(16738047n);
+    expect(getLastString(retOnly1[1]!, 7)).toBe('【↩回看 ▸ 🟣三连提醒起点】点此回到 01:40');
+    expect(getLastString(retOnly1[1]!, 10)).toBe('airborne:100000');
+
+    // Cross-window return jump lands in seg2 at 380000 -> airborne:358000
+    const seg2Ret = injectDmSegMobile(baseReply, segments, 2, '123456', 1700000000, { returnJump: true });
+    expect(seg2Ret.changed).toBe(true);
+    const elems2Ret = decodeFields(seg2Ret.payload).filter((f) => f.fieldNumber === 1).slice(1).map((f) => decodeFields(f.bytes!));
+    expect(elems2Ret).toHaveLength(3); // 364000, 370000 forward + 380000 return
+    const retOnly2 = elems2Ret.filter((ef) => (getLastString(ef, 7) ?? '').startsWith('【↩回看'));
+    expect(retOnly2).toHaveLength(1);
+    expect(Number(getLastVarint(retOnly2[0]!, 2))).toBe(380000);
+    expect(getLastVarint(retOnly2[0]!, 5)).toBe(16772608n);
+    expect(getLastString(retOnly2[0]!, 7)).toBe('【↩回看 ▸ 🟡自我推广起点】点此回到 05:58');
+    expect(getLastString(retOnly2[0]!, 10)).toBe('airborne:358000');
+
+    // Exact 360s boundary (end=360 -> endMs=360000 belongs to seg2, not seg1)
+    const boundarySegs = [{ start: 30, end: 360, category: 'outro' }];
+    const bSeg1 = injectDmSegMobile(baseReply, boundarySegs, 1, '123456', 1700000000, { returnJump: true });
+    const bElems1 = decodeFields(bSeg1.payload).filter((f) => f.fieldNumber === 1).slice(1).map((f) => decodeFields(f.bytes!));
+    expect(bElems1.filter((ef) => (getLastString(ef, 7) ?? '').startsWith('【↩回看'))).toHaveLength(0);
+    const bSeg2 = injectDmSegMobile(baseReply, boundarySegs, 2, '123456', 1700000000, { returnJump: true });
+    expect(bSeg2.changed).toBe(true);
+    const bElems2 = decodeFields(bSeg2.payload).filter((f) => f.fieldNumber === 1).slice(1).map((f) => decodeFields(f.bytes!));
+    expect(bElems2).toHaveLength(1);
+    expect(Number(getLastVarint(bElems2[0]!, 2))).toBe(360000);
+    expect(getLastVarint(bElems2[0]!, 5)).toBe(6333946n);
+    expect(getLastString(bElems2[0]!, 10)).toBe('airborne:30000');
+
+    // Idempotency with returnJump=true
+    const seg1RetAgain = injectDmSegMobile(seg1Ret.payload, segments, 1, '123456', 1700000000, { returnJump: true });
+    expect(seg1RetAgain.changed).toBe(false);
+    expect(decodeFields(seg1RetAgain.payload).filter((f) => f.fieldNumber === 1)).toHaveLength(8);
   });
 
   it('uses fixed 32-slot trace keys with Loon null-delete contract, conflict tombstones, write-failure fallback, and 130-request physical bound', async () => {
@@ -1210,6 +1403,7 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
         201000
       );
       expect(posted).toHaveLength(1);
+      expect(posted[0]?.content).toContain('🟢 赞助广告 00:10→00:25');
       expect(backing['bsb:notify:v1']).toContain('BV17x411w7KC:1001');
     } finally {
       globalThis.$persistentStore = prevStore;

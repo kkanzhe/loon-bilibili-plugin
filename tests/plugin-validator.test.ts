@@ -22,6 +22,19 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
         rootDir: ROOT_DIR,
       });
       expect(errors, `Expected 0 validation errors for ${filePath}`).toEqual([]);
+      expect(content).toContain(
+        'bsbCategories = select, "sponsor,selfpromo,intro,outro,interaction,preview", "sponsor,selfpromo", "sponsor"'
+      );
+      expect(content).toContain('bsbReturnJump = switch, false,');
+      if (filePath.endsWith('.lpx')) {
+        expect(content).toContain(
+          'argument={enableSponsorBlock,bsbServer,bsbCategories,bsbDanmakuHint,bsbReturnJump,bsbNotify,logLevel}'
+        );
+      } else {
+        expect(content).toContain(
+          'argument=[enableSponsorBlock={enableSponsorBlock}&bsbServer={bsbServer}&bsbCategories={bsbCategories}&bsbDanmakuHint={bsbDanmakuHint}&bsbReturnJump={bsbReturnJump}&bsbNotify={bsbNotify}&logLevel={logLevel}]'
+        );
+      }
     }
   });
 

@@ -650,6 +650,31 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
         content: '参考 (https://docs.example.test/?example=(tbopen://item))',
         extra: '{}',
       },
+      {
+        cmd: '#LINK#',
+        content: '参考 https://docs.example.test/?url=https://jd.com/item',
+        extra: '{"is_ad":false}',
+      },
+      {
+        cmd: '#LINK#',
+        content: 'extra-desc-doc-query-eq',
+        extra: '{"is_ad":false,"description":"参考 https://docs.example.test/?url=https://jd.com/item"}',
+      },
+      {
+        cmd: '#LINK#',
+        content: 'extra-url-doc-query-eq',
+        extra: '{"is_ad":false,"url":"https://docs.example.test/?url=https://jd.com/item"}',
+      },
+      {
+        cmd: '#LINK#',
+        content: '示例 myhttps://jd.com/item',
+        extra: '{"is_ad":false}',
+      },
+      {
+        cmd: '#LINK#',
+        content: '示例 foo_tbopen://item',
+        extra: '{"is_ad":false}',
+      },
       { cmd: '#VOTE#', content: 'keep-vote-4d', extra: '{"q":"1"}', unknown: new Uint8Array([0xde, 0xad]) },
       { cmd: '#ATTENTION#', content: 'keep-attention-4d', extra: '{"type":2}' },
       { cmd: '#UP#', content: 'keep-up-4d', extra: '{"icon":"x"}' },
@@ -662,6 +687,18 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       { content: '(https://docs.example.test/)(tbopen://item)', extra: '{"is_ad":false}' },
       { content: '文档 https://docs.example.test/ 优惠 tbopen://item', extra: '{"is_ad":false}' },
       { content: '优惠 (vip.com)', extra: '{}' },
+      { content: 'URL=https://jd.com/item', extra: '{"is_ad":false}' },
+      { content: '点击https://jd.com/item', extra: '{"is_ad":false}' },
+      {
+        content: 'drop-extra-desc-eq-jd',
+        extra: '{"is_ad":false,"description":"URL=https://jd.com/item"}',
+      },
+      {
+        content: 'drop-extra-desc-cjk-jd',
+        extra: '{"is_ad":false,"description":"点击https://jd.com/item"}',
+      },
+      { content: '点击tbopen://item', extra: '{"is_ad":false}' },
+      { content: 'link=tbopen://item', extra: '{"is_ad":false}' },
       {
         content: '混合字段-商业链接',
         extra:
@@ -838,8 +875,8 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(respRun.notifications).toHaveLength(1);
     expect(respRun.notifications[0]?.title).toBe('B站空降助手');
     expect(respRun.notifications[0]?.subtitle).toBe('BV1Yo3sz6EbG');
-    expect(respRun.notifications[0]?.content).toContain('00:45');
-    expect(respRun.notifications[0]?.content).toContain('01:32');
+    expect(respRun.notifications[0]?.content).toContain('🟢 赞助广告 00:45→01:32');
+    expect(respRun.notifications[0]?.content).toContain('🟡 自我推广 06:50→07:20');
 
     const vpOut = unwrapGrpcFrame(respRun.doneResult.body, 200)!;
     expect(vpOut.compressedFlag).toBe(1);
@@ -859,9 +896,9 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(getLastVarint(pt1, 3)).toBe(93n);
     expect(extractViewProgressPoints(respRun.doneResult.body)).toEqual([
       { from: 0, to: 45, content: '正片' },
-      { from: 45, to: 93, content: '空降助手 · 赞助片段' },
+      { from: 45, to: 93, content: '🟢 赞助广告' },
       { from: 93, to: 410, content: '正片' },
-      { from: 410, to: 440, content: '空降助手 · 自我推广' },
+      { from: 410, to: 440, content: '🟡 自我推广' },
       { from: 440, to: 500, content: '正片' },
     ]);
 
@@ -895,10 +932,155 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(dmElems).toHaveLength(3);
     const elemFields = decodeFields(dmElems[0]!.bytes!);
     expect(getLastVarint(elemFields, 3)).toBe(1n); // mode = 1
+    expect(getLastVarint(elemFields, 4)).toBe(36n); // fontsize = 36
+    expect(getLastVarint(elemFields, 5)).toBe(65382n); // sponsor bright green 0x00FF66
+    expect(getLastString(elemFields, 7)).toBe('【🪂空降 ▸ 🟢赞助广告】点此跳至 01:32 ⏩');
     expect(getLastVarint(elemFields, 9)).toBe(10n); // weight = 10
     expect(getLastVarint(elemFields, 13)).toBe(1048576n); // attr = 1 << 20
     expect(getLastString(elemFields, 10)).toBe('airborne:92200');
     expect(getLastVarint(elemFields, 2)).toBe(45400n);
+  });
+
+  it('6b) runs multi-category default SponsorBlock E2E with cross-category chapter boundaries, bright colored fontsize=36 danmaku, and optional bsbReturnJump', async () => {
+    const sharedStore = new Map<string, string>();
+    const aid = 114782732553975n; // BV1Yo3sz6EbG
+    const cid = 777888999n;
+    const mockMultiCatJson = JSON.stringify([
+      { actionType: 'skip', category: 'intro', segment: [0, 30.1], cid: '777888999', videoDuration: 420 },
+      { actionType: 'skip', category: 'sponsor', segment: [30.2, 60], cid: '777888999', videoDuration: 420 },
+      { actionType: 'skip', category: 'outro', segment: [350, 380], cid: '777888999', videoDuration: 420 },
+    ]);
+
+    const vpReq = wrapGrpcFrame(encodeFields([makeVarintField(1, aid), makeVarintField(2, cid)]), 0);
+    const dmReq1 = wrapGrpcFrame(
+      encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 1)]),
+      0
+    );
+    const dmReq2 = wrapGrpcFrame(
+      encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1), makeVarintField(4, 2)]),
+      0
+    );
+
+    // 1) Default arguments (omitting bsbCategories & bsbReturnJump) request all 6 default categories
+    const reqRun = await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        body: vpReq,
+      },
+      argument: { enableSponsorBlock: true, logLevel: 'off' },
+      store: sharedStore,
+      httpMock: () => ({ status: 200, body: mockMultiCatJson }),
+    });
+    expect(reqRun.httpCalls).toHaveLength(1);
+    expect(reqRun.httpCalls[0]?.url).toBe(
+      'https://bsb.mugendaimewtype.com/api/skipSegments?videoID=BV1Yo3sz6EbG&categories=%5B%22sponsor%22%2C%22selfpromo%22%2C%22intro%22%2C%22outro%22%2C%22interaction%22%2C%22preview%22%5D'
+    );
+
+    // 2) ViewProgress preserves cross-category rounding boundaries ([0..31] intro, [31..60] sponsor) & emits colored notification
+    const vpResp = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        body: vpReq,
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: { enableSponsorBlock: true, bsbNotify: true, logLevel: 'off' },
+      store: sharedStore,
+    });
+    expect(extractViewProgressPoints(vpResp.doneResult.body)).toEqual([
+      { from: 0, to: 31, content: '🩵 片头' },
+      { from: 31, to: 60, content: '🟢 赞助广告' },
+      { from: 60, to: 350, content: '正片' },
+      { from: 350, to: 380, content: '🔵 片尾' },
+      { from: 380, to: 420, content: '正片' },
+    ]);
+    expect(vpResp.notifications).toHaveLength(1);
+    expect(vpResp.notifications[0]?.content).toContain(
+      '🩵 片头 00:00→00:30 · 🟢 赞助广告 00:30→01:00 · 🔵 片尾 05:50→06:20'
+    );
+
+    // 3) DmSegMobile with default bsbReturnJump=false emits NO return-jump danmaku
+    const dmSeg1Default = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: dmReq1,
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, logLevel: 'off' },
+      store: sharedStore,
+    });
+    const defaultElems1 = decodeFields(unwrapGrpcFrame(dmSeg1Default.doneResult.body, 200)!.payload)
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => decodeFields(f.bytes!));
+    // intro (0,6,12) + sponsor (30.2,36.2,42.2) + outro (350,356) = 8 forward danmaku, 0 return jumps
+    expect(defaultElems1).toHaveLength(8);
+    expect(defaultElems1.some((ef) => (getLastString(ef, 7) ?? '').includes('回看'))).toBe(false);
+    expect(getLastVarint(defaultElems1[0]!, 4)).toBe(36n);
+    expect(getLastVarint(defaultElems1[0]!, 5)).toBe(61695n); // intro cyan 0x00F0FF
+    expect(getLastVarint(defaultElems1[3]!, 5)).toBe(65382n); // sponsor green 0x00FF66
+    expect(getLastVarint(defaultElems1[6]!, 5)).toBe(6333946n); // outro sky blue 0x60A5FA
+
+    // 4) DmSegMobile with bsbReturnJump=true injects return-jump danmaku in exact 6-min windows
+    const dmSeg1Ret = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: dmReq1,
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, bsbReturnJump: true, logLevel: 'off' },
+      store: sharedStore,
+    });
+    const retElems1 = decodeFields(unwrapGrpcFrame(dmSeg1Ret.doneResult.body, 200)!.payload)
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => decodeFields(f.bytes!));
+    expect(retElems1).toHaveLength(10); // 8 forward + 2 return (intro @ 30100, sponsor @ 60000)
+    const ret1 = retElems1.filter((ef) => (getLastString(ef, 7) ?? '').startsWith('【↩回看'));
+    expect(ret1).toHaveLength(2);
+    expect(Number(getLastVarint(ret1[0]!, 2))).toBe(30100);
+    expect(getLastString(ret1[0]!, 10)).toBe('airborne:0');
+    expect(getLastVarint(ret1[0]!, 5)).toBe(61695n);
+    expect(Number(getLastVarint(ret1[1]!, 2))).toBe(60000);
+    expect(getLastString(ret1[1]!, 10)).toBe('airborne:30200');
+    expect(getLastVarint(ret1[1]!, 5)).toBe(65382n);
+
+    const dmSeg2Ret = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: dmReq2,
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, bsbReturnJump: true, logLevel: 'off' },
+      store: sharedStore,
+    });
+    const retElems2 = decodeFields(unwrapGrpcFrame(dmSeg2Ret.doneResult.body, 200)!.payload)
+      .filter((f) => f.fieldNumber === 1)
+      .map((f) => decodeFields(f.bytes!));
+    // outro forward (362000) + outro return (380000 -> airborne:350000)
+    expect(retElems2).toHaveLength(2);
+    const ret2 = retElems2.filter((ef) => (getLastString(ef, 7) ?? '').startsWith('【↩回看'));
+    expect(ret2).toHaveLength(1);
+    expect(Number(getLastVarint(ret2[0]!, 2))).toBe(380000);
+    expect(getLastVarint(ret2[0]!, 4)).toBe(36n);
+    expect(getLastVarint(ret2[0]!, 5)).toBe(6333946n);
+    expect(getLastString(ret2[0]!, 7)).toBe('【↩回看 ▸ 🔵片尾起点】点此回到 05:50');
+    expect(getLastString(ret2[0]!, 10)).toBe('airborne:350000');
+
+    // 5) When bsbDanmakuHint=false, bsbReturnJump=true MUST NOT inject any danmaku
+    const dmDisabled = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: dmReq2,
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: false, bsbReturnJump: true, logLevel: 'off' },
+      store: sharedStore,
+    });
+    expect(dmDisabled.doneResult).toEqual({});
   });
 
   it('7) prevents cross-video and cross-cid SponsorBlock leakage on interleaved/missing-body requests', async () => {
@@ -988,7 +1170,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     });
     expect(extractViewProgressPoints(respA1.doneResult.body)).toEqual([
       { from: 0, to: 10, content: '正片' },
-      { from: 10, to: 20, content: '空降助手 · 赞助片段' },
+      { from: 10, to: 20, content: '🟢 赞助广告' },
     ]);
 
     // Resp A2 (same BV, different cid=1002!) -> gets ONLY [55, 75]
@@ -1002,7 +1184,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     });
     expect(extractViewProgressPoints(respA2.doneResult.body)).toEqual([
       { from: 0, to: 55, content: '正片' },
-      { from: 55, to: 75, content: '空降助手 · 赞助片段' },
+      { from: 55, to: 75, content: '🟢 赞助广告' },
     ]);
 
     // Resp B -> gets ONLY [200, 220]
@@ -1016,7 +1198,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     });
     expect(extractViewProgressPoints(respB.doneResult.body)).toEqual([
       { from: 0, to: 200, content: '正片' },
-      { from: 200, to: 220, content: '空降助手 · 赞助片段' },
+      { from: 200, to: 220, content: '🟢 赞助广告' },
     ]);
 
     // Concurrent DmSegMobile: missing request body degrades safely, contradicting oid aborts cleanly
@@ -1175,7 +1357,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(respB.notifications).toHaveLength(0);
     expect(extractViewProgressPoints(respB.doneResult.body)).toEqual([
       { from: 0, to: 200, content: '正片' },
-      { from: 200, to: 220, content: '空降助手 · 赞助片段' },
+      { from: 200, to: 220, content: '🟢 赞助广告' },
       { from: 220, to: 300, content: '正片' },
     ]);
 
@@ -1194,7 +1376,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(respA2.notifications).toHaveLength(1);
     expect(extractViewProgressPoints(respA2.doneResult.body)).toEqual([
       { from: 0, to: 55, content: '正片' },
-      { from: 55, to: 75, content: '空降助手 · 赞助片段' },
+      { from: 55, to: 75, content: '🟢 赞助广告' },
       { from: 75, to: 180, content: '正片' },
     ]);
 
@@ -1213,7 +1395,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(respA1.notifications).toHaveLength(1);
     expect(extractViewProgressPoints(respA1.doneResult.body)).toEqual([
       { from: 0, to: 10, content: '正片' },
-      { from: 10, to: 22, content: '空降助手 · 赞助片段' },
+      { from: 10, to: 22, content: '🟢 赞助广告' },
       { from: 22, to: 120, content: '正片' },
     ]);
 
@@ -1396,7 +1578,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       });
       expect(extractViewProgressPoints(vuRes.doneResult.body)).toEqual([
         { from: 0, to: 30, content: '正片' },
-        { from: 30, to: 46, content: '空降助手 · 赞助片段' },
+        { from: 30, to: 46, content: '🟢 赞助广告' },
         { from: 46, to: 141, content: '正片' },
       ]);
       const vuRoot = decodeFields(unwrapGrpcFrame(vuRes.doneResult.body, 200)!.payload);
@@ -1440,7 +1622,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
         });
       expect(lgPts).toEqual([
         { from: 0, to: 30, content: '正片' },
-        { from: 30, to: 46, content: '空降助手 · 赞助片段' },
+        { from: 30, to: 46, content: '🟢 赞助广告' },
         { from: 46, to: 141, content: '正片' },
       ]);
     }

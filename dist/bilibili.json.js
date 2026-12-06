@@ -5,6 +5,16 @@
  */
 "use strict";
 (() => {
+  // src/sponsorblock/categories.ts
+  var DEFAULT_BSB_CATEGORIES = [
+    "sponsor",
+    "selfpromo",
+    "intro",
+    "outro",
+    "interaction",
+    "preview"
+  ];
+
   // src/loon/runtime.ts
   var DEFAULT_BSB_SERVER = "https://bsb.mugendaimewtype.com";
   var DEFAULT_CONFIG = {
@@ -15,8 +25,9 @@
     removeCommentAd: true,
     enableSponsorBlock: true,
     bsbServer: DEFAULT_BSB_SERVER,
-    bsbCategories: ["sponsor"],
+    bsbCategories: [...DEFAULT_BSB_CATEGORIES],
     bsbDanmakuHint: true,
+    bsbReturnJump: false,
     bsbNotify: true,
     logLevel: "warn"
   };
@@ -30,6 +41,7 @@
     "bsbServer",
     "bsbCategories",
     "bsbDanmakuHint",
+    "bsbReturnJump",
     "bsbNotify",
     "logLevel"
   ]);
@@ -188,6 +200,7 @@
       bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
       bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+      bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
       bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };

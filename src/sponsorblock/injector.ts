@@ -12,7 +12,24 @@ import {
   WIRE_TYPE_BYTES,
   type ProtoField,
 } from '../proto/wire.js';
+import {
+  CATEGORY_META,
+  DEFAULT_CATEGORY_META,
+  getCategoryChapterLabel,
+  getCategoryDanmakuColor,
+  getCategoryLabel,
+  getCategoryMeta,
+} from './categories.js';
 import type { SkipSegment } from './client.js';
+
+export {
+  CATEGORY_META,
+  DEFAULT_CATEGORY_META,
+  getCategoryChapterLabel,
+  getCategoryDanmakuColor,
+  getCategoryLabel,
+  getCategoryMeta,
+};
 
 export interface VideoPointData {
   type: number;
@@ -23,20 +40,8 @@ export interface VideoPointData {
   extraFields?: ProtoField[];
 }
 
-const CATEGORY_LABELS: Record<string, string> = {
-  sponsor: '赞助片段',
-  selfpromo: '自我推广',
-  intro: '片头',
-  outro: '片尾',
-  interaction: '三连提醒',
-  preview: '预告回顾',
-  exclusive_access: '独家合作',
-  filler: '无关内容',
-  music_offtopic: '非音乐部分',
-};
-
-export function getCategoryLabel(category: string): string {
-  return CATEGORY_LABELS[category] ?? '跳过片段';
+export interface InjectDmSegMobileOptions {
+  returnJump?: boolean;
 }
 
 export function formatTimestamp(seconds: number): string {
@@ -101,17 +106,21 @@ function resolveMaxVideoDuration(
   return maxDuration > 0 ? maxDuration : undefined;
 }
 
+interface CategorizedVideoPoint extends VideoPointData {
+  category: string;
+}
+
 function normalizeSponsorBlockPoints(
   segments: readonly SkipSegment[],
   durationSec: number
 ): VideoPointData[] {
-  const rawPoints: VideoPointData[] = [];
+  const rawPoints: CategorizedVideoPoint[] = [];
 
   for (const seg of segments) {
     if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) {
       continue;
     }
-    let start = Math.max(0, seg.start);
+    const start = Math.max(0, seg.start);
     let end = seg.end;
     if (durationSec >= 1) {
       end = Math.min(durationSec, end);
@@ -133,27 +142,45 @@ function normalizeSponsorBlockPoints(
       type: 2,
       from,
       to,
-      content: `空降助手 · ${getCategoryLabel(seg.category)}`,
+      content: getCategoryChapterLabel(seg.category),
       cover: '',
+      category: seg.category,
     });
   }
 
   rawPoints.sort((a, b) => a.from - b.from || a.to - b.to);
 
-  // Merge overlapping or adjacent integer-second intervals after floor/ceil rounding
-  // (e.g., [10.1, 20.1] -> [10, 21] and [20.2, 30.2] -> [20, 31] become a single [10, 31]).
-  const merged: VideoPointData[] = [];
+  // Merge overlapping/adjacent integer-second intervals ONLY when categories match.
+  // When different categories overlap by 1s after floor/ceil rounding (e.g. intro [0, 30.1] -> [0, 31]
+  // and sponsor [30.2, 60] -> [30, 60]), align the later category's start to prev.to so both
+  // categories survive in strictly increasing, non-overlapping order.
+  const merged: CategorizedVideoPoint[] = [];
   for (const pt of rawPoints) {
     const prev = merged[merged.length - 1];
-    if (prev && pt.from <= prev.to) {
+    if (!prev) {
+      merged.push({ ...pt });
+      continue;
+    }
+
+    if (pt.category === prev.category && pt.from <= prev.to) {
       if (pt.to > prev.to) {
         prev.to = pt.to;
       }
-    } else {
+      continue;
+    }
+
+    if (pt.from >= prev.to) {
       merged.push({ ...pt });
+      continue;
+    }
+
+    const alignedFrom = prev.to;
+    if (pt.to > alignedFrom) {
+      merged.push({ ...pt, from: alignedFrom });
     }
   }
-  return merged;
+
+  return merged.map(({ category: _category, ...point }) => point);
 }
 
 export function mergeVideoPoints(
@@ -321,6 +348,9 @@ const REMINDER_INTERVAL_MS = 6000;
 const REMINDER_END_GUARD_MS = 3000;
 const MAX_REMINDERS_PER_SEGMENT = 3;
 const AIRBORNE_DANMAKU_ATTR = 1048576; // 1 << 20
+const AIRBORNE_DANMAKU_FONTSIZE = 36; // Large Bilibili danmaku font for low-opacity visibility
+const FORWARD_DANMAKU_ID_BASE = 900000000000000000n;
+const RETURN_DANMAKU_ID_BASE = 910000000000000000n;
 
 function collectExistingDanmakuIds(replyFields: readonly ProtoField[]): Set<string> {
   const ids = new Set<string>();
@@ -350,23 +380,25 @@ export function injectDmSegMobile(
   segments: readonly SkipSegment[],
   segmentIndex: number,
   cid: string,
-  nowSec = Math.floor(Date.now() / 1000)
+  nowSec = Math.floor(Date.now() / 1000),
+  options?: InjectDmSegMobileOptions
 ): { payload: Uint8Array; changed: boolean } {
   if (segments.length === 0) {
     return { payload, changed: false };
   }
 
+  const returnJump = options?.returnJump === true;
   const idx = segmentIndex >= 1 ? Math.floor(segmentIndex) : 1;
   const windowStartMs = (idx - 1) * SEGMENT_WINDOW_MS;
   const windowEndMs = idx * SEGMENT_WINDOW_MS;
 
   interface PlannedDanmaku {
-    segIndex: number;
-    reminderIndex: number;
+    kind: 'forward' | 'return';
+    id: bigint;
     progressMs: number;
-    endMs: number;
+    targetMs: number;
     category: string;
-    endSec: number;
+    targetSec: number;
   }
 
   const planned: PlannedDanmaku[] = [];
@@ -381,15 +413,34 @@ export function injectDmSegMobile(
         break;
       }
       if (progressMs >= windowStartMs && progressMs < windowEndMs) {
+        const id =
+          FORWARD_DANMAKU_ID_BASE +
+          BigInt(progressMs) * 1000n +
+          BigInt(segIdx * 10 + k);
         planned.push({
-          segIndex: segIdx,
-          reminderIndex: k,
+          kind: 'forward',
+          id,
           progressMs,
-          endMs,
+          targetMs: endMs,
           category: seg.category,
-          endSec: seg.end,
+          targetSec: seg.end,
         });
       }
+    }
+
+    if (returnJump && endMs >= windowStartMs && endMs < windowEndMs) {
+      const returnId =
+        RETURN_DANMAKU_ID_BASE +
+        BigInt(endMs) * 1000n +
+        BigInt(segIdx);
+      planned.push({
+        kind: 'return',
+        id: returnId,
+        progressMs: endMs,
+        targetMs: startMs,
+        category: seg.category,
+        targetSec: seg.start,
+      });
     }
   }
 
@@ -408,32 +459,31 @@ export function injectDmSegMobile(
 
   const appended: ProtoField[] = [];
   for (const item of planned) {
-    const id =
-      900000000000000000n +
-      BigInt(item.progressMs) * 1000n +
-      BigInt(item.segIndex * 10 + item.reminderIndex);
-    const idStr = id.toString();
+    const idStr = item.id.toString();
     // Keep injection idempotent if the deterministic danmaku id already exists in the payload.
     if (existingIds.has(idStr)) {
       continue;
     }
     existingIds.add(idStr);
 
-    const label = getCategoryLabel(item.category);
-    const content = `⚡ 空降助手: 点击跳过${label} -> ${formatTimestamp(item.endSec)}`;
+    const meta = getCategoryMeta(item.category);
+    const content =
+      item.kind === 'forward'
+        ? `【🪂空降 ▸ ${meta.emoji}${meta.label}】点此跳至 ${formatTimestamp(item.targetSec)} ⏩`
+        : `【↩回看 ▸ ${meta.emoji}${meta.label}起点】点此回到 ${formatTimestamp(item.targetSec)}`;
 
     appended.push(
       makeMessageField(1, [
-        makeVarintField(1, id),
+        makeVarintField(1, item.id),
         makeVarintField(2, item.progressMs),
         makeVarintField(3, 1), // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
-        makeVarintField(4, 25),
-        makeVarintField(5, 16777215),
+        makeVarintField(4, AIRBORNE_DANMAKU_FONTSIZE),
+        makeVarintField(5, meta.color),
         makeStringField(6, 'bsb00000'),
         makeStringField(7, content),
         makeVarintField(8, nowSec),
         makeVarintField(9, 10),
-        makeStringField(10, `airborne:${item.endMs}`),
+        makeStringField(10, `airborne:${item.targetMs}`),
         makeVarintField(11, 0),
         makeStringField(12, idStr),
         makeVarintField(13, AIRBORNE_DANMAKU_ATTR),

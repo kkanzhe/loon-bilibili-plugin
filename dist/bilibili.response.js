@@ -5,6 +5,91 @@
  */
 "use strict";
 (() => {
+  // src/sponsorblock/categories.ts
+  var DEFAULT_BSB_CATEGORIES = [
+    "sponsor",
+    "selfpromo",
+    "intro",
+    "outro",
+    "interaction",
+    "preview"
+  ];
+  var DEFAULT_CATEGORY_META = {
+    label: "跳过片段",
+    emoji: "🟢",
+    color: 65382
+    // 65382
+  };
+  var CATEGORY_META = {
+    sponsor: {
+      label: "赞助广告",
+      emoji: "🟢",
+      color: 65382
+      // 65382
+    },
+    selfpromo: {
+      label: "自我推广",
+      emoji: "🟡",
+      color: 16772608
+      // 16772608
+    },
+    intro: {
+      label: "片头",
+      emoji: "🩵",
+      color: 61695
+      // 61695
+    },
+    outro: {
+      label: "片尾",
+      emoji: "🔵",
+      color: 6333946
+      // 6333946
+    },
+    interaction: {
+      label: "三连提醒",
+      emoji: "🟣",
+      color: 16738047
+      // 16738047
+    },
+    preview: {
+      label: "预告回顾",
+      emoji: "🔷",
+      color: 3718648
+      // 3718648
+    },
+    filler: {
+      label: "填充闲聊",
+      emoji: "🟪",
+      color: 12616956
+      // 12616956
+    },
+    music_offtopic: {
+      label: "非音乐部分",
+      emoji: "🟠",
+      color: 16755200
+      // 16755200
+    },
+    exclusive_access: {
+      label: "专属合作",
+      emoji: "🟩",
+      color: 3462041
+      // 3462041
+    },
+    poi_highlight: {
+      label: "精彩看点",
+      emoji: "⭐",
+      color: 16766720
+      // 16766720
+    }
+  };
+  function getCategoryMeta(category) {
+    return CATEGORY_META[category] ?? DEFAULT_CATEGORY_META;
+  }
+  function getCategoryChapterLabel(category) {
+    const meta = getCategoryMeta(category);
+    return `${meta.emoji} ${meta.label}`;
+  }
+
   // src/loon/runtime.ts
   var DEFAULT_BSB_SERVER = "https://bsb.mugendaimewtype.com";
   var DEFAULT_CONFIG = {
@@ -15,8 +100,9 @@
     removeCommentAd: true,
     enableSponsorBlock: true,
     bsbServer: DEFAULT_BSB_SERVER,
-    bsbCategories: ["sponsor"],
+    bsbCategories: [...DEFAULT_BSB_CATEGORIES],
     bsbDanmakuHint: true,
+    bsbReturnJump: false,
     bsbNotify: true,
     logLevel: "warn"
   };
@@ -30,6 +116,7 @@
     "bsbServer",
     "bsbCategories",
     "bsbDanmakuHint",
+    "bsbReturnJump",
     "bsbNotify",
     "logLevel"
   ]);
@@ -188,6 +275,7 @@
       bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
       bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+      bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
       bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };
@@ -1960,7 +2048,7 @@
   ];
   var COMMERCIAL_APP_SCHEME_ANCHORED_PATTERN = /^(?:(?:tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao):\/\/|bilibili:\/\/(?:mall|cm|ad|goods|vip\/buy)(?:[/?#]|$))/i;
   var SINGLE_URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//i;
-  var URI_START_REGEX = /(?:^|[\s"'<>()[\]{}，。；：！？（）【】「」『』,;:!?])((?:https?|tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao|bilibili):\/\/)/gi;
+  var URI_SCHEME_REGEX = /(https?|tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao|bilibili):\/\//gi;
   var COMMERCIAL_BARE_TEXT_PATTERN = /(?:(?:^|[^a-z0-9.-])(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com)(?:$|[^a-z0-9.-])|(?:^|[^a-z0-9.-])b23\.tv\/cm(?:[/?#-]|$)|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
   var STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
     "ad_id",
@@ -2032,14 +2120,31 @@
     ch === 12304 || // 【
     ch === 12305;
   }
+  function isAsciiAlphaNum(ch) {
+    return ch >= 48 && ch <= 57 || // 0-9
+    ch >= 65 && ch <= 90 || // A-Z
+    ch >= 97 && ch <= 122;
+  }
+  function isAppSchemePrefixDisallowed(ch) {
+    return isAsciiAlphaNum(ch) || ch === 95 || ch === 46 || ch === 45;
+  }
   function extractUriSpans(text) {
     if (!text) return [];
     const spans = [];
-    URI_START_REGEX.lastIndex = 0;
+    URI_SCHEME_REGEX.lastIndex = 0;
     let match;
-    while ((match = URI_START_REGEX.exec(text)) !== null) {
-      const schemePrefix = match[1];
-      const start = match.index + match[0].length - schemePrefix.length;
+    while ((match = URI_SCHEME_REGEX.exec(text)) !== null) {
+      const scheme = match[1];
+      const schemePrefix = match[0];
+      const start = match.index;
+      const isHttp = /^https?$/i.test(scheme);
+      if (start > 0) {
+        const prevCh = text.charCodeAt(start - 1);
+        if (isHttp ? isAsciiAlphaNum(prevCh) : isAppSchemePrefixDisallowed(prevCh)) {
+          URI_SCHEME_REGEX.lastIndex = start + schemePrefix.length;
+          continue;
+        }
+      }
       let i = start + schemePrefix.length;
       let parenDepth = 0;
       let bracketDepth = 0;
@@ -2080,10 +2185,10 @@
           start,
           end,
           token,
-          isHttp: /^https?:\/\//i.test(schemePrefix)
+          isHttp
         });
       }
-      URI_START_REGEX.lastIndex = Math.max(end, start + schemePrefix.length);
+      URI_SCHEME_REGEX.lastIndex = Math.max(end, start + schemePrefix.length);
     }
     return spans;
   }
@@ -2335,7 +2440,7 @@
   }
   function buildSkipSegmentsUrl(serverRaw, bvid, categories) {
     const base = normalizeBsbServer(serverRaw);
-    const cats = categories.length > 0 ? categories : ["sponsor"];
+    const cats = categories.length > 0 ? categories : DEFAULT_BSB_CATEGORIES;
     return `${base}/api/skipSegments?videoID=${encodeURIComponent(bvid)}&categories=${encodeURIComponent(
       JSON.stringify(cats)
     )}`;
@@ -2386,15 +2491,28 @@
     const merged = [];
     for (const seg of valid) {
       const prev = merged[merged.length - 1];
-      if (prev && seg.start <= prev.end) {
+      if (!prev) {
+        merged.push({ ...seg });
+        continue;
+      }
+      if (seg.category === prev.category && seg.start <= prev.end) {
         if (seg.end > prev.end) {
           prev.end = seg.end;
         }
         if (seg.videoDuration !== void 0 && (prev.videoDuration === void 0 || seg.videoDuration > prev.videoDuration)) {
           prev.videoDuration = seg.videoDuration;
         }
-      } else {
+        continue;
+      }
+      if (seg.start >= prev.end) {
         merged.push({ ...seg });
+        continue;
+      }
+      const clippedStart = prev.end;
+      if (seg.end - clippedStart >= 1) {
+        merged.push({ ...seg, start: clippedStart });
+      } else if (seg.videoDuration !== void 0 && (prev.videoDuration === void 0 || seg.videoDuration > prev.videoDuration)) {
+        prev.videoDuration = seg.videoDuration;
       }
     }
     return merged;
@@ -2483,20 +2601,6 @@
   }
 
   // src/sponsorblock/injector.ts
-  var CATEGORY_LABELS = {
-    sponsor: "赞助片段",
-    selfpromo: "自我推广",
-    intro: "片头",
-    outro: "片尾",
-    interaction: "三连提醒",
-    preview: "预告回顾",
-    exclusive_access: "独家合作",
-    filler: "无关内容",
-    music_offtopic: "非音乐部分"
-  };
-  function getCategoryLabel(category) {
-    return CATEGORY_LABELS[category] ?? "跳过片段";
-  }
   function formatTimestamp(seconds) {
     const total = Math.max(0, Math.floor(seconds));
     const hrs = Math.floor(total / 3600);
@@ -2554,7 +2658,7 @@
       if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) {
         continue;
       }
-      let start = Math.max(0, seg.start);
+      const start = Math.max(0, seg.start);
       let end = seg.end;
       if (durationSec >= 1) {
         end = Math.min(durationSec, end);
@@ -2574,23 +2678,35 @@
         type: 2,
         from,
         to,
-        content: `空降助手 · ${getCategoryLabel(seg.category)}`,
-        cover: ""
+        content: getCategoryChapterLabel(seg.category),
+        cover: "",
+        category: seg.category
       });
     }
     rawPoints.sort((a, b) => a.from - b.from || a.to - b.to);
     const merged = [];
     for (const pt of rawPoints) {
       const prev = merged[merged.length - 1];
-      if (prev && pt.from <= prev.to) {
+      if (!prev) {
+        merged.push({ ...pt });
+        continue;
+      }
+      if (pt.category === prev.category && pt.from <= prev.to) {
         if (pt.to > prev.to) {
           prev.to = pt.to;
         }
-      } else {
+        continue;
+      }
+      if (pt.from >= prev.to) {
         merged.push({ ...pt });
+        continue;
+      }
+      const alignedFrom = prev.to;
+      if (pt.to > alignedFrom) {
+        merged.push({ ...pt, from: alignedFrom });
       }
     }
-    return merged;
+    return merged.map(({ category: _category, ...point }) => point);
   }
   function mergeVideoPoints(existingPoints, segments, videoDuration) {
     const resolvedDuration = resolveMaxVideoDuration(segments, videoDuration);
@@ -2715,6 +2831,9 @@
   var REMINDER_END_GUARD_MS = 3e3;
   var MAX_REMINDERS_PER_SEGMENT = 3;
   var AIRBORNE_DANMAKU_ATTR = 1048576;
+  var AIRBORNE_DANMAKU_FONTSIZE = 36;
+  var FORWARD_DANMAKU_ID_BASE = 900000000000000000n;
+  var RETURN_DANMAKU_ID_BASE = 910000000000000000n;
   function collectExistingDanmakuIds(replyFields) {
     const ids = /* @__PURE__ */ new Set();
     for (const f of replyFields) {
@@ -2736,10 +2855,11 @@
     }
     return ids;
   }
-  function injectDmSegMobile(payload, segments, segmentIndex, cid, nowSec = Math.floor(Date.now() / 1e3)) {
+  function injectDmSegMobile(payload, segments, segmentIndex, cid, nowSec = Math.floor(Date.now() / 1e3), options) {
     if (segments.length === 0) {
       return { payload, changed: false };
     }
+    const returnJump = options?.returnJump === true;
     const idx = segmentIndex >= 1 ? Math.floor(segmentIndex) : 1;
     const windowStartMs = (idx - 1) * SEGMENT_WINDOW_MS;
     const windowEndMs = idx * SEGMENT_WINDOW_MS;
@@ -2754,15 +2874,27 @@
           break;
         }
         if (progressMs >= windowStartMs && progressMs < windowEndMs) {
+          const id = FORWARD_DANMAKU_ID_BASE + BigInt(progressMs) * 1000n + BigInt(segIdx * 10 + k);
           planned.push({
-            segIndex: segIdx,
-            reminderIndex: k,
+            kind: "forward",
+            id,
             progressMs,
-            endMs,
+            targetMs: endMs,
             category: seg.category,
-            endSec: seg.end
+            targetSec: seg.end
           });
         }
+      }
+      if (returnJump && endMs >= windowStartMs && endMs < windowEndMs) {
+        const returnId = RETURN_DANMAKU_ID_BASE + BigInt(endMs) * 1000n + BigInt(segIdx);
+        planned.push({
+          kind: "return",
+          id: returnId,
+          progressMs: endMs,
+          targetMs: startMs,
+          category: seg.category,
+          targetSec: seg.start
+        });
       }
     }
     if (planned.length === 0) {
@@ -2778,27 +2910,26 @@
     }
     const appended = [];
     for (const item of planned) {
-      const id = 900000000000000000n + BigInt(item.progressMs) * 1000n + BigInt(item.segIndex * 10 + item.reminderIndex);
-      const idStr = id.toString();
+      const idStr = item.id.toString();
       if (existingIds.has(idStr)) {
         continue;
       }
       existingIds.add(idStr);
-      const label = getCategoryLabel(item.category);
-      const content = `⚡ 空降助手: 点击跳过${label} -> ${formatTimestamp(item.endSec)}`;
+      const meta = getCategoryMeta(item.category);
+      const content = item.kind === "forward" ? `【🪂空降 ▸ ${meta.emoji}${meta.label}】点此跳至 ${formatTimestamp(item.targetSec)} ⏩` : `【↩回看 ▸ ${meta.emoji}${meta.label}起点】点此回到 ${formatTimestamp(item.targetSec)}`;
       appended.push(
         makeMessageField(1, [
-          makeVarintField(1, id),
+          makeVarintField(1, item.id),
           makeVarintField(2, item.progressMs),
           makeVarintField(3, 1),
           // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
-          makeVarintField(4, 25),
-          makeVarintField(5, 16777215),
+          makeVarintField(4, AIRBORNE_DANMAKU_FONTSIZE),
+          makeVarintField(5, meta.color),
           makeStringField(6, "bsb00000"),
           makeStringField(7, content),
           makeVarintField(8, nowSec),
           makeVarintField(9, 10),
-          makeStringField(10, `airborne:${item.endMs}`),
+          makeStringField(10, `airborne:${item.targetMs}`),
           makeVarintField(11, 0),
           makeStringField(12, idStr),
           makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
@@ -3065,12 +3196,12 @@
     const first = segments[0];
     let content;
     if (segments.length === 1) {
-      content = `已标记${getCategoryLabel(first.category)} ${formatTimestamp(first.start)} → ${formatTimestamp(
+      content = `已标记 ${getCategoryChapterLabel(first.category)} ${formatTimestamp(first.start)}→${formatTimestamp(
         first.end
       )}，开启弹幕可点击空降或拖动进度条跳过`;
     } else {
-      const preview = segments.slice(0, 3).map((s) => `${getCategoryLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`).join("、");
-      const suffix = segments.length > 3 ? `等 ${segments.length} 处` : "";
+      const preview = segments.slice(0, 3).map((s) => `${getCategoryChapterLabel(s.category)} ${formatTimestamp(s.start)}→${formatTimestamp(s.end)}`).join(" · ");
+      const suffix = segments.length > 3 ? ` 等 ${segments.length} 处` : "";
       content = `已标记 ${preview}${suffix}，开启弹幕可点击空降或拖动进度条跳过`;
     }
     const sent = notify("B站空降助手", bvid, content);
@@ -3247,7 +3378,14 @@
     } else if (isLegacyView) {
       result = injectLegacyViewProgress(resPayload, segments);
     } else {
-      result = injectDmSegMobile(resPayload, segments, identity.segmentIndex, identity.cid);
+      result = injectDmSegMobile(
+        resPayload,
+        segments,
+        identity.segmentIndex,
+        identity.cid,
+        Math.floor(now / 1e3),
+        { returnJump: config.bsbReturnJump }
+      );
     }
     if (result.changed && config.bsbNotify) {
       maybeNotifySponsorBlockHit(identity.bvid, identity.cid, segments, now);

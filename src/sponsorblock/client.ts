@@ -7,6 +7,7 @@ import {
   type Logger,
   type PluginConfig,
 } from '../loon/runtime.js';
+import { DEFAULT_BSB_CATEGORIES } from './categories.js';
 
 export interface SkipSegment {
   start: number;
@@ -72,7 +73,7 @@ export function buildSkipSegmentsUrl(
   categories: readonly string[]
 ): string {
   const base = normalizeBsbServer(serverRaw);
-  const cats = categories.length > 0 ? categories : ['sponsor'];
+  const cats = categories.length > 0 ? categories : DEFAULT_BSB_CATEGORIES;
   return `${base}/api/skipSegments?videoID=${encodeURIComponent(bvid)}&categories=${encodeURIComponent(
     JSON.stringify(cats)
   )}`;
@@ -135,7 +136,12 @@ export function parseAndMergeSegments(rawBody: string, requestCid?: string): Ski
   const merged: SkipSegment[] = [];
   for (const seg of valid) {
     const prev = merged[merged.length - 1];
-    if (prev && seg.start <= prev.end) {
+    if (!prev) {
+      merged.push({ ...seg });
+      continue;
+    }
+
+    if (seg.category === prev.category && seg.start <= prev.end) {
       if (seg.end > prev.end) {
         prev.end = seg.end;
       }
@@ -145,8 +151,25 @@ export function parseAndMergeSegments(rawBody: string, requestCid?: string): Ski
       ) {
         prev.videoDuration = seg.videoDuration;
       }
-    } else {
+      continue;
+    }
+
+    if (seg.start >= prev.end) {
       merged.push({ ...seg });
+      continue;
+    }
+
+    // Different category with partial overlap: preserve previous segment's boundary and clip
+    // the later segment's start so neither category is swallowed and intervals remain ordered
+    // and strictly non-overlapping.
+    const clippedStart = prev.end;
+    if (seg.end - clippedStart >= 1) {
+      merged.push({ ...seg, start: clippedStart });
+    } else if (
+      seg.videoDuration !== undefined &&
+      (prev.videoDuration === undefined || seg.videoDuration > prev.videoDuration)
+    ) {
+      prev.videoDuration = seg.videoDuration;
     }
   }
   return merged;

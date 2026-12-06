@@ -5,6 +5,16 @@
  */
 "use strict";
 (() => {
+  // src/sponsorblock/categories.ts
+  var DEFAULT_BSB_CATEGORIES = [
+    "sponsor",
+    "selfpromo",
+    "intro",
+    "outro",
+    "interaction",
+    "preview"
+  ];
+
   // src/loon/runtime.ts
   var DEFAULT_BSB_SERVER = "https://bsb.mugendaimewtype.com";
   var DEFAULT_CONFIG = {
@@ -15,8 +25,9 @@
     removeCommentAd: true,
     enableSponsorBlock: true,
     bsbServer: DEFAULT_BSB_SERVER,
-    bsbCategories: ["sponsor"],
+    bsbCategories: [...DEFAULT_BSB_CATEGORIES],
     bsbDanmakuHint: true,
+    bsbReturnJump: false,
     bsbNotify: true,
     logLevel: "warn"
   };
@@ -30,6 +41,7 @@
     "bsbServer",
     "bsbCategories",
     "bsbDanmakuHint",
+    "bsbReturnJump",
     "bsbNotify",
     "logLevel"
   ]);
@@ -188,6 +200,7 @@
       bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
       bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+      bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
       bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };
@@ -1080,7 +1093,7 @@
   }
   function buildSkipSegmentsUrl(serverRaw, bvid, categories) {
     const base = normalizeBsbServer(serverRaw);
-    const cats = categories.length > 0 ? categories : ["sponsor"];
+    const cats = categories.length > 0 ? categories : DEFAULT_BSB_CATEGORIES;
     return `${base}/api/skipSegments?videoID=${encodeURIComponent(bvid)}&categories=${encodeURIComponent(
       JSON.stringify(cats)
     )}`;
@@ -1131,15 +1144,28 @@
     const merged = [];
     for (const seg of valid) {
       const prev = merged[merged.length - 1];
-      if (prev && seg.start <= prev.end) {
+      if (!prev) {
+        merged.push({ ...seg });
+        continue;
+      }
+      if (seg.category === prev.category && seg.start <= prev.end) {
         if (seg.end > prev.end) {
           prev.end = seg.end;
         }
         if (seg.videoDuration !== void 0 && (prev.videoDuration === void 0 || seg.videoDuration > prev.videoDuration)) {
           prev.videoDuration = seg.videoDuration;
         }
-      } else {
+        continue;
+      }
+      if (seg.start >= prev.end) {
         merged.push({ ...seg });
+        continue;
+      }
+      const clippedStart = prev.end;
+      if (seg.end - clippedStart >= 1) {
+        merged.push({ ...seg, start: clippedStart });
+      } else if (seg.videoDuration !== void 0 && (prev.videoDuration === void 0 || seg.videoDuration > prev.videoDuration)) {
+        prev.videoDuration = seg.videoDuration;
       }
     }
     return merged;

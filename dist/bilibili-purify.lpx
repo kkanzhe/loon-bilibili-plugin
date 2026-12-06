@@ -15,8 +15,9 @@ removePauseAd = switch, true, tag = 移除视频暂停与播放页广告, desc =
 removeCommentAd = switch, true, tag = 移除评论区上方与置顶广告, desc = 移除评论区上方横幅广告、商业置顶卡片与商业置顶评论
 enableSponsorBlock = switch, true, tag = 启用空降助手, desc = 接入空降助手服务，在进度条标记高能跳过片段
 bsbServer = input, "https://bsb.mugendaimewtype.com", tag = 空降助手服务地址, desc = BilibiliSponsorBlock 服务地址，默认社区公共节点
-bsbCategories = select, "sponsor", "sponsor,selfpromo", "sponsor,selfpromo,intro,outro,interaction,preview", tag = 空降助手跳过类别, desc = 需要跳过标记的片段类别（逗号分隔）
-bsbDanmakuHint = switch, true, tag = 空降助手弹幕提示与直达, desc = 在片段起始位置注入可点击直达的空降弹幕提示
+bsbCategories = select, "sponsor,selfpromo,intro,outro,interaction,preview", "sponsor,selfpromo", "sponsor", tag = 空降助手跳过类别, desc = 需要跳过标记的片段类别（逗号分隔）
+bsbDanmakuHint = switch, true, tag = 空降助手弹幕提示与直达, desc = 在片段起始位置注入大号高亮彩色可点击空降弹幕
+bsbReturnJump = switch, false, tag = 片段结束点手动回跳弹幕, desc = 片段结束点添加手动回看弹幕（默认关闭；防误跳手动回看，非自动跳过）
 bsbNotify = switch, true, tag = 空降命中系统通知, desc = 检测到空降片段时发送系统通知提示（同一视频 2 分钟内仅提示一次）
 logLevel = select, "warn", "info", "debug", "error", "off", tag = 日志等级, desc = 调试日志输出级别
 
@@ -39,7 +40,7 @@ http-response ^https:\/\/(?:grpc\.(?:biliapi\.net|bilibili\.com)|app\.(?:bilibil
 http-response ^https:\/\/(?:grpc\.(?:biliapi\.net|bilibili\.com)|app\.(?:bilibili\.com|biliapi\.net|biliapi\.com))\/bilibili\.app\.(?:show\.(?:popular\.)?v1\.Popular\/Index|dynamic\.v2\.Dynamic\/(?:DynAll|DynVideo))(?:\?.*)?$ script-path=bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Feed, argument={removeFeedAd,logLevel}
 http-response ^https:\/\/(?:grpc\.(?:biliapi\.net|bilibili\.com)|app\.(?:bilibili\.com|biliapi\.net|biliapi\.com))\/bilibili\.(?:app\.(?:viewunite\.v1\.View\/(?:PlayPause|ViewEndPage|View|AIRelateAsync|RelatesFeed)|view\.v1\.View\/(?:TFInfo|View|RelatesFeed)|playerunite\.v1\.Player\/PlayViewUnite)|community\.service\.dm\.v1\.DM\/DmView)(?:\?.*)?$ script-path=bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Player, argument={removePauseAd,logLevel}
 http-response ^https:\/\/(?:grpc\.(?:biliapi\.net|bilibili\.com)|app\.(?:bilibili\.com|biliapi\.net|biliapi\.com))\/bilibili\.main\.community\.reply\.v1\.Reply\/MainList(?:\?.*)?$ script-path=bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-Comment, argument={removeCommentAd,logLevel}
-http-response ^https:\/\/(?:grpc\.(?:biliapi\.net|bilibili\.com)|app\.(?:bilibili\.com|biliapi\.net|biliapi\.com))\/bilibili\.(?:app\.(?:viewunite|view)\.v1\.View\/ViewProgress|community\.service\.dm\.v1\.DM\/DmSegMobile)(?:\?.*)?$ script-path=bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-SponsorBlock, argument={enableSponsorBlock,bsbServer,bsbCategories,bsbDanmakuHint,bsbNotify,logLevel}
+http-response ^https:\/\/(?:grpc\.(?:biliapi\.net|bilibili\.com)|app\.(?:bilibili\.com|biliapi\.net|biliapi\.com))\/bilibili\.(?:app\.(?:viewunite|view)\.v1\.View\/ViewProgress|community\.service\.dm\.v1\.DM\/DmSegMobile)(?:\?.*)?$ script-path=bilibili.response.js, requires-body=true, binary-body-mode=true, timeout=10, tag=Bilibili-gRPC-SponsorBlock, argument={enableSponsorBlock,bsbServer,bsbCategories,bsbDanmakuHint,bsbReturnJump,bsbNotify,logLevel}
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/account\/(?:mode\/status|teenagers\/status)(?:\?.*)?$ script-path=bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Teenager, argument={removeTeenagerPopup,logLevel}
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/splash\/(?:list|show|brand\/list|event\/list2)(?:\?.*)?$ script-path=bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Splash, argument={removeSplashAd,logLevel}
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/feed\/index(?:\/story)?(?:\?.*)?$ script-path=bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Feed, argument={removeFeedAd,logLevel}

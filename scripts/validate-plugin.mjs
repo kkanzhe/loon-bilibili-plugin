@@ -16,6 +16,7 @@ const REQUIRED_ARGUMENTS = [
   'bsbServer',
   'bsbCategories',
   'bsbDanmakuHint',
+  'bsbReturnJump',
   'bsbNotify',
   'logLevel',
 ];

@@ -258,8 +258,8 @@ const COMMERCIAL_APP_SCHEME_ANCHORED_PATTERN =
 
 const SINGLE_URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-const URI_START_REGEX =
-  /(?:^|[\s"'<>()[\]{}，。；：！？（）【】「」『』,;:!?])((?:https?|tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao|bilibili):\/\/)/gi;
+const URI_SCHEME_REGEX =
+  /(https?|tbopen|openapp\.jdmobile|pinduoduo|vipshop|suning|tmall|taobao|bilibili):\/\//gi;
 
 const COMMERCIAL_BARE_TEXT_PATTERN =
   /(?:(?:^|[^a-z0-9.-])(?:mall\.bilibili\.com|cm\.bilibili\.com|ad\.bilibili\.com|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|3\.cn|tb\.cn|pinduoduo\.com|yangkeduo\.com|vip\.com|suning\.com)(?:$|[^a-z0-9.-])|(?:^|[^a-z0-9.-])b23\.tv\/cm(?:[/?#-]|$)|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
@@ -362,21 +362,42 @@ function isUriStopChar(ch: number): boolean {
   );
 }
 
+function isAsciiAlphaNum(ch: number): boolean {
+  return (
+    (ch >= 48 && ch <= 57) || // 0-9
+    (ch >= 65 && ch <= 90) || // A-Z
+    (ch >= 97 && ch <= 122)   // a-z
+  );
+}
+
+function isAppSchemePrefixDisallowed(ch: number): boolean {
+  return isAsciiAlphaNum(ch) || ch === 95 || ch === 46 || ch === 45; // _ . -
+}
+
 /**
  * Single-pass left-to-right balanced-delimiter URI lexer (pure JS, no `URL`/`URLSearchParams`).
  * Recognizes complete HTTP(S) and app-scheme URI tokens with balanced `()`, `[]`, `{}` so
- * parenthesized examples inside a doc URL's query/path (e.g. `?example=(tbopen://item)`) stay
- * part of the outer HTTP(S) token, while standalone `(tbopen://item)` or `(https://jd.com/item)`
- * in prose has its outer unmatched `)` excluded cleanly.
+ * parenthesized or query-embedded examples inside an outer doc URL (e.g. `?example=(tbopen://item)`
+ * or `?url=https://jd.com/item`) stay part of the outer HTTP(S) token, while standalone
+ * `URL=https://jd.com/item`, `点击https://jd.com/item`, or `(tbopen://item)` in prose are caught.
  */
 function extractUriSpans(text: string): UriSpan[] {
   if (!text) return [];
   const spans: UriSpan[] = [];
-  URI_START_REGEX.lastIndex = 0;
+  URI_SCHEME_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = URI_START_REGEX.exec(text)) !== null) {
-    const schemePrefix = match[1]!;
-    const start = match.index + match[0].length - schemePrefix.length;
+  while ((match = URI_SCHEME_REGEX.exec(text)) !== null) {
+    const scheme = match[1]!;
+    const schemePrefix = match[0];
+    const start = match.index;
+    const isHttp = /^https?$/i.test(scheme);
+    if (start > 0) {
+      const prevCh = text.charCodeAt(start - 1);
+      if (isHttp ? isAsciiAlphaNum(prevCh) : isAppSchemePrefixDisallowed(prevCh)) {
+        URI_SCHEME_REGEX.lastIndex = start + schemePrefix.length;
+        continue;
+      }
+    }
     let i = start + schemePrefix.length;
     let parenDepth = 0;
     let bracketDepth = 0;
@@ -420,11 +441,11 @@ function extractUriSpans(text: string): UriSpan[] {
         start,
         end,
         token,
-        isHttp: /^https?:\/\//i.test(schemePrefix),
+        isHttp,
       });
     }
 
-    URI_START_REGEX.lastIndex = Math.max(end, start + schemePrefix.length);
+    URI_SCHEME_REGEX.lastIndex = Math.max(end, start + schemePrefix.length);
   }
   return spans;
 }
