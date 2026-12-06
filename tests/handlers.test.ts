@@ -1,0 +1,533 @@
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_BSB_SERVER, parseArguments } from '../src/loon/runtime.js';
+import {
+  decodeFields,
+  encodeFields,
+  getFirstBytes,
+  getFirstString,
+  getFirstVarint,
+  hasField,
+  makeBytesField,
+  makeMessageField,
+  makeStringField,
+  makeVarintField,
+  WIRE_TYPE_VARINT,
+} from '../src/proto/wire.js';
+import { handleReplyJson, handleReplyMainListGrpc } from '../src/handlers/comment.js';
+import {
+  handleDynamicGrpc,
+  handleFeedIndexJson,
+  handleFeedStoryJson,
+  handlePopularGrpc,
+} from '../src/handlers/feed.js';
+import {
+  handleDmViewGrpc,
+  handleLegacyRelatesFeedGrpc,
+  handleLegacyViewGrpc,
+  handlePlayViewUniteGrpc,
+  handleViewUniteAIRelateAsyncGrpc,
+  handleViewUniteRelatesFeedGrpc,
+  handleViewUniteViewGrpc,
+} from '../src/handlers/player.js';
+import { handleSplashJson } from '../src/handlers/splash.js';
+import { buildTeenagerModeStatusPayload, handleTeenagerJson } from '../src/handlers/teenager.js';
+import {
+  buildSkipSegmentsUrl,
+  normalizeBsbServer,
+  parseAndMergeSegments,
+} from '../src/sponsorblock/client.js';
+import {
+  injectDmSegMobile,
+  injectLegacyViewProgress,
+  injectViewUniteViewProgress,
+} from '../src/sponsorblock/injector.js';
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+describe('Runtime argument parsing & SponsorBlock URL normalization', () => {
+  it('parses Loon 3.5.1 object, brace string with commas, classic query string, and undefined', () => {
+    const defaults = parseArguments(undefined);
+    expect(defaults.removeSplashAd).toBe(true);
+    expect(defaults.bsbServer).toBe(DEFAULT_BSB_SERVER);
+    expect(defaults.bsbCategories).toEqual(['sponsor']);
+
+    const fromObj = parseArguments({
+      removeSplashAd: false,
+      enableSponsorBlock: 'true',
+      bsbCategories: 'sponsor,selfpromo',
+      logLevel: 'debug',
+    });
+    expect(fromObj.removeSplashAd).toBe(false);
+    expect(fromObj.enableSponsorBlock).toBe(true);
+    expect(fromObj.bsbCategories).toEqual(['sponsor', 'selfpromo']);
+    expect(fromObj.logLevel).toBe('debug');
+
+    const fromBrace = parseArguments(
+      '{removeSplashAd:false,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,intro,bsbDanmakuHint:true,logLevel:info}'
+    );
+    expect(fromBrace.removeSplashAd).toBe(false);
+    expect(fromBrace.bsbServer).toBe('https://bsb.mugendaimewtype.com/');
+    expect(fromBrace.bsbCategories).toEqual(['sponsor', 'selfpromo', 'intro']);
+    expect(fromBrace.bsbDanmakuHint).toBe(true);
+    expect(fromBrace.logLevel).toBe('info');
+
+    const fromClassic = parseArguments(
+      '[removeFeedAd=0&removeCommentAd=1&bsbCategories=sponsor,outro&logLevel=error]'
+    );
+    expect(fromClassic.removeFeedAd).toBe(false);
+    expect(fromClassic.removeCommentAd).toBe(true);
+    expect(fromClassic.bsbCategories).toEqual(['sponsor', 'outro']);
+    expect(fromClassic.logLevel).toBe('error');
+
+    const fromTemplate = parseArguments('{removeSplashAd:${removeSplashAd},bsbServer:${bsbServer}}');
+    expect(fromTemplate.removeSplashAd).toBe(true);
+    expect(fromTemplate.bsbServer).toBe(DEFAULT_BSB_SERVER);
+  });
+
+  it('normalizes bsbServer trailing slashes, bare hosts, and invalid schemes safely', () => {
+    expect(normalizeBsbServer('https://bsb.mugendaimewtype.com/')).toBe('https://bsb.mugendaimewtype.com');
+    expect(normalizeBsbServer('https://bsb.mugendaimewtype.com///')).toBe('https://bsb.mugendaimewtype.com');
+    expect(normalizeBsbServer('bsb.mugendaimewtype.com/')).toBe('https://bsb.mugendaimewtype.com');
+    expect(normalizeBsbServer('javascript:alert(1)')).toBe('https://bsb.mugendaimewtype.com');
+    expect(normalizeBsbServer('ftp://example.com')).toBe('https://bsb.mugendaimewtype.com');
+    expect(normalizeBsbServer('')).toBe('https://bsb.mugendaimewtype.com');
+
+    const url = buildSkipSegmentsUrl('https://bsb.mugendaimewtype.com/', 'BV1Yo3sz6EbG', ['sponsor']);
+    expect(url).toBe(
+      'https://bsb.mugendaimewtype.com/api/skipSegments?videoID=BV1Yo3sz6EbG&categories=%5B%22sponsor%22%5D'
+    );
+    expect(url).not.toContain('//api/skipSegments');
+  });
+});
+
+describe('Teenager popup & Splash handlers', () => {
+  it('builds exact 19-byte ModeStatusReply payload', () => {
+    const payload = buildTeenagerModeStatusPayload();
+    expect(payload.length).toBe(19);
+    expect(toHex(payload)).toBe('0a11080212097465656e616765727320002a00');
+  });
+
+  it('clears teenager popup in JSON mode/status and teenagers/status', () => {
+    const modeJson: Record<string, unknown> = {
+      code: 0,
+      data: [
+        { id: 2, mode: 'teenagers', status: 1, is_forced: 1, must_teen: 1, popup: { title: 'x' }, policy: { interval: 10, use_local_time: true } },
+        { id: 1, mode: 'lessons', status: 0 },
+      ],
+    };
+    expect(handleTeenagerJson('https://app.bilibili.com/x/v2/account/mode/status', modeJson)).toBe(true);
+    const items = modeJson.data as Array<Record<string, unknown>>;
+    expect(items[0]?.status).toBe(0);
+    expect(items[0]?.is_forced).toBe(0);
+    expect(items[0]?.must_teen).toBe(0);
+    expect(items[0]?.policy).toEqual({ interval: 0, use_local_time: false });
+    expect(items[0]?.popup).toBeUndefined();
+
+    const teenJson: Record<string, unknown> = {
+      code: 0,
+      data: { teenagers_status: 1, is_forced: 1, must_teen: 1, show_popup: true, popup: { msg: 'hi' } },
+    };
+    expect(handleTeenagerJson('https://api.bilibili.com/x/v2/account/teenagers/status', teenJson)).toBe(true);
+    expect(teenJson.data).toEqual({
+      teenagers_status: 0,
+      is_forced: 0,
+      must_teen: 0,
+      show_popup: false,
+      popup: null,
+    });
+  });
+
+  it('clears splash JSON payloads and sets 1-year intervals', () => {
+    const splash: Record<string, unknown> = {
+      code: 0,
+      data: {
+        max_time: 5,
+        min_interval: 60,
+        pull_interval: 120,
+        show: [{ id: 1 }],
+        list: [{ id: 2 }],
+        event_list: [{ id: 3 }],
+        keep_ids: [1, 2],
+      },
+    };
+    expect(handleSplashJson(splash)).toBe(true);
+    expect(splash.data).toEqual({
+      max_time: 0,
+      min_interval: 31536000,
+      pull_interval: 31536000,
+      show: [],
+      list: [],
+      event_list: [],
+      keep_ids: [],
+    });
+  });
+});
+
+describe('Feed ad handlers (JSON & gRPC)', () => {
+  it('filters feed/index ads while keeping normal av and bangumi cards', () => {
+    const feed: Record<string, unknown> = {
+      code: 0,
+      data: {
+        items: [
+          { title: 'Normal Video', card_goto: 'av', goto: 'av', card_type: 'small_cover_v2' },
+          { title: 'Ad Info', card_goto: 'av', ad_info: { creative_id: 1 } },
+          { title: 'Banner', card_goto: 'banner', banner_item: [{}] },
+          { title: 'CM Stock', card_goto: 'cm_v2', cm_stock: {} },
+          { title: 'Bangumi', card_goto: 'bangumi', goto: 'pgc', card_type: 'small_cover_v2' },
+          { title: 'VIP Promo', card_goto: 'vip_renew', goto: 'vip' },
+        ],
+      },
+    };
+    expect(handleFeedIndexJson(feed)).toBe(true);
+    const kept = ((feed.data as Record<string, unknown>).items as Array<Record<string, unknown>>).map(
+      (i) => i.title
+    );
+    expect(kept).toEqual(['Normal Video', 'Bangumi']);
+  });
+
+  it('filters story ads and strips commercial overlays on kept story items', () => {
+    const story: Record<string, unknown> = {
+      code: 0,
+      data: {
+        items: [
+          {
+            title: 'Keep Story',
+            card_goto: 'vertical_av',
+            story_cart_icon: { icon: 'x' },
+            free_flow_toast: { text: 'y' },
+            game_info: { id: 1 },
+            course_info: { id: 2 },
+          },
+          { title: 'Ad Story 1', card_goto: 'vertical_ad_av' },
+          { title: 'Ad Story 2', card_goto: 'vertical_av', ad_info: { id: 9 } },
+        ],
+      },
+    };
+    expect(handleFeedStoryJson(story)).toBe(true);
+    const items = (story.data as Record<string, unknown>).items as Array<Record<string, unknown>>;
+    expect(items).toHaveLength(1);
+    expect(items[0]?.title).toBe('Keep Story');
+    expect(items[0]?.story_cart_icon).toBeUndefined();
+    expect(items[0]?.free_flow_toast).toBeUndefined();
+    expect(items[0]?.game_info).toBeUndefined();
+    expect(items[0]?.course_info).toBeUndefined();
+  });
+
+  it('filters Popular/Index and Dynamic gRPC ads while keeping normal cards', () => {
+    const normalCard = makeMessageField(1, [
+      makeMessageField(1, [makeMessageField(1, [makeStringField(2, 'Normal Popular')])]),
+    ]);
+    const adField11Card = makeMessageField(1, [makeMessageField(11, [makeStringField(1, 'Ad V5')])]);
+    const adBaseInfoCard = makeMessageField(1, [
+      makeMessageField(1, [
+        makeMessageField(1, [makeStringField(2, 'Ad Base'), makeBytesField(12, new Uint8Array([1, 2]))]),
+      ]),
+    ]);
+
+    const popPayload = encodeFields([normalCard, adField11Card, adBaseInfoCard]);
+    const popRes = handlePopularGrpc(popPayload);
+    expect(popRes.changed).toBe(true);
+    expect(decodeFields(popRes.payload)).toHaveLength(1);
+
+    const normalDyn = makeMessageField(1, [makeVarintField(1, 8)]); // AV
+    const adDyn = makeMessageField(1, [makeVarintField(1, 15)]); // AD
+    const dynPayload = encodeFields([makeMessageField(1, [normalDyn, adDyn])]);
+    const dynRes = handleDynamicGrpc(dynPayload);
+    expect(dynRes.changed).toBe(true);
+    const dynList = decodeFields(getFirstBytes(decodeFields(dynRes.payload), 1)!);
+    expect(dynList).toHaveLength(1);
+    expect(getFirstVarint(decodeFields(dynList[0]!.bytes!), 1)).toBe(8n);
+  });
+});
+
+describe('Player & Comment ad handlers', () => {
+  it('cleans viewunite View, AIRelateAsync, RelatesFeed, legacy View/RelatesFeed, PlayViewUnite, and DmView', () => {
+    const goodCard = makeMessageField(1, [makeVarintField(1, 1)]); // AV
+    const gameCard = makeMessageField(1, [makeVarintField(1, 4)]); // GAME
+    const cmStockCard = makeMessageField(1, [makeVarintField(1, 1), makeBytesField(11, new Uint8Array([9]))]);
+    const uniqueIdCard = makeMessageField(1, [
+      makeVarintField(1, 1),
+      makeMessageField(12, [makeStringField(6, 'ad-uid')]),
+    ]);
+
+    const relatedModule = makeMessageField(2, [
+      makeVarintField(1, 28),
+      makeMessageField(22, [goodCard, gameCard, cmStockCard, uniqueIdCard]),
+    ]);
+    const activityModule = makeMessageField(2, [makeVarintField(1, 18)]);
+    const payBarModule = makeMessageField(2, [makeVarintField(1, 29)]);
+
+    const viewUnitePayload = encodeFields([
+      makeMessageField(3, [makeVarintField(1, 1), makeBytesField(7, new Uint8Array([1]))]),
+      makeMessageField(5, [
+        makeMessageField(1, [
+          makeMessageField(2, [relatedModule, activityModule, payBarModule]),
+        ]),
+      ]),
+      makeBytesField(7, new Uint8Array([0xaa])), // cm
+    ]);
+
+    const res = handleViewUniteViewGrpc(viewUnitePayload);
+    expect(res.changed).toBe(true);
+    const root = decodeFields(res.payload);
+    expect(hasField(root, 7)).toBe(false);
+    const reqUser = decodeFields(getFirstBytes(root, 3)!);
+    expect(hasField(reqUser, 7)).toBe(false);
+    const intro = decodeFields(
+      getFirstBytes(decodeFields(getFirstBytes(decodeFields(getFirstBytes(root, 5)!), 1)!), 2)!
+    );
+    expect(intro).toHaveLength(1);
+    const relates = decodeFields(getFirstBytes(decodeFields(intro[0]!.bytes!), 22)!);
+    expect(relates).toHaveLength(1);
+
+    // AIRelateAsync
+    const aiPayload = encodeFields([
+      makeBytesField(1, new Uint8Array([1])), // cm
+      makeMessageField(2, [makeVarintField(1, 1)]), // good RelateCard
+      makeMessageField(2, [makeVarintField(1, 5)]), // CM_TYPE RelateCard
+    ]);
+    const aiRes = handleViewUniteAIRelateAsyncGrpc(aiPayload);
+    expect(aiRes.changed).toBe(true);
+    const aiFields = decodeFields(aiRes.payload);
+    expect(hasField(aiFields, 1)).toBe(false);
+    expect(aiFields.filter((f) => f.fieldNumber === 2)).toHaveLength(1);
+
+    // RelatesFeed
+    const rfRes = handleViewUniteRelatesFeedGrpc(encodeFields([goodCard, gameCard]));
+    expect(rfRes.changed).toBe(true);
+    expect(decodeFields(rfRes.payload)).toHaveLength(1);
+
+    // Legacy view.v1 View + RelatesFeed
+    const legacyGood = makeMessageField(10, [makeStringField(1, 'Good')]);
+    const legacyAd = makeMessageField(10, [makeStringField(1, 'Ad'), makeBytesField(28, new Uint8Array([1]))]);
+    const legacyRes = handleLegacyViewGrpc(
+      encodeFields([
+        legacyGood,
+        legacyAd,
+        makeBytesField(23, new Uint8Array([1])),
+        makeBytesField(30, new Uint8Array([1])),
+        makeBytesField(31, new Uint8Array([1])),
+        makeBytesField(41, new Uint8Array([1])),
+        makeBytesField(50, new Uint8Array([1])),
+      ])
+    );
+    expect(legacyRes.changed).toBe(true);
+    const legacyFields = decodeFields(legacyRes.payload);
+    expect(legacyFields).toHaveLength(1);
+    expect(legacyFields[0]?.fieldNumber).toBe(10);
+
+    const legacyFeedRes = handleLegacyRelatesFeedGrpc(
+      encodeFields([
+        makeMessageField(1, [makeStringField(1, 'Good')]),
+        makeMessageField(1, [makeBytesField(28, new Uint8Array([2]))]),
+      ])
+    );
+    expect(legacyFeedRes.changed).toBe(true);
+    expect(decodeFields(legacyFeedRes.payload)).toHaveLength(1);
+
+    // PlayViewUnite
+    const pvuRes = handlePlayViewUniteGrpc(
+      encodeFields([makeMessageField(9, [makeVarintField(1, 1), makeBytesField(2, new Uint8Array([5]))])])
+    );
+    expect(pvuRes.changed).toBe(true);
+    expect(hasField(decodeFields(getFirstBytes(decodeFields(pvuRes.payload), 9)!), 2)).toBe(false);
+
+    // DmView
+    const dmRes = handleDmViewGrpc(
+      encodeFields([
+        makeBytesField(18, new Uint8Array([1])),
+        makeMessageField(22, [makeBytesField(1, new Uint8Array([2])), makeVarintField(2, 99)]),
+        makeBytesField(25, new Uint8Array([3])),
+      ])
+    );
+    expect(dmRes.changed).toBe(true);
+    const dmFields = decodeFields(dmRes.payload);
+    expect(hasField(dmFields, 18)).toBe(false);
+    expect(hasField(dmFields, 25)).toBe(false);
+    const cmdFields = decodeFields(getFirstBytes(dmFields, 22)!);
+    expect(hasField(cmdFields, 1)).toBe(false);
+    expect(getFirstVarint(cmdFields, 2)).toBe(99n);
+  });
+
+  it('cleans Reply/MainList gRPC and JSON comment ads while preserving genuine UP-pinned comments', () => {
+    const cmCard = makeMessageField(28, [makeVarintField(1, 3)]); // CM
+    const opCard = makeMessageField(28, [makeVarintField(1, 5)]); // OPERATION
+    const voteCard = makeMessageField(28, [makeVarintField(1, 6)]); // VOTE (keep!)
+
+    const genuineReply = makeMessageField(14, [
+      makeMessageField(12, [makeStringField(1, '感谢大家三连支持！参考资料见置顶文档')]),
+    ]);
+    const adUrlReply = makeMessageField(14, [
+      makeMessageField(12, [makeStringField(1, '好物推荐 https://b23.tv/cm-xyz 限时优惠')]),
+    ]);
+    const appInstallReply = makeMessageField(14, [
+      makeMessageField(12, [
+        makeStringField(1, '点击体验'),
+        makeMessageField(5, [
+          makeStringField(1, 'https://example.com/dl'),
+          makeMessageField(2, [makeStringField(6, 'com.example.shopapp')]),
+        ]),
+      ]),
+    ]);
+
+    const mainListPayload = encodeFields([
+      makeBytesField(11, new Uint8Array([1])), // cm
+      makeBytesField(27, new Uint8Array([2])), // mixed_cards
+      cmCard,
+      opCard,
+      voteCard,
+      genuineReply,
+      adUrlReply,
+      appInstallReply,
+    ]);
+
+    const res = handleReplyMainListGrpc(mainListPayload);
+    expect(res.changed).toBe(true);
+    const out = decodeFields(res.payload);
+    expect(hasField(out, 11)).toBe(false);
+    expect(hasField(out, 27)).toBe(false);
+    const remainingTopCards = out.filter((f) => f.fieldNumber === 28);
+    expect(remainingTopCards).toHaveLength(1);
+    expect(getFirstVarint(decodeFields(remainingTopCards[0]!.bytes!), 1)).toBe(6n);
+    const remainingTopReplies = out.filter((f) => f.fieldNumber === 14);
+    expect(remainingTopReplies).toHaveLength(1);
+    const keptContent = decodeFields(getFirstBytes(decodeFields(remainingTopReplies[0]!.bytes!), 12)!);
+    expect(getFirstString(keptContent, 1)).toContain('感谢大家三连支持');
+
+    // JSON
+    const replyJson: Record<string, unknown> = {
+      code: 0,
+      data: {
+        cm: { source: {} },
+        cm_info: { ads: {} },
+        subject_top_cards: [{ type: 3 }, { type: 6, title: 'Vote' }],
+        notice: { link: 'https://mall.bilibili.com/promo' },
+        top_replies: [
+          { content: { message: 'UP 主补充说明' } },
+          { content: { message: '领券 https://u.jd.com/abc' } },
+        ],
+        top: {
+          upper: {
+            content: {
+              message: '点这里',
+              jump_url: { 'https://example.com': { app_package_name: 'com.ad.pkg' } },
+            },
+          },
+        },
+      },
+    };
+    expect(handleReplyJson(replyJson)).toBe(true);
+    const d = replyJson.data as Record<string, unknown>;
+    expect(d.cm).toBeUndefined();
+    expect(d.cm_info).toBeUndefined();
+    expect(d.notice).toBeUndefined();
+    expect(d.subject_top_cards).toEqual([{ type: 6, title: 'Vote' }]);
+    expect(d.top_replies).toEqual([{ content: { message: 'UP 主补充说明' } }]);
+    expect((d.top as Record<string, unknown>).upper).toBeNull();
+  });
+});
+
+describe('SponsorBlock parsing & protobuf injectors', () => {
+  it('filters actionType, cid mismatch, short segments, and merges overlapping segments', () => {
+    const raw = JSON.stringify([
+      { actionType: 'skip', category: 'sponsor', segment: [10, 30], cid: '100' },
+      { actionType: 'skip', category: 'sponsor', segment: [25, 45], cid: '100' },
+      { actionType: 'mute', category: 'sponsor', segment: [50, 60], cid: '100' },
+      { actionType: 'skip', category: 'sponsor', segment: [70, 70.5], cid: '100' },
+      { actionType: 'skip', category: 'sponsor', segment: [80, 100], cid: '999' },
+      { actionType: 'skip', category: 'selfpromo', segment: [120, 150], cid: '0' },
+    ]);
+    const segments = parseAndMergeSegments(raw, '100');
+    expect(segments).toEqual([
+      { start: 10, end: 45, category: 'sponsor', uuid: undefined },
+      { start: 120, end: 150, category: 'selfpromo', uuid: undefined },
+    ]);
+  });
+
+  it('injects VideoPoint with VARINT wireType=0 for type/from/to and splices existing UP chapters', () => {
+    const existingPoint = makeMessageField(1, [
+      makeVarintField(1, 2),
+      makeVarintField(2, 0),
+      makeVarintField(3, 200),
+      makeStringField(4, '正文'),
+      makeStringField(5, ''),
+    ]);
+    const viewProgressReply = encodeFields([
+      makeMessageField(1, [makeMessageField(2, [existingPoint])]),
+      makeBytesField(4, new Uint8Array([9, 9])), // dm to remove
+    ]);
+
+    const res = injectViewUniteViewProgress(viewProgressReply, [
+      { start: 50.2, end: 80.7, category: 'sponsor' },
+    ]);
+    expect(res.changed).toBe(true);
+    const root = decodeFields(res.payload);
+    expect(hasField(root, 4)).toBe(false);
+
+    const videoGuide = decodeFields(getFirstBytes(root, 1)!);
+    const videoPoint = decodeFields(getFirstBytes(videoGuide, 2)!);
+    expect(getFirstVarint(videoPoint, 3)).toBe(1n); // point_permanent = true
+
+    const pointMsgs = videoPoint.filter((f) => f.fieldNumber === 1);
+    expect(pointMsgs).toHaveLength(3); // [0..50], [50..81], [81..200]
+
+    for (const pm of pointMsgs) {
+      const pf = decodeFields(pm.bytes!);
+      expect(pf.find((f) => f.fieldNumber === 1)?.wireType).toBe(WIRE_TYPE_VARINT);
+      expect(pf.find((f) => f.fieldNumber === 2)?.wireType).toBe(WIRE_TYPE_VARINT);
+      expect(pf.find((f) => f.fieldNumber === 3)?.wireType).toBe(WIRE_TYPE_VARINT);
+    }
+
+    const sbPt = decodeFields(pointMsgs[1]!.bytes!);
+    expect(getFirstVarint(sbPt, 2)).toBe(50n);
+    expect(getFirstVarint(sbPt, 3)).toBe(81n);
+    expect(getFirstString(sbPt, 4)).toContain('赞助片段');
+
+    // Legacy view.v1.ViewProgressReply
+    const legacyReply = encodeFields([makeBytesField(1, new Uint8Array([1, 2]))]);
+    const legacyRes = injectLegacyViewProgress(legacyReply, [{ start: 10, end: 25, category: 'intro' }]);
+    const legacyRoot = decodeFields(legacyRes.payload);
+    expect(hasField(legacyRoot, 1)).toBe(false);
+    expect(getFirstVarint(legacyRoot, 6)).toBe(1n);
+    expect(legacyRoot.filter((f) => f.fieldNumber === 4)).toHaveLength(1);
+  });
+
+  it('injects DmSegMobile danmaku strictly within the 6-minute segment window', () => {
+    const segments = [
+      { start: 30, end: 60, category: 'sponsor' },
+      { start: 400, end: 430, category: 'selfpromo' },
+    ];
+    const baseReply = encodeFields([makeMessageField(1, [makeStringField(7, '原有弹幕')])]);
+
+    const seg1 = injectDmSegMobile(baseReply, segments, 1, '123456', 1700000000);
+    expect(seg1.changed).toBe(true);
+    const elems1 = decodeFields(seg1.payload).filter((f) => f.fieldNumber === 1);
+    expect(elems1).toHaveLength(2);
+    const injected1 = decodeFields(elems1[1]!.bytes!);
+    expect(getFirstVarint(injected1, 2)).toBe(30000n);
+    expect(getFirstVarint(injected1, 3)).toBe(5n);
+    expect(getFirstVarint(injected1, 4)).toBe(25n);
+    expect(getFirstVarint(injected1, 5)).toBe(16777215n);
+    expect(getFirstVarint(injected1, 9)).toBe(11n);
+    expect(getFirstString(injected1, 10)).toBe('airborne:60000');
+    expect(getFirstVarint(injected1, 13)).toBe(1310724n);
+    expect(getFirstVarint(injected1, 25)).toBe(1n);
+    expect(getFirstVarint(injected1, 26)).toBe(123456n);
+    expect(getFirstVarint(injected1, 27)).toBe(1n);
+
+    const seg2 = injectDmSegMobile(baseReply, segments, 2, '123456', 1700000000);
+    expect(seg2.changed).toBe(true);
+    const elems2 = decodeFields(seg2.payload).filter((f) => f.fieldNumber === 1);
+    expect(elems2).toHaveLength(2);
+    const injected2 = decodeFields(elems2[1]!.bytes!);
+    expect(getFirstVarint(injected2, 2)).toBe(400000n);
+    expect(getFirstString(injected2, 10)).toBe('airborne:430000');
+
+    const seg3 = injectDmSegMobile(baseReply, segments, 3, '123456', 1700000000);
+    expect(seg3.changed).toBe(false);
+  });
+});

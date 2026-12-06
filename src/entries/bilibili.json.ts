@@ -1,0 +1,78 @@
+import { createLogger, parseArguments, safeDone } from '../loon/runtime.js';
+import { handleReplyJson } from '../handlers/comment.js';
+import { handleFeedIndexJson, handleFeedStoryJson } from '../handlers/feed.js';
+import { handleSplashJson } from '../handlers/splash.js';
+import { handleTeenagerJson } from '../handlers/teenager.js';
+
+function main(): void {
+  const config = parseArguments(typeof $argument !== 'undefined' ? $argument : undefined);
+  const logger = createLogger(config.logLevel, 'BiliJson');
+
+  try {
+    const url = typeof $request !== 'undefined' && typeof $request.url === 'string' ? $request.url : '';
+    const status = typeof $response !== 'undefined' ? $response.status : undefined;
+    const rawBody = typeof $response !== 'undefined' ? $response.body : undefined;
+
+    if (!url || (typeof status === 'number' && status !== 200)) {
+      safeDone({});
+      return;
+    }
+    if (typeof rawBody !== 'string' || rawBody.length === 0) {
+      safeDone({});
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      safeDone({});
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      safeDone({});
+      return;
+    }
+
+    const json = parsed as Record<string, unknown>;
+    let changed = false;
+
+    if (/\/x\/v2\/account\/(?:mode\/status|teenagers\/status)(?:\?|$)/.test(url)) {
+      if (config.removeTeenagerPopup) {
+        changed = handleTeenagerJson(url, json);
+        if (changed) logger.info('Cleared teenager mode popup (JSON)');
+      }
+    } else if (/\/x\/v2\/splash\/(?:list|show|brand\/list|event\/list2)(?:\?|$)/.test(url)) {
+      if (config.removeSplashAd) {
+        changed = handleSplashJson(json);
+        if (changed) logger.info('Cleared splash ads (JSON)');
+      }
+    } else if (/\/x\/v2\/feed\/index\/story(?:\?|$)/.test(url)) {
+      if (config.removeFeedAd) {
+        changed = handleFeedStoryJson(json);
+        if (changed) logger.info('Filtered story feed ads (JSON)');
+      }
+    } else if (/\/x\/v2\/feed\/index(?:\?|$)/.test(url)) {
+      if (config.removeFeedAd) {
+        changed = handleFeedIndexJson(json);
+        if (changed) logger.info('Filtered home feed index ads (JSON)');
+      }
+    } else if (/\/x\/v2\/reply(?:\/main)?(?:\?|$)/.test(url)) {
+      if (config.removeCommentAd) {
+        changed = handleReplyJson(json);
+        if (changed) logger.info('Cleaned comment top ads (JSON)');
+      }
+    }
+
+    if (changed) {
+      safeDone({ body: JSON.stringify(json) });
+      return;
+    }
+  } catch (err) {
+    logger.error('JSON handler error:', err);
+  }
+
+  safeDone({});
+}
+
+main();

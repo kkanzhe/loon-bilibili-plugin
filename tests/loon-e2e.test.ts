@@ -1,0 +1,528 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { describe, expect, it } from 'vitest';
+import { unwrapGrpcFrame, wrapGrpcFrame } from '../src/proto/grpc.js';
+import {
+  decodeFields,
+  encodeFields,
+  getFirstBytes,
+  getFirstString,
+  getFirstVarint,
+  hasField,
+  makeBytesField,
+  makeMessageField,
+  makeStringField,
+  makeVarintField,
+  WIRE_TYPE_VARINT,
+} from '../src/proto/wire.js';
+
+const ROOT_DIR = path.resolve(process.cwd());
+const REQUEST_BUNDLE = readFileSync(path.join(ROOT_DIR, 'dist/bilibili.request.js'), 'utf8');
+const RESPONSE_BUNDLE = readFileSync(path.join(ROOT_DIR, 'dist/bilibili.response.js'), 'utf8');
+const JSON_BUNDLE = readFileSync(path.join(ROOT_DIR, 'dist/bilibili.json.js'), 'utf8');
+
+interface MockHttpCall {
+  url: string;
+  timeout?: number;
+  headers?: Record<string, string>;
+}
+
+interface LoonVmRunOptions {
+  script: string;
+  request: { url: string; body?: string | Uint8Array; headers?: Record<string, string> };
+  response?: { status?: number; body?: string | Uint8Array; headers?: Record<string, string> };
+  argument?: unknown;
+  store?: Map<string, string>;
+  httpMock?: (opts: MockHttpCall) => { status: number; body: string; error?: string };
+  isLoon?: boolean;
+}
+
+function runInLoonVm(options: LoonVmRunOptions): Promise<{
+  doneResult: Record<string, unknown>;
+  httpCalls: MockHttpCall[];
+  store: Map<string, string>;
+}> {
+  const store = options.store ?? new Map<string, string>();
+  const httpCalls: MockHttpCall[] = [];
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const context: Record<string, unknown> = {
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+      Uint8Array,
+      ArrayBuffer,
+      DataView,
+      BigInt,
+      TextEncoder,
+      TextDecoder,
+      JSON,
+      Math,
+      Date,
+      RegExp,
+      Map,
+      Set,
+      Promise,
+      Error,
+      RangeError,
+      TypeError,
+      encodeURIComponent,
+      decodeURIComponent,
+      $request: options.request,
+      $response: options.response,
+      $argument: options.argument,
+      $loon: options.isLoon === false ? undefined : 'iPhone 3.5.1(992)',
+      $persistentStore: {
+        read: (key: string) => store.get(key) ?? null,
+        write: (val: string, key: string) => {
+          store.set(key, val);
+          return true;
+        },
+      },
+      $httpClient: {
+        get: (
+          opts: MockHttpCall | string,
+          cb: (err: unknown, resp: { status: number; headers: Record<string, string> }, data: string) => void
+        ) => {
+          const call: MockHttpCall = typeof opts === 'string' ? { url: opts } : opts;
+          httpCalls.push(call);
+          const mockRes = options.httpMock
+            ? options.httpMock(call)
+            : { status: 404, body: 'Not Found' };
+          queueMicrotask(() => {
+            cb(mockRes.error ?? null, { status: mockRes.status, headers: {} }, mockRes.body);
+          });
+        },
+      },
+      $done: (val?: Record<string, unknown>) => {
+        if (!settled) {
+          settled = true;
+          resolve({ doneResult: val ?? {}, httpCalls, store });
+        }
+      },
+    };
+
+    try {
+      vm.runInNewContext(options.script, context, { timeout: 5000 });
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    }
+  });
+}
+
+describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
+  it('matches all target Bilibili URLs with the generated plugin [Script] regexes', () => {
+    const lpx = readFileSync(path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'), 'utf8');
+    const scriptRegexes = Array.from(
+      lpx.matchAll(/^(?:http-request|http-response)\s+(\S+)\s+/gm)
+    ).map((m: RegExpExecArray) => new RegExp(m[1]!));
+
+    const expectedUrls = [
+      'https://grpc.biliapi.net/bilibili.app.interface.v1.Teenagers/ModeStatus',
+      'https://app.bilibili.com/x/v2/account/mode/status?access_key=abc',
+      'https://api.bilibili.com/x/v2/account/teenagers/status',
+      'https://app.bilibili.com/x/v2/splash/list?mobi_app=iphone',
+      'https://grpc.biliapi.net/bilibili.app.splash.v1.Splash/List',
+      'https://app.bilibili.com/x/v2/feed/index?idx=1',
+      'https://app.bilibili.com/x/v2/feed/index/story?idx=1',
+      'https://grpc.biliapi.net/bilibili.app.show.v1.Popular/Index',
+      'https://grpc.biliapi.net/bilibili.app.show.popular.v1.Popular/Index',
+      'https://grpc.biliapi.net/bilibili.app.dynamic.v2.Dynamic/DynAll',
+      'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/PlayPause',
+      'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewEndPage',
+      'https://grpc.biliapi.net/bilibili.app.view.v1.View/TFInfo',
+      'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/View',
+      'https://grpc.biliapi.net/bilibili.app.view.v1.View/View',
+      'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite',
+      'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmView',
+      'https://grpc.biliapi.net/bilibili.main.community.reply.v1.Reply/MainList',
+      'https://api.bilibili.com/x/v2/reply/main?oid=123',
+      'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+      'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+    ];
+
+    for (const url of expectedUrls) {
+      expect(scriptRegexes.some((rx) => rx.test(url)), `Expected regex match for ${url}`).toBe(true);
+    }
+  });
+
+  it('1) removes teenager popup via gRPC (gzip preserved) and JSON', async () => {
+    const reqBody = wrapGrpcFrame(encodeFields([makeVarintField(1, 1)]), 1);
+    const { doneResult } = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.interface.v1.Teenagers/ModeStatus' },
+      response: { status: 200, body: reqBody },
+      argument: { removeTeenagerPopup: true, logLevel: 'off' },
+    });
+
+    const outBody = doneResult.body as Uint8Array;
+    expect(outBody).toBeInstanceOf(Uint8Array);
+    expect(outBody[0]).toBe(1); // gzip flag preserved!
+    const unwrapped = unwrapGrpcFrame(outBody, 200)!;
+    const hex = Array.from(unwrapped.payload)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    expect(hex).toBe('0a11080212097465656e616765727320002a00');
+
+    const jsonRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://app.bilibili.com/x/v2/account/teenagers/status' },
+      response: {
+        status: 200,
+        body: JSON.stringify({ code: 0, data: { teenagers_status: 1, show_popup: true } }),
+      },
+      argument: '[removeTeenagerPopup=true]',
+    });
+    const parsed = JSON.parse(jsonRes.doneResult.body as string);
+    expect(parsed.data.teenagers_status).toBe(0);
+    expect(parsed.data.show_popup).toBe(false);
+  });
+
+  it('2) removes splash ads via JSON and gRPC', async () => {
+    const jsonRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://app.bilibili.com/x/v2/splash/list?mobi_app=iphone' },
+      response: {
+        status: 200,
+        body: JSON.stringify({ code: 0, data: { max_time: 5, show: [{ id: 1 }], list: [{ id: 2 }] } }),
+      },
+      argument: { removeSplashAd: true },
+    });
+    const parsed = JSON.parse(jsonRes.doneResult.body as string);
+    expect(parsed.data.min_interval).toBe(31536000);
+    expect(parsed.data.show).toEqual([]);
+    expect(parsed.data.list).toEqual([]);
+
+    const grpcRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.splash.v1.Splash/List' },
+      response: { status: 200, body: wrapGrpcFrame(encodeFields([makeStringField(1, 'ad')]), 0) },
+      argument: { removeSplashAd: true },
+    });
+    expect(unwrapGrpcFrame(grpcRes.doneResult.body, 200)?.payload.length).toBe(0);
+  });
+
+  it('3) removes home feed, story, popular, and dynamic ads', async () => {
+    const feedRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://app.bilibili.com/x/v2/feed/index?idx=10' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            items: [
+              { title: 'Normal', card_goto: 'av' },
+              { title: 'Ad', card_goto: 'ad_web_s', ad_info: {} },
+            ],
+          },
+        }),
+      },
+    });
+    expect(JSON.parse(feedRes.doneResult.body as string).data.items).toHaveLength(1);
+
+    const storyRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://app.bilibili.com/x/v2/feed/index/story?idx=1' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            items: [
+              { title: 'Story Keep', card_goto: 'vertical_av', story_cart_icon: {} },
+              { title: 'Story Ad', card_goto: 'vertical_ad_av' },
+            ],
+          },
+        }),
+      },
+    });
+    const storyItems = JSON.parse(storyRes.doneResult.body as string).data.items;
+    expect(storyItems).toHaveLength(1);
+    expect(storyItems[0].story_cart_icon).toBeUndefined();
+
+    const popPayload = encodeFields([
+      makeMessageField(1, [makeMessageField(1, [makeMessageField(1, [makeStringField(2, 'Keep')])])]),
+      makeMessageField(1, [makeMessageField(11, [makeStringField(1, 'AdCard')])]),
+    ]);
+    const popRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.show.v1.Popular/Index' },
+      response: { status: 200, body: wrapGrpcFrame(popPayload, 0) },
+    });
+    expect(decodeFields(unwrapGrpcFrame(popRes.doneResult.body, 200)!.payload)).toHaveLength(1);
+
+    const dynPayload = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(1, [makeVarintField(1, 8)]),
+        makeMessageField(1, [makeVarintField(1, 15)]),
+      ]),
+    ]);
+    const dynRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.dynamic.v2.Dynamic/DynAll' },
+      response: { status: 200, body: wrapGrpcFrame(dynPayload, 1) },
+    });
+    const dynOut = unwrapGrpcFrame(dynRes.doneResult.body, 200)!;
+    expect(dynOut.compressedFlag).toBe(1);
+    const listFields = decodeFields(getFirstBytes(decodeFields(dynOut.payload), 1)!);
+    expect(listFields).toHaveLength(1);
+  });
+
+  it('4) removes video pause ads and player overlays', async () => {
+    for (const ep of [
+      'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/PlayPause',
+      'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewEndPage',
+      'https://grpc.biliapi.net/bilibili.app.view.v1.View/TFInfo',
+    ]) {
+      const res = await runInLoonVm({
+        script: RESPONSE_BUNDLE,
+        request: { url: ep },
+        response: { status: 200, body: wrapGrpcFrame(encodeFields([makeStringField(1, 'ad')]), 1) },
+      });
+      const out = unwrapGrpcFrame(res.doneResult.body, 200)!;
+      expect(out.compressedFlag).toBe(1);
+      expect(out.payload.length).toBe(0);
+    }
+
+    const viewUniteRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/View' },
+      response: {
+        status: 200,
+        body: wrapGrpcFrame(
+          encodeFields([
+            makeMessageField(3, [makeBytesField(7, new Uint8Array([1]))]),
+            makeBytesField(7, new Uint8Array([9])),
+          ]),
+          0
+        ),
+      },
+    });
+    const vuFields = decodeFields(unwrapGrpcFrame(viewUniteRes.doneResult.body, 200)!.payload);
+    expect(hasField(vuFields, 7)).toBe(false);
+
+    const legacyViewRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.view.v1.View/View' },
+      response: {
+        status: 200,
+        body: wrapGrpcFrame(
+          encodeFields([
+            makeBytesField(31, new Uint8Array([1])),
+            makeMessageField(10, [makeStringField(1, 'Keep')]),
+            makeMessageField(10, [makeBytesField(28, new Uint8Array([5]))]),
+          ]),
+          0
+        ),
+      },
+    });
+    const lvFields = decodeFields(unwrapGrpcFrame(legacyViewRes.doneResult.body, 200)!.payload);
+    expect(hasField(lvFields, 31)).toBe(false);
+    expect(lvFields.filter((f) => f.fieldNumber === 10)).toHaveLength(1);
+
+    const pvuRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite' },
+      response: {
+        status: 200,
+        body: wrapGrpcFrame(
+          encodeFields([makeMessageField(9, [makeVarintField(1, 1), makeBytesField(2, new Uint8Array([1]))])]),
+          0
+        ),
+      },
+    });
+    const pvuViewInfo = decodeFields(
+      getFirstBytes(decodeFields(unwrapGrpcFrame(pvuRes.doneResult.body, 200)!.payload), 9)!
+    );
+    expect(hasField(pvuViewInfo, 2)).toBe(false);
+
+    const dmViewRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmView' },
+      response: {
+        status: 200,
+        body: wrapGrpcFrame(
+          encodeFields([
+            makeBytesField(18, new Uint8Array([1])),
+            makeMessageField(22, [makeBytesField(1, new Uint8Array([9]))]),
+            makeBytesField(25, new Uint8Array([2])),
+          ]),
+          0
+        ),
+      },
+    });
+    const dmFields = decodeFields(unwrapGrpcFrame(dmViewRes.doneResult.body, 200)!.payload);
+    expect(hasField(dmFields, 18)).toBe(false);
+    expect(hasField(dmFields, 25)).toBe(false);
+    expect(hasField(decodeFields(getFirstBytes(dmFields, 22)!), 1)).toBe(false);
+  });
+
+  it('5) removes comment top ads while preserving normal UP pinned reply (gRPC and JSON)', async () => {
+    const replyPayload = encodeFields([
+      makeBytesField(11, new Uint8Array([1])),
+      makeBytesField(27, new Uint8Array([2])),
+      makeMessageField(14, [makeMessageField(12, [makeStringField(1, 'UP 主置顶说明')])]),
+      makeMessageField(14, [makeMessageField(12, [makeStringField(1, '购买 https://b23.tv/cm-123')])]),
+    ]);
+    const res = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.main.community.reply.v1.Reply/MainList' },
+      response: { status: 200, body: wrapGrpcFrame(replyPayload, 0) },
+    });
+    const fields = decodeFields(unwrapGrpcFrame(res.doneResult.body, 200)!.payload);
+    expect(hasField(fields, 11)).toBe(false);
+    expect(hasField(fields, 27)).toBe(false);
+    expect(fields.filter((f) => f.fieldNumber === 14)).toHaveLength(1);
+
+    const jsonRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://api.bilibili.com/x/v2/reply/main?oid=12345' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            cm: { id: 1 },
+            cm_info: { ads: [] },
+            top_replies: [
+              { content: { message: '普通置顶评论' } },
+              { content: { message: '推广 https://mall.bilibili.com/x' } },
+            ],
+          },
+        }),
+      },
+    });
+    const parsed = JSON.parse(jsonRes.doneResult.body as string);
+    expect(parsed.data.cm).toBeUndefined();
+    expect(parsed.data.top_replies).toHaveLength(1);
+  });
+
+  it('6) runs full SponsorBlock request->response flow with Loon 3000ms timeout, varint VideoPoints, and 6-min Danmaku', async () => {
+    const sharedStore = new Map<string, string>();
+    const aid = 114782732553975n; // BV1Yo3sz6EbG
+    const cid = 987654321n;
+    const mockSegmentsJson = JSON.stringify([
+      { actionType: 'skip', category: 'sponsor', segment: [45.4, 92.2], cid: '987654321' },
+      { actionType: 'skip', category: 'selfpromo', segment: [410, 440], cid: '987654321' },
+    ]);
+
+    const viewProgressReqBody = wrapGrpcFrame(
+      encodeFields([makeVarintField(1, aid), makeVarintField(2, cid)]),
+      0
+    );
+
+    // Step A: bilibili.request.js pre-fetches segments & caches them
+    const reqRun = await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        body: viewProgressReqBody,
+      },
+      argument:
+        '{enableSponsorBlock:true,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,bsbDanmakuHint:true,logLevel:off}',
+      store: sharedStore,
+      httpMock: () => ({ status: 200, body: mockSegmentsJson }),
+      isLoon: true,
+    });
+
+    expect(reqRun.doneResult).toEqual({}); // Never hijacks HTTP/2 request!
+    expect(reqRun.httpCalls).toHaveLength(1);
+    expect(reqRun.httpCalls[0]?.timeout).toBe(3000); // Loon milliseconds!
+    expect(reqRun.httpCalls[0]?.url).toBe(
+      'https://bsb.mugendaimewtype.com/api/skipSegments?videoID=BV1Yo3sz6EbG&categories=%5B%22sponsor%22%2C%22selfpromo%22%5D'
+    );
+    expect(reqRun.httpCalls[0]?.url).not.toContain('//api/skipSegments');
+
+    // Step B: bilibili.response.js injects VideoPoints from cache (even without $request.body!)
+    const viewProgressResBody = wrapGrpcFrame(
+      encodeFields([makeBytesField(4, new Uint8Array([1, 2]))]),
+      1 // gzipped!
+    );
+    const respRun = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+      },
+      response: { status: 200, body: viewProgressResBody },
+      argument:
+        '{enableSponsorBlock:true,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,bsbDanmakuHint:true,logLevel:off}',
+      store: sharedStore,
+      isLoon: true,
+    });
+
+    // Zero extra HTTP calls because cache hit!
+    expect(respRun.httpCalls).toHaveLength(0);
+    const vpOut = unwrapGrpcFrame(respRun.doneResult.body, 200)!;
+    expect(vpOut.compressedFlag).toBe(1);
+    const vpRoot = decodeFields(vpOut.payload);
+    expect(hasField(vpRoot, 4)).toBe(false);
+    const videoPoint = decodeFields(getFirstBytes(decodeFields(getFirstBytes(vpRoot, 1)!), 2)!);
+    expect(getFirstVarint(videoPoint, 3)).toBe(1n);
+    const points = videoPoint.filter((f) => f.fieldNumber === 1);
+    expect(points).toHaveLength(2);
+    const pt0 = decodeFields(points[0]!.bytes!);
+    expect(pt0.find((f) => f.fieldNumber === 1)?.wireType).toBe(WIRE_TYPE_VARINT);
+    expect(pt0.find((f) => f.fieldNumber === 2)?.wireType).toBe(WIRE_TYPE_VARINT);
+    expect(pt0.find((f) => f.fieldNumber === 3)?.wireType).toBe(WIRE_TYPE_VARINT);
+    expect(getFirstVarint(pt0, 2)).toBe(45n);
+    expect(getFirstVarint(pt0, 3)).toBe(93n);
+
+    // Step C: DmSegMobile with direct $request.body for segment_index=1 (0..360s)
+    const dmSegReqBody = wrapGrpcFrame(
+      encodeFields([
+        makeVarintField(1, aid),
+        makeVarintField(2, cid),
+        makeVarintField(3, 1),
+        makeVarintField(4, 1),
+      ]),
+      0
+    );
+    const dmSegRespRun = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: dmSegReqBody,
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument:
+        '{enableSponsorBlock:true,bsbServer:https://bsb.mugendaimewtype.com/,bsbCategories:sponsor,selfpromo,bsbDanmakuHint:true,logLevel:off}',
+      store: sharedStore,
+      isLoon: true,
+    });
+    const dmElems = decodeFields(unwrapGrpcFrame(dmSegRespRun.doneResult.body, 200)!.payload).filter(
+      (f) => f.fieldNumber === 1
+    );
+    expect(dmElems).toHaveLength(1); // Only 45.4s falls in [0, 360000)
+    const elemFields = decodeFields(dmElems[0]!.bytes!);
+    expect(getFirstString(elemFields, 10)).toBe('airborne:92200');
+    expect(getFirstVarint(elemFields, 2)).toBe(45400n);
+  });
+
+  it('passes through cleanly on HTTP 500, 0-byte body, or disabled switch', async () => {
+    const r500 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.splash.v1.Splash/List' },
+      response: { status: 500, body: new Uint8Array([0, 0, 0, 0, 0]) },
+    });
+    expect(r500.doneResult).toEqual({});
+
+    const rEmpty = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.splash.v1.Splash/List' },
+      response: { status: 200, body: new Uint8Array(0) },
+    });
+    expect(rEmpty.doneResult).toEqual({});
+
+    const rDisabled = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.splash.v1.Splash/List' },
+      response: { status: 200, body: wrapGrpcFrame(encodeFields([makeStringField(1, 'ad')]), 0) },
+      argument: { removeSplashAd: false },
+    });
+    expect(rDisabled.doneResult).toEqual({});
+  });
+});

@@ -1,0 +1,1104 @@
+/*
+ * Bilibili Purify & SponsorBlock for Loon
+ * License: MIT
+ * Built from TypeScript clean-room implementation.
+ */
+"use strict";
+(() => {
+  // src/loon/runtime.ts
+  var DEFAULT_BSB_SERVER = "https://bsb.mugendaimewtype.com";
+  var DEFAULT_CONFIG = {
+    removeSplashAd: true,
+    removeTeenagerPopup: true,
+    removeFeedAd: true,
+    removePauseAd: true,
+    removeCommentAd: true,
+    enableSponsorBlock: true,
+    bsbServer: DEFAULT_BSB_SERVER,
+    bsbCategories: ["sponsor"],
+    bsbDanmakuHint: true,
+    logLevel: "warn"
+  };
+  var KNOWN_KEYS = /* @__PURE__ */ new Set([
+    "removeSplashAd",
+    "removeTeenagerPopup",
+    "removeFeedAd",
+    "removePauseAd",
+    "removeCommentAd",
+    "enableSponsorBlock",
+    "bsbServer",
+    "bsbCategories",
+    "bsbDanmakuHint",
+    "logLevel"
+  ]);
+  var LOG_PRIORITY = {
+    off: 0,
+    error: 1,
+    warn: 2,
+    info: 3,
+    debug: 4
+  };
+  function isTemplatePlaceholder(value) {
+    const trimmed = value.trim();
+    return trimmed.startsWith("${") && trimmed.endsWith("}") || trimmed.startsWith("{") && trimmed.endsWith("}") && !trimmed.includes(":") && !trimmed.includes("=");
+  }
+  function stripQuotes(value) {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'")) {
+      return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  }
+  function parseBool(value, fallback) {
+    if (typeof value === "boolean") return value;
+    if (typeof value === "number") {
+      if (value === 1) return true;
+      if (value === 0) return false;
+      return fallback;
+    }
+    if (typeof value === "string") {
+      const cleaned = stripQuotes(value);
+      if (!cleaned || isTemplatePlaceholder(cleaned)) return fallback;
+      const lower = cleaned.toLowerCase();
+      if (lower === "true" || lower === "1" || lower === "yes" || lower === "on") return true;
+      if (lower === "false" || lower === "0" || lower === "no" || lower === "off") return false;
+    }
+    return fallback;
+  }
+  function parseString(value, fallback) {
+    if (typeof value !== "string") return fallback;
+    const cleaned = stripQuotes(value);
+    if (!cleaned || isTemplatePlaceholder(cleaned)) return fallback;
+    return cleaned;
+  }
+  function parseLogLevel(value, fallback) {
+    const s = parseString(value, fallback).toLowerCase();
+    if (s === "off" || s === "error" || s === "warn" || s === "info" || s === "debug") {
+      return s;
+    }
+    return fallback;
+  }
+  function parseCategories(value, fallback = DEFAULT_CONFIG.bsbCategories) {
+    if (Array.isArray(value)) {
+      const cleaned = value.map((item) => typeof item === "string" ? stripQuotes(item) : "").filter((item) => item.length > 0 && !isTemplatePlaceholder(item));
+      return cleaned.length > 0 ? cleaned : [...fallback];
+    }
+    if (typeof value === "string") {
+      const cleaned = stripQuotes(value);
+      if (!cleaned || isTemplatePlaceholder(cleaned)) return [...fallback];
+      if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+        try {
+          const parsed = JSON.parse(cleaned);
+          if (Array.isArray(parsed)) {
+            return parseCategories(parsed, fallback);
+          }
+        } catch {
+        }
+      }
+      const items = cleaned.split(",").map((part) => stripQuotes(part)).filter((part) => part.length > 0 && !isTemplatePlaceholder(part));
+      return items.length > 0 ? items : [...fallback];
+    }
+    return [...fallback];
+  }
+  function safeDecodeURIComponent(input) {
+    try {
+      return decodeURIComponent(input);
+    } catch {
+      return input;
+    }
+  }
+  function parseObjectLikeString(input) {
+    const out = {};
+    let body = input.trim();
+    if (body.startsWith("{") && body.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+      }
+      body = body.slice(1, -1).trim();
+    }
+    if (!body) return out;
+    const knownPattern = Array.from(KNOWN_KEYS).join("|");
+    const splitRegex = new RegExp(`,(?=\\s*(?:"(?:${knownPattern})"|'(?:${knownPattern})'|(?:${knownPattern})|[a-zA-Z_][a-zA-Z0-9_]*)\\s*[:=])`);
+    const parts = body.split(splitRegex);
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const colonIdx = trimmed.indexOf(":");
+      const eqIdx = trimmed.indexOf("=");
+      let sepIdx = -1;
+      if (colonIdx !== -1 && (eqIdx === -1 || colonIdx < eqIdx)) {
+        sepIdx = colonIdx;
+      } else if (eqIdx !== -1) {
+        sepIdx = eqIdx;
+      }
+      if (sepIdx <= 0) continue;
+      const key = stripQuotes(trimmed.slice(0, sepIdx));
+      const val = stripQuotes(trimmed.slice(sepIdx + 1));
+      if (key) {
+        out[key] = val;
+      }
+    }
+    return out;
+  }
+  function parseKeyValueString(input) {
+    let body = input.trim();
+    if (body.startsWith("[") && body.endsWith("]")) {
+      body = body.slice(1, -1).trim();
+    }
+    if (!body) return {};
+    if (body.startsWith("{") && body.endsWith("}")) {
+      return parseObjectLikeString(body);
+    }
+    const out = {};
+    if (body.includes("&")) {
+      for (const pair of body.split("&")) {
+        const eqIdx = pair.indexOf("=");
+        if (eqIdx <= 0) continue;
+        const key = stripQuotes(safeDecodeURIComponent(pair.slice(0, eqIdx)));
+        const val = stripQuotes(safeDecodeURIComponent(pair.slice(eqIdx + 1)));
+        if (key) out[key] = val;
+      }
+      return out;
+    }
+    if (body.includes("=") || body.includes(":")) {
+      return parseObjectLikeString(body);
+    }
+    return out;
+  }
+  function parseArguments(raw) {
+    let map = {};
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      map = raw;
+    } else if (typeof raw === "string" && raw.trim().length > 0) {
+      map = parseKeyValueString(raw);
+    }
+    return {
+      removeSplashAd: parseBool(map.removeSplashAd, DEFAULT_CONFIG.removeSplashAd),
+      removeTeenagerPopup: parseBool(map.removeTeenagerPopup, DEFAULT_CONFIG.removeTeenagerPopup),
+      removeFeedAd: parseBool(map.removeFeedAd, DEFAULT_CONFIG.removeFeedAd),
+      removePauseAd: parseBool(map.removePauseAd, DEFAULT_CONFIG.removePauseAd),
+      removeCommentAd: parseBool(map.removeCommentAd, DEFAULT_CONFIG.removeCommentAd),
+      enableSponsorBlock: parseBool(map.enableSponsorBlock, DEFAULT_CONFIG.enableSponsorBlock),
+      bsbServer: parseString(map.bsbServer, DEFAULT_CONFIG.bsbServer),
+      bsbCategories: parseCategories(map.bsbCategories, DEFAULT_CONFIG.bsbCategories),
+      bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
+      logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
+    };
+  }
+  function createLogger(level, prefix = "BiliPurify") {
+    const threshold = LOG_PRIORITY[level] ?? LOG_PRIORITY.warn;
+    const emit = (msgLevel, message, detail) => {
+      if (LOG_PRIORITY[msgLevel] > threshold) return;
+      const tag = `[${prefix}][${msgLevel.toUpperCase()}]`;
+      if (detail !== void 0) {
+        const rendered = detail instanceof Error ? `${detail.name}: ${detail.message}` : String(detail);
+        console.log(`${tag} ${message} ${rendered}`);
+      } else {
+        console.log(`${tag} ${message}`);
+      }
+    };
+    return {
+      debug: (m, d) => emit("debug", m, d),
+      info: (m, d) => emit("info", m, d),
+      warn: (m, d) => emit("warn", m, d),
+      error: (m, d) => emit("error", m, d)
+    };
+  }
+  function isLoonRuntime() {
+    return typeof $loon !== "undefined";
+  }
+  function getHttpTimeoutValue(timeoutMs = 3e3) {
+    return isLoonRuntime() ? timeoutMs : Math.max(1, Math.ceil(timeoutMs / 1e3));
+  }
+  function httpGet(url, headers = {}, timeoutMs = 3e3) {
+    return new Promise((resolve) => {
+      if (typeof $httpClient === "undefined" || typeof $httpClient.get !== "function") {
+        resolve({ status: 0, headers: {}, body: "", error: "$httpClient is unavailable" });
+        return;
+      }
+      const opts = {
+        url,
+        headers,
+        timeout: getHttpTimeoutValue(timeoutMs)
+      };
+      try {
+        $httpClient.get(opts, (error, response, data) => {
+          if (error) {
+            resolve({
+              status: response?.status ?? response?.statusCode ?? 0,
+              headers: response?.headers ?? {},
+              body: typeof data === "string" ? data : "",
+              error: error instanceof Error ? error.message : String(error)
+            });
+            return;
+          }
+          resolve({
+            status: response?.status ?? response?.statusCode ?? 0,
+            headers: response?.headers ?? {},
+            body: typeof data === "string" ? data : ""
+          });
+        });
+      } catch (err2) {
+        resolve({
+          status: 0,
+          headers: {},
+          body: "",
+          error: err2 instanceof Error ? err2.message : String(err2)
+        });
+      }
+    });
+  }
+  function storeRead(key) {
+    try {
+      if (typeof $persistentStore === "undefined" || typeof $persistentStore.read !== "function") {
+        return null;
+      }
+      const val = $persistentStore.read(key);
+      return typeof val === "string" ? val : null;
+    } catch {
+      return null;
+    }
+  }
+  function storeWrite(key, value) {
+    try {
+      if (typeof $persistentStore === "undefined" || typeof $persistentStore.write !== "function") {
+        return false;
+      }
+      return Boolean($persistentStore.write(value, key));
+    } catch {
+      return false;
+    }
+  }
+  function safeDone(result) {
+    if (typeof $done === "function") {
+      $done(result ?? {});
+    }
+  }
+
+  // node_modules/fflate/esm/browser.js
+  var u8 = Uint8Array;
+  var u16 = Uint16Array;
+  var i32 = Int32Array;
+  var fleb = new u8([
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    4,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    5,
+    0,
+    /* unused */
+    0,
+    0,
+    /* impossible */
+    0
+  ]);
+  var fdeb = new u8([
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    4,
+    5,
+    5,
+    6,
+    6,
+    7,
+    7,
+    8,
+    8,
+    9,
+    9,
+    10,
+    10,
+    11,
+    11,
+    12,
+    12,
+    13,
+    13,
+    /* unused */
+    0,
+    0
+  ]);
+  var clim = new u8([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
+  var freb = function(eb, start) {
+    var b = new u16(31);
+    for (var i = 0; i < 31; ++i) {
+      b[i] = start += 1 << eb[i - 1];
+    }
+    var r = new i32(b[30]);
+    for (var i = 1; i < 30; ++i) {
+      for (var j = b[i]; j < b[i + 1]; ++j) {
+        r[j] = j - b[i] << 5 | i;
+      }
+    }
+    return { b, r };
+  };
+  var _a = freb(fleb, 2);
+  var fl = _a.b;
+  var revfl = _a.r;
+  fl[28] = 258, revfl[258] = 28;
+  var _b = freb(fdeb, 0);
+  var fd = _b.b;
+  var revfd = _b.r;
+  var rev = new u16(32768);
+  for (i = 0; i < 32768; ++i) {
+    x = (i & 43690) >> 1 | (i & 21845) << 1;
+    x = (x & 52428) >> 2 | (x & 13107) << 2;
+    x = (x & 61680) >> 4 | (x & 3855) << 4;
+    rev[i] = ((x & 65280) >> 8 | (x & 255) << 8) >> 1;
+  }
+  var x;
+  var i;
+  var hMap = (function(cd, mb, r) {
+    var s = cd.length;
+    var i = 0;
+    var l = new u16(mb);
+    for (; i < s; ++i) {
+      if (cd[i])
+        ++l[cd[i] - 1];
+    }
+    var le = new u16(mb);
+    for (i = 1; i < mb; ++i) {
+      le[i] = le[i - 1] + l[i - 1] << 1;
+    }
+    var co;
+    if (r) {
+      co = new u16(1 << mb);
+      var rvb = 15 - mb;
+      for (i = 0; i < s; ++i) {
+        if (cd[i]) {
+          var sv = i << 4 | cd[i];
+          var r_1 = mb - cd[i];
+          var v = le[cd[i] - 1]++ << r_1;
+          for (var m = v | (1 << r_1) - 1; v <= m; ++v) {
+            co[rev[v] >> rvb] = sv;
+          }
+        }
+      }
+    } else {
+      co = new u16(s);
+      for (i = 0; i < s; ++i) {
+        if (cd[i]) {
+          co[i] = rev[le[cd[i] - 1]++] >> 15 - cd[i];
+        }
+      }
+    }
+    return co;
+  });
+  var flt = new u8(288);
+  for (i = 0; i < 144; ++i)
+    flt[i] = 8;
+  var i;
+  for (i = 144; i < 256; ++i)
+    flt[i] = 9;
+  var i;
+  for (i = 256; i < 280; ++i)
+    flt[i] = 7;
+  var i;
+  for (i = 280; i < 288; ++i)
+    flt[i] = 8;
+  var i;
+  var fdt = new u8(32);
+  for (i = 0; i < 32; ++i)
+    fdt[i] = 5;
+  var i;
+  var flrm = /* @__PURE__ */ hMap(flt, 9, 1);
+  var fdrm = /* @__PURE__ */ hMap(fdt, 5, 1);
+  var max = function(a) {
+    var m = a[0];
+    for (var i = 1; i < a.length; ++i) {
+      if (a[i] > m)
+        m = a[i];
+    }
+    return m;
+  };
+  var bits = function(d, p, m) {
+    var o = p / 8 | 0;
+    return (d[o] | d[o + 1] << 8) >> (p & 7) & m;
+  };
+  var bits16 = function(d, p) {
+    var o = p / 8 | 0;
+    return (d[o] | d[o + 1] << 8 | d[o + 2] << 16) >> (p & 7);
+  };
+  var shft = function(p) {
+    return (p + 7) / 8 | 0;
+  };
+  var slc = function(v, s, e) {
+    if (s == null || s < 0)
+      s = 0;
+    if (e == null || e > v.length)
+      e = v.length;
+    return new u8(v.subarray(s, e));
+  };
+  var ec = [
+    "unexpected EOF",
+    "invalid block type",
+    "invalid length/literal",
+    "invalid distance",
+    "stream finished",
+    "no stream handler",
+    ,
+    // determined by compression function
+    "no callback",
+    "invalid UTF-8 data",
+    "extra field too long",
+    "date not in range 1980-2099",
+    "filename too long",
+    "stream finishing",
+    "invalid zip data"
+    // determined by unknown compression method
+  ];
+  var err = function(ind, msg, nt) {
+    var e = new Error(msg || ec[ind]);
+    e.code = ind;
+    if (Error.captureStackTrace)
+      Error.captureStackTrace(e, err);
+    if (!nt)
+      throw e;
+    return e;
+  };
+  var inflt = function(dat, st, buf, dict) {
+    var sl = dat.length, dl = dict ? dict.length : 0;
+    if (!sl || st.f && !st.l)
+      return buf || new u8(0);
+    var noBuf = !buf;
+    var resize = noBuf || st.i != 2;
+    var noSt = st.i;
+    if (noBuf)
+      buf = new u8(sl * 3);
+    var cbuf = function(l2) {
+      var bl = buf.length;
+      if (l2 > bl) {
+        var nbuf = new u8(Math.max(bl * 2, l2));
+        nbuf.set(buf);
+        buf = nbuf;
+      }
+    };
+    var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
+    var tbts = sl * 8;
+    do {
+      if (!lm) {
+        final = bits(dat, pos, 1);
+        var type = bits(dat, pos + 1, 3);
+        pos += 3;
+        if (!type) {
+          var s = shft(pos) + 4, l = dat[s - 4] | dat[s - 3] << 8, t = s + l;
+          if (t > sl) {
+            if (noSt)
+              err(0);
+            break;
+          }
+          if (resize)
+            cbuf(bt + l);
+          buf.set(dat.subarray(s, t), bt);
+          st.b = bt += l, st.p = pos = t * 8, st.f = final;
+          continue;
+        } else if (type == 1)
+          lm = flrm, dm = fdrm, lbt = 9, dbt = 5;
+        else if (type == 2) {
+          var hLit = bits(dat, pos, 31) + 257, hcLen = bits(dat, pos + 10, 15) + 4;
+          var tl = hLit + bits(dat, pos + 5, 31) + 1;
+          pos += 14;
+          var ldt = new u8(tl);
+          var clt = new u8(19);
+          for (var i = 0; i < hcLen; ++i) {
+            clt[clim[i]] = bits(dat, pos + i * 3, 7);
+          }
+          pos += hcLen * 3;
+          var clb = max(clt), clbmsk = (1 << clb) - 1;
+          var clm = hMap(clt, clb, 1);
+          for (var i = 0; i < tl; ) {
+            var r = clm[bits(dat, pos, clbmsk)];
+            pos += r & 15;
+            var s = r >> 4;
+            if (s < 16) {
+              ldt[i++] = s;
+            } else {
+              var c = 0, n = 0;
+              if (s == 16)
+                n = 3 + bits(dat, pos, 3), pos += 2, c = ldt[i - 1];
+              else if (s == 17)
+                n = 3 + bits(dat, pos, 7), pos += 3;
+              else if (s == 18)
+                n = 11 + bits(dat, pos, 127), pos += 7;
+              while (n--)
+                ldt[i++] = c;
+            }
+          }
+          var lt = ldt.subarray(0, hLit), dt = ldt.subarray(hLit);
+          lbt = max(lt);
+          dbt = max(dt);
+          lm = hMap(lt, lbt, 1);
+          dm = hMap(dt, dbt, 1);
+        } else
+          err(1);
+        if (pos > tbts) {
+          if (noSt)
+            err(0);
+          break;
+        }
+      }
+      if (resize)
+        cbuf(bt + 131072);
+      var lms = (1 << lbt) - 1, dms = (1 << dbt) - 1;
+      var lpos = pos;
+      for (; ; lpos = pos) {
+        var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
+        pos += c & 15;
+        if (pos > tbts) {
+          if (noSt)
+            err(0);
+          break;
+        }
+        if (!c)
+          err(2);
+        if (sym < 256)
+          buf[bt++] = sym;
+        else if (sym == 256) {
+          lpos = pos, lm = null;
+          break;
+        } else {
+          var add = sym - 254;
+          if (sym > 264) {
+            var i = sym - 257, b = fleb[i];
+            add = bits(dat, pos, (1 << b) - 1) + fl[i];
+            pos += b;
+          }
+          var d = dm[bits16(dat, pos) & dms], dsym = d >> 4;
+          if (!d)
+            err(3);
+          pos += d & 15;
+          var dt = fd[dsym];
+          if (dsym > 3) {
+            var b = fdeb[dsym];
+            dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
+          }
+          if (pos > tbts) {
+            if (noSt)
+              err(0);
+            break;
+          }
+          if (resize)
+            cbuf(bt + 131072);
+          var end = bt + add;
+          if (bt < dt) {
+            var shift = dl - dt, dend = Math.min(dt, end);
+            if (shift + bt < 0)
+              err(3);
+            for (; bt < dend; ++bt)
+              buf[bt] = dict[shift + bt];
+          }
+          for (; bt < end; ++bt)
+            buf[bt] = buf[bt - dt];
+        }
+      }
+      st.l = lm, st.p = lpos, st.b = bt, st.f = final;
+      if (lm)
+        final = 1, st.m = lbt, st.d = dm, st.n = dbt;
+    } while (!final);
+    return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
+  };
+  var et = /* @__PURE__ */ new u8(0);
+  var gzs = function(d) {
+    if (d[0] != 31 || d[1] != 139 || d[2] != 8)
+      err(6, "invalid gzip data");
+    var flg = d[3];
+    var st = 10;
+    if (flg & 4)
+      st += (d[10] | d[11] << 8) + 2;
+    for (var zs = (flg >> 3 & 1) + (flg >> 4 & 1); zs > 0; zs -= !d[st++])
+      ;
+    return st + (flg & 2);
+  };
+  var gzl = function(d) {
+    var l = d.length;
+    return (d[l - 4] | d[l - 3] << 8 | d[l - 2] << 16 | d[l - 1] << 24) >>> 0;
+  };
+  function gunzipSync(data, opts) {
+    var st = gzs(data);
+    if (st + 8 > data.length)
+      err(6, "invalid gzip data");
+    return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(gzl(data)), opts && opts.dictionary);
+  }
+  var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
+  var tds = 0;
+  try {
+    td.decode(et, { stream: true });
+    tds = 1;
+  } catch (e) {
+  }
+
+  // src/proto/grpc.ts
+  function unwrapGrpcFrame(body, httpStatus) {
+    if (typeof httpStatus === "number" && httpStatus !== 200) {
+      return null;
+    }
+    if (!(body instanceof Uint8Array) || body.length < 5) {
+      return null;
+    }
+    const flag = body[0];
+    if (flag !== 0 && flag !== 1) {
+      return null;
+    }
+    const frameLen = (body[1] << 24 >>> 0) + (body[2] << 16) + (body[3] << 8) + body[4] >>> 0;
+    if (5 + frameLen > body.length) {
+      return null;
+    }
+    const rawPayload = body.subarray(5, 5 + frameLen);
+    const trailing = body.subarray(5 + frameLen);
+    let payload;
+    if (flag === 1) {
+      if (rawPayload.length === 0) {
+        payload = new Uint8Array(0);
+      } else {
+        payload = gunzipSync(rawPayload);
+      }
+    } else {
+      payload = rawPayload;
+    }
+    return {
+      compressedFlag: flag,
+      payload,
+      trailing
+    };
+  }
+
+  // src/proto/wire.ts
+  var WIRE_TYPE_VARINT = 0;
+  var WIRE_TYPE_FIXED64 = 1;
+  var WIRE_TYPE_BYTES = 2;
+  var WIRE_TYPE_FIXED32 = 5;
+  var globalCodecs = globalThis;
+  var cachedEncoder = typeof globalCodecs.TextEncoder === "function" ? new globalCodecs.TextEncoder() : null;
+  var cachedDecoder = typeof globalCodecs.TextDecoder === "function" ? new globalCodecs.TextDecoder() : null;
+  function readVarint(buf, offset) {
+    let result = 0n;
+    let shift = 0n;
+    let pos = offset;
+    while (pos < buf.length) {
+      const byte = buf[pos];
+      pos += 1;
+      result |= BigInt(byte & 127) << shift;
+      if ((byte & 128) === 0) {
+        return { value: BigInt.asUintN(64, result), nextOffset: pos };
+      }
+      shift += 7n;
+      if (shift >= 70n) {
+        throw new Error("Protobuf varint exceeds 10 bytes");
+      }
+    }
+    throw new Error("Truncated protobuf varint");
+  }
+  function decodeFields(buf) {
+    const fields = [];
+    let offset = 0;
+    while (offset < buf.length) {
+      const startOffset = offset;
+      const tagRes = readVarint(buf, offset);
+      offset = tagRes.nextOffset;
+      const tag = tagRes.value;
+      const wireTypeNum = Number(tag & 0x7n);
+      const fieldNumber = Number(tag >> 3n);
+      if (fieldNumber <= 0) {
+        throw new Error(`Invalid protobuf field number: ${fieldNumber}`);
+      }
+      if (wireTypeNum === WIRE_TYPE_VARINT) {
+        const valRes = readVarint(buf, offset);
+        offset = valRes.nextOffset;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_VARINT,
+          varint: valRes.value,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else if (wireTypeNum === WIRE_TYPE_FIXED64) {
+        if (offset + 8 > buf.length) {
+          throw new Error("Truncated protobuf fixed64 field");
+        }
+        const bytes = buf.subarray(offset, offset + 8);
+        offset += 8;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_FIXED64,
+          bytes,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else if (wireTypeNum === WIRE_TYPE_BYTES) {
+        const lenRes = readVarint(buf, offset);
+        offset = lenRes.nextOffset;
+        const len = Number(lenRes.value);
+        if (!Number.isSafeInteger(len) || len < 0 || offset + len > buf.length) {
+          throw new Error(`Truncated protobuf length-delimited field (len=${len})`);
+        }
+        const bytes = buf.subarray(offset, offset + len);
+        offset += len;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_BYTES,
+          bytes,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else if (wireTypeNum === WIRE_TYPE_FIXED32) {
+        if (offset + 4 > buf.length) {
+          throw new Error("Truncated protobuf fixed32 field");
+        }
+        const bytes = buf.subarray(offset, offset + 4);
+        offset += 4;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_FIXED32,
+          bytes,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else {
+        throw new Error(`Unsupported protobuf wireType: ${wireTypeNum}`);
+      }
+    }
+    return fields;
+  }
+  function getFirstVarint(fields, fieldNumber) {
+    const f = fields.find((item) => item.fieldNumber === fieldNumber && item.wireType === WIRE_TYPE_VARINT);
+    return f?.varint;
+  }
+
+  // src/sponsorblock/bvid.ts
+  var XOR_CODE = 23442827791579n;
+  var MAX_AID = 1n << 51n;
+  var BASE = 58n;
+  var ALPHABET = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf";
+  var CHAR_MAP = /* @__PURE__ */ new Map();
+  for (let i = 0; i < ALPHABET.length; i += 1) {
+    CHAR_MAP.set(ALPHABET[i], BigInt(i));
+  }
+  function aidToBvid(aidInput) {
+    const aid = typeof aidInput === "bigint" ? aidInput : BigInt(aidInput);
+    if (aid <= 0n || aid >= MAX_AID) {
+      throw new RangeError(`aid out of valid range: ${aid.toString()}`);
+    }
+    const chars = ["B", "V", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0"];
+    let idx = 11;
+    let tmp = (MAX_AID | aid) ^ XOR_CODE;
+    while (tmp > 0n && idx >= 3) {
+      chars[idx] = ALPHABET[Number(tmp % BASE)];
+      tmp /= BASE;
+      idx -= 1;
+    }
+    const t3 = chars[3];
+    chars[3] = chars[9];
+    chars[9] = t3;
+    const t4 = chars[4];
+    chars[4] = chars[7];
+    chars[7] = t4;
+    return chars.join("");
+  }
+
+  // src/sponsorblock/client.ts
+  var CACHE_STORE_KEY = "bsb:cache:v1";
+  var LATEST_PREFIX = "bsb:latest:";
+  var MAX_CACHE_ENTRIES = 30;
+  var CACHE_TTL_MS = 10 * 60 * 1e3;
+  var LATEST_TTL_MS = 15 * 1e3;
+  var BSB_TIMEOUT_MS = 3e3;
+  function normalizeBsbServer(raw) {
+    if (typeof raw !== "string") {
+      return DEFAULT_BSB_SERVER;
+    }
+    let candidate = raw.trim();
+    if (!candidate) {
+      return DEFAULT_BSB_SERVER;
+    }
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(candidate);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme !== "http" && scheme !== "https") {
+        return DEFAULT_BSB_SERVER;
+      }
+      if (!/^https?:\/\//i.test(candidate)) {
+        return DEFAULT_BSB_SERVER;
+      }
+    } else {
+      candidate = `https://${candidate}`;
+    }
+    const parsed = /^(https?):\/\/([^/\s?#]+)(\/[^\s?#]*)?$/i.exec(candidate);
+    if (!parsed) {
+      return DEFAULT_BSB_SERVER;
+    }
+    const protocol = parsed[1].toLowerCase();
+    const host = parsed[2];
+    const pathPart = (parsed[3] ?? "").replace(/\/+$/, "");
+    if (!host || host.includes("@")) {
+      return DEFAULT_BSB_SERVER;
+    }
+    return `${protocol}://${host}${pathPart}`;
+  }
+  function buildSkipSegmentsUrl(serverRaw, bvid, categories) {
+    const base = normalizeBsbServer(serverRaw);
+    const cats = categories.length > 0 ? categories : ["sponsor"];
+    return `${base}/api/skipSegments?videoID=${encodeURIComponent(bvid)}&categories=${encodeURIComponent(
+      JSON.stringify(cats)
+    )}`;
+  }
+  function parseAndMergeSegments(rawBody, requestCid) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const reqCidStr = requestCid && requestCid !== "0" ? String(requestCid) : "";
+    const valid = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      if (rec.actionType !== "skip") continue;
+      if (!Array.isArray(rec.segment) || rec.segment.length < 2) continue;
+      const start = Number(rec.segment[0]);
+      const end = Number(rec.segment[1]);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end - start < 1) {
+        continue;
+      }
+      const itemCidRaw = rec.cid;
+      const itemCidStr = itemCidRaw !== void 0 && itemCidRaw !== null && String(itemCidRaw) !== "0" ? String(itemCidRaw).trim() : "";
+      if (reqCidStr && itemCidStr && itemCidStr !== reqCidStr) {
+        continue;
+      }
+      valid.push({
+        start,
+        end,
+        category: typeof rec.category === "string" && rec.category ? rec.category : "sponsor",
+        uuid: typeof rec.UUID === "string" ? rec.UUID : void 0
+      });
+    }
+    if (valid.length <= 1) {
+      return valid;
+    }
+    valid.sort((a, b) => a.start - b.start || a.end - b.end);
+    const merged = [];
+    for (const seg of valid) {
+      const prev = merged[merged.length - 1];
+      if (prev && seg.start <= prev.end) {
+        if (seg.end > prev.end) {
+          prev.end = seg.end;
+        }
+      } else {
+        merged.push({ ...seg });
+      }
+    }
+    return merged;
+  }
+  function makeCacheKey(server, categories, bvid, cid) {
+    return `${server}|${categories.join(",")}|${bvid}|${cid || "0"}`;
+  }
+  function readCacheMap(now) {
+    const raw = storeRead(CACHE_STORE_KEY);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && typeof v === "object" && Array.isArray(v.segments) && typeof v.ts === "number" && now - v.ts < CACHE_TTL_MS) {
+          out[k] = v;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+  function writeCacheMap(map) {
+    const entries = Object.entries(map);
+    if (entries.length > MAX_CACHE_ENTRIES) {
+      entries.sort((a, b) => a[1].ts - b[1].ts);
+      const trimmed = entries.slice(entries.length - MAX_CACHE_ENTRIES);
+      const bounded = {};
+      for (const [k, v] of trimmed) {
+        bounded[k] = v;
+      }
+      storeWrite(CACHE_STORE_KEY, JSON.stringify(bounded));
+      return;
+    }
+    storeWrite(CACHE_STORE_KEY, JSON.stringify(map));
+  }
+  function readCachedSegments(serverRaw, categories, bvid, cid, now = Date.now()) {
+    const server = normalizeBsbServer(serverRaw);
+    const key = makeCacheKey(server, categories, bvid, cid);
+    const map = readCacheMap(now);
+    const entry = map[key];
+    if (!entry) return null;
+    entry.ts = now;
+    writeCacheMap(map);
+    return entry.segments;
+  }
+  function writeCachedSegments(serverRaw, categories, bvid, cid, segments, now = Date.now()) {
+    const server = normalizeBsbServer(serverRaw);
+    const key = makeCacheKey(server, categories, bvid, cid);
+    const map = readCacheMap(now);
+    map[key] = { segments, ts: now };
+    writeCacheMap(map);
+  }
+  function writeLatestContext(kind, ctx) {
+    storeWrite(`${LATEST_PREFIX}${kind}`, JSON.stringify(ctx));
+  }
+  async function fetchSegmentsForVideo(config, bvid, cid, logger, now = Date.now()) {
+    const cached = readCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, now);
+    if (cached !== null) {
+      logger.debug(`SponsorBlock cache hit for ${bvid} (cid=${cid}): ${cached.length} segments`);
+      return cached;
+    }
+    const url = buildSkipSegmentsUrl(config.bsbServer, bvid, config.bsbCategories);
+    logger.debug(`Fetching SponsorBlock segments: ${url}`);
+    const res = await httpGet(url, { Accept: "application/json" }, BSB_TIMEOUT_MS);
+    if (res.error) {
+      logger.warn(`SponsorBlock fetch failed for ${bvid}:`, res.error);
+      return [];
+    }
+    if (res.status === 404) {
+      writeCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, [], now);
+      logger.debug(`SponsorBlock no segments (404) for ${bvid}`);
+      return [];
+    }
+    if (res.status !== 200) {
+      logger.warn(`SponsorBlock unexpected HTTP ${res.status} for ${bvid}`);
+      return [];
+    }
+    const segments = parseAndMergeSegments(res.body, cid);
+    writeCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, segments, now);
+    logger.info(`SponsorBlock fetched ${segments.length} segment(s) for ${bvid} (cid=${cid})`);
+    return segments;
+  }
+
+  // src/handlers/sponsorblock.ts
+  function decodeViewProgressReq(reqBody) {
+    const frame = unwrapGrpcFrame(reqBody);
+    if (!frame || frame.payload.length === 0) return null;
+    try {
+      const fields = decodeFields(frame.payload);
+      const aid = getFirstVarint(fields, 1);
+      const cid = getFirstVarint(fields, 2) ?? 0n;
+      if (!aid || aid <= 0n) return null;
+      return { aid, cid };
+    } catch {
+      return null;
+    }
+  }
+  function decodeDmSegMobileReq(reqBody) {
+    const frame = unwrapGrpcFrame(reqBody);
+    if (!frame || frame.payload.length === 0) return null;
+    try {
+      const fields = decodeFields(frame.payload);
+      const pid = getFirstVarint(fields, 1);
+      const oid = getFirstVarint(fields, 2) ?? 0n;
+      const dmType = getFirstVarint(fields, 3);
+      const segIdx = getFirstVarint(fields, 4) ?? 1n;
+      if (dmType !== 1n || !pid || pid <= 0n) return null;
+      const segmentIndex = segIdx >= 1n ? Number(segIdx) : 1;
+      return { aid: pid, cid: oid, segmentIndex };
+    } catch {
+      return null;
+    }
+  }
+  async function handleSponsorBlockRequest(url, reqBody, config, logger) {
+    if (!config.enableSponsorBlock) return;
+    const isDmSeg = url.includes("/bilibili.community.service.dm.v1.DM/DmSegMobile");
+    const isViewProgress = url.includes("/bilibili.app.viewunite.v1.View/ViewProgress") || url.includes("/bilibili.app.view.v1.View/ViewProgress");
+    if (!isDmSeg && !isViewProgress) return;
+    if (isDmSeg && !config.bsbDanmakuHint) return;
+    let kind;
+    let aid;
+    let cid;
+    let segmentIndex;
+    if (isDmSeg) {
+      const decoded = decodeDmSegMobileReq(reqBody);
+      if (!decoded) return;
+      kind = "dmseg";
+      aid = decoded.aid;
+      cid = decoded.cid;
+      segmentIndex = decoded.segmentIndex;
+    } else {
+      const decoded = decodeViewProgressReq(reqBody);
+      if (!decoded) return;
+      kind = "viewprogress";
+      aid = decoded.aid;
+      cid = decoded.cid;
+    }
+    let bvid;
+    try {
+      bvid = aidToBvid(aid);
+    } catch (err2) {
+      logger.warn("Failed to convert aid to bvid:", err2);
+      return;
+    }
+    const cidStr = cid.toString();
+    writeLatestContext(kind, {
+      bvid,
+      aid: aid.toString(),
+      cid: cidStr,
+      segmentIndex,
+      ts: Date.now()
+    });
+    await fetchSegmentsForVideo(config, bvid, cidStr, logger);
+  }
+
+  // src/entries/bilibili.request.ts
+  async function main() {
+    const config = parseArguments(typeof $argument !== "undefined" ? $argument : void 0);
+    const logger = createLogger(config.logLevel, "BiliReq");
+    try {
+      const url = typeof $request !== "undefined" && typeof $request.url === "string" ? $request.url : "";
+      if (!url) {
+        safeDone({});
+        return;
+      }
+      await handleSponsorBlockRequest(url, $request?.body, config, logger);
+    } catch (err2) {
+      logger.error("Request handler error:", err2);
+    }
+    safeDone({});
+  }
+  main().catch((err2) => {
+    try {
+      console.log(`[BiliReq][ERROR] Unhandled failure: ${String(err2)}`);
+    } catch {
+    }
+    safeDone({});
+  });
+})();

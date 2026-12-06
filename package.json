@@ -1,0 +1,23 @@
+{
+  "name": "loon-bilibili-plugin",
+  "version": "1.0.0",
+  "description": "Clean-room MIT-licensed Loon plugin for Bilibili ad blocking, teenager-popup removal, and SponsorBlock integration.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "lint:plugin": "node scripts/validate-plugin.mjs",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run build && npm run lint:plugin && npm test"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}
