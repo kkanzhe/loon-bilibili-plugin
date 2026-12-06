@@ -276,6 +276,16 @@
       return false;
     }
   }
+  function storeDelete(key) {
+    try {
+      if (typeof $persistentStore === "undefined" || typeof $persistentStore.write !== "function") {
+        return false;
+      }
+      return Boolean($persistentStore.write(null, key));
+    } catch {
+      return false;
+    }
+  }
   function safeDone(result) {
     if (typeof $done === "function") {
       $done(result ?? {});
@@ -1156,6 +1166,10 @@
   }
   function writeCacheMap(map) {
     const entries = Object.entries(map);
+    if (entries.length === 0) {
+      storeDelete(CACHE_STORE_KEY);
+      return;
+    }
     if (entries.length > MAX_CACHE_ENTRIES) {
       entries.sort((a, b) => a[1].ts - b[1].ts);
       const trimmed = entries.slice(entries.length - MAX_CACHE_ENTRIES);
@@ -1215,9 +1229,9 @@
 
   // src/handlers/sponsorblock.ts
   var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
-  var TRACE_KEY_PREFIX = "bsb:t:v2:";
-  var TRACE_INDEX_KEY = "bsb:t:idx:v2";
-  var MAX_TRACE_INDEX_ENTRIES = 64;
+  var TRACE_SLOT_PREFIX = "bsb:tslot:v3:";
+  var TRACE_SLOT_COUNT = 32;
+  var MAX_RECORDS_PER_SLOT = 2;
   var TRACE_TTL_MS = 60 * 1e3;
   var TRACE_FUTURE_SKEW_MS = 5 * 1e3;
   var MIN_TRACE_ID_LEN = 8;
@@ -1282,111 +1296,139 @@
     if (/[\s\r\n\0]/.test(raw)) return null;
     return raw;
   }
-  function makeTraceStorageKey(endpointKind, traceId) {
-    return `${TRACE_KEY_PREFIX}${endpointKind}:${traceId}`;
+  function hash32Fnv1a(input) {
+    let h = 2166136261;
+    for (let i = 0; i < input.length; i += 1) {
+      h ^= input.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+  function makeTraceCompoundKey(endpointKind, traceId) {
+    return `${endpointKind}:${traceId}`;
+  }
+  function getTraceSlotIndex(endpointKind, traceId) {
+    return hash32Fnv1a(makeTraceCompoundKey(endpointKind, traceId)) & TRACE_SLOT_COUNT - 1;
   }
   function isValidTraceTimestamp(ts, now) {
     return typeof ts === "number" && Number.isFinite(ts) && ts <= now + TRACE_FUTURE_SKEW_MS && now - ts < TRACE_TTL_MS;
   }
-  function parseStoredTraceRecord(raw) {
-    if (!raw) return null;
+  function parseSlotRecordItem(rawItem, now) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return null;
+    const rec = rawItem;
+    if (typeof rec.k !== "string" || rec.k.length === 0) return null;
+    if (!isValidTraceTimestamp(rec.ts, now)) return null;
+    if (rec.conflict === true) {
+      return { k: rec.k, conflict: true, ts: rec.ts };
+    }
+    if (rec.consumed === true) {
+      return { k: rec.k, consumed: true, ts: rec.ts };
+    }
+    if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
+      return {
+        k: rec.k,
+        aid: rec.aid,
+        bvid: rec.bvid,
+        cid: rec.cid,
+        segmentIndex: rec.segmentIndex,
+        ts: rec.ts
+      };
+    }
+    return null;
+  }
+  function parseAndFilterSlot(raw, now) {
+    if (raw === null) {
+      return { records: [], hadData: false, dirty: false };
+    }
+    if (raw.length === 0) {
+      return { records: [], hadData: true, dirty: true };
+    }
     try {
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-      const rec = parsed;
-      if (typeof rec.ts !== "number" || !Number.isFinite(rec.ts)) return null;
-      if (rec.conflict === true) {
-        return { conflict: true, ts: rec.ts };
+      if (!Array.isArray(parsed)) {
+        return { records: [], hadData: true, dirty: true };
       }
-      if (rec.consumed === true) {
-        return { consumed: true, ts: rec.ts };
+      const records = [];
+      const seen = /* @__PURE__ */ new Set();
+      let dirty = false;
+      for (const item of parsed) {
+        const valid = parseSlotRecordItem(item, now);
+        if (!valid || seen.has(valid.k)) {
+          dirty = true;
+          continue;
+        }
+        seen.add(valid.k);
+        records.push(valid);
       }
-      if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
-        return {
-          aid: rec.aid,
-          bvid: rec.bvid,
-          cid: rec.cid,
-          segmentIndex: rec.segmentIndex,
-          ts: rec.ts
-        };
-      }
-      return null;
+      return { records, hadData: true, dirty };
     } catch {
-      return null;
+      return { records: [], hadData: true, dirty: true };
     }
   }
   function identitiesEqual(a, b) {
     return a.aid === b.aid && a.bvid === b.bvid && a.cid === b.cid && a.segmentIndex === b.segmentIndex;
   }
-  function maintainTraceCleanupIndex(activeKey, now) {
-    try {
-      const raw = storeRead(TRACE_INDEX_KEY);
-      let list = [];
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (item && typeof item === "object" && typeof item.key === "string" && typeof item.ts === "number" && Number.isFinite(item.ts)) {
-              list.push({
-                key: item.key,
-                ts: item.ts
-              });
-            }
-          }
-        }
+  function sweepExpiredOtherSlots(skipSlot, now) {
+    for (let s = 0; s < TRACE_SLOT_COUNT; s += 1) {
+      if (s === skipSlot) continue;
+      const slotKey = `${TRACE_SLOT_PREFIX}${s}`;
+      const raw = storeRead(slotKey);
+      if (raw === null) continue;
+      const parsed = parseAndFilterSlot(raw, now);
+      if (parsed.records.length === 0) {
+        storeDelete(slotKey);
+      } else if (parsed.dirty) {
+        storeWrite(slotKey, JSON.stringify(parsed.records));
       }
-      const kept = [];
-      for (const item of list) {
-        if (item.key === activeKey) continue;
-        if (now - item.ts >= TRACE_TTL_MS) {
-          const rec = parseStoredTraceRecord(storeRead(item.key));
-          if (!rec || !isValidTraceTimestamp(rec.ts, now)) {
-            storeWrite(item.key, "");
-          } else {
-            kept.push({ key: item.key, ts: rec.ts });
-          }
-        } else {
-          kept.push(item);
-        }
-      }
-      kept.push({ key: activeKey, ts: now });
-      if (kept.length > MAX_TRACE_INDEX_ENTRIES) {
-        kept.sort((a, b) => a.ts - b.ts);
-        const overflow = kept.splice(0, kept.length - MAX_TRACE_INDEX_ENTRIES);
-        for (const old of overflow) {
-          if (old.key !== activeKey) {
-            const rec = parseStoredTraceRecord(storeRead(old.key));
-            if (!rec || !isValidTraceTimestamp(rec.ts, now)) {
-              storeWrite(old.key, "");
-            }
-          }
-        }
-      }
-      storeWrite(TRACE_INDEX_KEY, JSON.stringify(kept));
-    } catch {
     }
   }
   function recordTraceIdentity(endpointKind, traceId, identity, now = Date.now()) {
-    const key = makeTraceStorageKey(endpointKind, traceId);
-    const existing = parseStoredTraceRecord(storeRead(key));
-    if (existing && isValidTraceTimestamp(existing.ts, now)) {
+    const compoundKey = makeTraceCompoundKey(endpointKind, traceId);
+    const slotIdx = getTraceSlotIndex(endpointKind, traceId);
+    const slotKey = `${TRACE_SLOT_PREFIX}${slotIdx}`;
+    sweepExpiredOtherSlots(slotIdx, now);
+    const parsed = parseAndFilterSlot(storeRead(slotKey), now);
+    const records = [...parsed.records];
+    const existingIdx = records.findIndex((r) => r.k === compoundKey);
+    if (existingIdx !== -1) {
+      const existing = records[existingIdx];
       if (existing.conflict === true || existing.consumed === true || !identitiesEqual(existing, identity)) {
-        storeWrite(key, JSON.stringify({ conflict: true, ts: now }));
-        maintainTraceCleanupIndex(key, now);
+        records[existingIdx] = { k: compoundKey, conflict: true, ts: now };
+        const ok = storeWrite(slotKey, JSON.stringify(records));
+        if (!ok) {
+          storeDelete(slotKey);
+        }
         return;
       }
-    }
-    storeWrite(
-      key,
-      JSON.stringify({
+      records[existingIdx] = {
+        k: compoundKey,
         aid: identity.aid,
         bvid: identity.bvid,
         cid: identity.cid,
         segmentIndex: identity.segmentIndex,
         ts: now
-      })
-    );
-    maintainTraceCleanupIndex(key, now);
+      };
+      storeWrite(slotKey, JSON.stringify(records));
+      return;
+    }
+    records.push({
+      k: compoundKey,
+      aid: identity.aid,
+      bvid: identity.bvid,
+      cid: identity.cid,
+      segmentIndex: identity.segmentIndex,
+      ts: now
+    });
+    while (records.length > MAX_RECORDS_PER_SLOT) {
+      let oldestIdx = 0;
+      for (let i = 1; i < records.length; i += 1) {
+        if (records[i].ts < records[oldestIdx].ts) {
+          oldestIdx = i;
+        }
+      }
+      records.splice(oldestIdx, 1);
+    }
+    storeWrite(slotKey, JSON.stringify(records));
   }
   function decodeViewProgressReq(reqBody) {
     const frame = unwrapGrpcFrame(reqBody);

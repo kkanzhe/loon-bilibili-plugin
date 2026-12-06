@@ -343,6 +343,17 @@ export function storeWrite(key: string, value: string): boolean {
   }
 }
 
+export function storeDelete(key: string): boolean {
+  try {
+    if (typeof $persistentStore === 'undefined' || typeof $persistentStore.write !== 'function') {
+      return false;
+    }
+    return Boolean($persistentStore.write(null, key));
+  } catch {
+    return false;
+  }
+}
+
 export function notify(title: string, subtitle: string, content: string): boolean {
   try {
     if (typeof $notification === 'undefined' || typeof $notification.post !== 'function') {

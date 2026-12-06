@@ -1,5 +1,6 @@
 import {
   notify,
+  storeDelete,
   storeRead,
   storeWrite,
   type Logger,
@@ -37,31 +38,27 @@ export interface ResolvedVideoIdentity {
 
 export type SponsorBlockEndpointKind = 'view_progress' | 'dm_seg';
 
-interface ActiveTraceRecord extends ResolvedVideoIdentity {
+interface ActiveSlotRecord extends ResolvedVideoIdentity {
+  k: string;
   ts: number;
   consumed?: false;
   conflict?: false;
 }
 
-interface TombstoneTraceRecord {
+interface TombstoneSlotRecord {
+  k: string;
   ts: number;
   consumed?: true;
   conflict?: true;
 }
 
-type StoredTraceRecord = ActiveTraceRecord | TombstoneTraceRecord;
-
-interface TraceIndexEntry {
-  key: string;
-  ts: number;
-}
-
+type StoredSlotRecord = ActiveSlotRecord | TombstoneSlotRecord;
 type NotifyDedupMap = Record<string, number>;
 
 const BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
-const TRACE_KEY_PREFIX = 'bsb:t:v2:';
-const TRACE_INDEX_KEY = 'bsb:t:idx:v2';
-const MAX_TRACE_INDEX_ENTRIES = 64;
+export const TRACE_SLOT_PREFIX = 'bsb:tslot:v3:';
+export const TRACE_SLOT_COUNT = 32;
+export const MAX_RECORDS_PER_SLOT = 2;
 const TRACE_TTL_MS = 60 * 1000;
 const TRACE_FUTURE_SKEW_MS = 5 * 1000;
 const MIN_TRACE_ID_LEN = 8;
@@ -140,8 +137,25 @@ export function extractValidTraceId(headers: Record<string, string> | undefined)
   return raw;
 }
 
+function hash32Fnv1a(input: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function makeTraceCompoundKey(endpointKind: SponsorBlockEndpointKind, traceId: string): string {
+  return `${endpointKind}:${traceId}`;
+}
+
+export function getTraceSlotIndex(endpointKind: SponsorBlockEndpointKind, traceId: string): number {
+  return hash32Fnv1a(makeTraceCompoundKey(endpointKind, traceId)) & (TRACE_SLOT_COUNT - 1);
+}
+
 export function makeTraceStorageKey(endpointKind: SponsorBlockEndpointKind, traceId: string): string {
-  return `${TRACE_KEY_PREFIX}${endpointKind}:${traceId}`;
+  return `${TRACE_SLOT_PREFIX}${getTraceSlotIndex(endpointKind, traceId)}`;
 }
 
 function isValidTraceTimestamp(ts: unknown, now: number): ts is number {
@@ -153,43 +167,79 @@ function isValidTraceTimestamp(ts: unknown, now: number): ts is number {
   );
 }
 
-function parseStoredTraceRecord(raw: string | null): StoredTraceRecord | null {
-  if (!raw) return null;
+function parseSlotRecordItem(rawItem: unknown, now: number): StoredSlotRecord | null {
+  if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return null;
+  const rec = rawItem as Record<string, unknown>;
+  if (typeof rec.k !== 'string' || rec.k.length === 0) return null;
+  if (!isValidTraceTimestamp(rec.ts, now)) return null;
+
+  if (rec.conflict === true) {
+    return { k: rec.k, conflict: true, ts: rec.ts };
+  }
+  if (rec.consumed === true) {
+    return { k: rec.k, consumed: true, ts: rec.ts };
+  }
+  if (
+    typeof rec.aid === 'string' &&
+    parsePositiveBigInt(rec.aid) !== null &&
+    typeof rec.bvid === 'string' &&
+    BVID_REGEX.test(rec.bvid) &&
+    typeof rec.cid === 'string' &&
+    parsePositiveBigInt(rec.cid) !== null &&
+    typeof rec.segmentIndex === 'number' &&
+    Number.isInteger(rec.segmentIndex) &&
+    rec.segmentIndex >= 1
+  ) {
+    return {
+      k: rec.k,
+      aid: rec.aid,
+      bvid: rec.bvid,
+      cid: rec.cid,
+      segmentIndex: rec.segmentIndex,
+      ts: rec.ts,
+    };
+  }
+  return null;
+}
+
+function parseAndFilterSlot(
+  raw: string | null,
+  now: number
+): { records: StoredSlotRecord[]; hadData: boolean; dirty: boolean } {
+  if (raw === null) {
+    return { records: [], hadData: false, dirty: false };
+  }
+  if (raw.length === 0) {
+    return { records: [], hadData: true, dirty: true };
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const rec = parsed as Record<string, unknown>;
-    if (typeof rec.ts !== 'number' || !Number.isFinite(rec.ts)) return null;
-
-    if (rec.conflict === true) {
-      return { conflict: true, ts: rec.ts };
+    if (!Array.isArray(parsed)) {
+      return { records: [], hadData: true, dirty: true };
     }
-    if (rec.consumed === true) {
-      return { consumed: true, ts: rec.ts };
+    const records: StoredSlotRecord[] = [];
+    const seen = new Set<string>();
+    let dirty = false;
+    for (const item of parsed) {
+      const valid = parseSlotRecordItem(item, now);
+      if (!valid || seen.has(valid.k)) {
+        dirty = true;
+        continue;
+      }
+      seen.add(valid.k);
+      records.push(valid);
     }
-    if (
-      typeof rec.aid === 'string' &&
-      parsePositiveBigInt(rec.aid) !== null &&
-      typeof rec.bvid === 'string' &&
-      BVID_REGEX.test(rec.bvid) &&
-      typeof rec.cid === 'string' &&
-      parsePositiveBigInt(rec.cid) !== null &&
-      typeof rec.segmentIndex === 'number' &&
-      Number.isInteger(rec.segmentIndex) &&
-      rec.segmentIndex >= 1
-    ) {
-      return {
-        aid: rec.aid,
-        bvid: rec.bvid,
-        cid: rec.cid,
-        segmentIndex: rec.segmentIndex,
-        ts: rec.ts,
-      };
-    }
-    return null;
+    return { records, hadData: true, dirty };
   } catch {
-    return null;
+    return { records: [], hadData: true, dirty: true };
   }
+}
+
+function writeOrDeleteSlot(slotKey: string, records: StoredSlotRecord[]): boolean {
+  if (records.length === 0) {
+    return storeDelete(slotKey);
+  }
+  return storeWrite(slotKey, JSON.stringify(records));
 }
 
 function identitiesEqual(a: ResolvedVideoIdentity, b: ResolvedVideoIdentity): boolean {
@@ -202,67 +252,21 @@ function identitiesEqual(a: ResolvedVideoIdentity, b: ResolvedVideoIdentity): bo
 }
 
 /**
- * Advisory-only cleanup index for expired per-request trace keys.
- * Index state never gates correctness of any individual `bsb:t:v2:*` key.
+ * Lightweight sweep across the other 31 fixed slots to physically delete expired slots
+ * via Loon's official `$persistentStore.write(null, key)` contract.
  */
-function maintainTraceCleanupIndex(activeKey: string, now: number): void {
-  try {
-    const raw = storeRead(TRACE_INDEX_KEY);
-    let list: TraceIndexEntry[] = [];
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          if (
-            item &&
-            typeof item === 'object' &&
-            typeof (item as TraceIndexEntry).key === 'string' &&
-            typeof (item as TraceIndexEntry).ts === 'number' &&
-            Number.isFinite((item as TraceIndexEntry).ts)
-          ) {
-            list.push({
-              key: (item as TraceIndexEntry).key,
-              ts: (item as TraceIndexEntry).ts,
-            });
-          }
-        }
-      }
+function sweepExpiredOtherSlots(skipSlot: number, now: number): void {
+  for (let s = 0; s < TRACE_SLOT_COUNT; s += 1) {
+    if (s === skipSlot) continue;
+    const slotKey = `${TRACE_SLOT_PREFIX}${s}`;
+    const raw = storeRead(slotKey);
+    if (raw === null) continue;
+    const parsed = parseAndFilterSlot(raw, now);
+    if (parsed.records.length === 0) {
+      storeDelete(slotKey);
+    } else if (parsed.dirty) {
+      storeWrite(slotKey, JSON.stringify(parsed.records));
     }
-
-    const kept: TraceIndexEntry[] = [];
-    for (const item of list) {
-      if (item.key === activeKey) continue;
-      if (now - item.ts >= TRACE_TTL_MS) {
-        // Re-check the independent key before clearing so stale index metadata can never erase a live key.
-        const rec = parseStoredTraceRecord(storeRead(item.key));
-        if (!rec || !isValidTraceTimestamp(rec.ts, now)) {
-          storeWrite(item.key, '');
-        } else {
-          kept.push({ key: item.key, ts: rec.ts });
-        }
-      } else {
-        kept.push(item);
-      }
-    }
-    kept.push({ key: activeKey, ts: now });
-
-    if (kept.length > MAX_TRACE_INDEX_ENTRIES) {
-      kept.sort((a, b) => a.ts - b.ts);
-      const overflow = kept.splice(0, kept.length - MAX_TRACE_INDEX_ENTRIES);
-      for (const old of overflow) {
-        if (old.key !== activeKey) {
-          // Only clear overflow key if it is actually expired; never evict a live independent key
-          const rec = parseStoredTraceRecord(storeRead(old.key));
-          if (!rec || !isValidTraceTimestamp(rec.ts, now)) {
-            storeWrite(old.key, '');
-          }
-        }
-      }
-    }
-
-    storeWrite(TRACE_INDEX_KEY, JSON.stringify(kept));
-  } catch {
-    // Advisory index maintenance must never break independent key storage
   }
 }
 
@@ -272,33 +276,67 @@ export function recordTraceIdentity(
   identity: ResolvedVideoIdentity,
   now = Date.now()
 ): void {
-  const key = makeTraceStorageKey(endpointKind, traceId);
-  const existing = parseStoredTraceRecord(storeRead(key));
+  const compoundKey = makeTraceCompoundKey(endpointKind, traceId);
+  const slotIdx = getTraceSlotIndex(endpointKind, traceId);
+  const slotKey = `${TRACE_SLOT_PREFIX}${slotIdx}`;
 
-  if (existing && isValidTraceTimestamp(existing.ts, now)) {
+  sweepExpiredOtherSlots(slotIdx, now);
+
+  const parsed = parseAndFilterSlot(storeRead(slotKey), now);
+  const records = [...parsed.records];
+  const existingIdx = records.findIndex((r) => r.k === compoundKey);
+
+  if (existingIdx !== -1) {
+    const existing = records[existingIdx]!;
     if (
       existing.conflict === true ||
       existing.consumed === true ||
-      !identitiesEqual(existing as ActiveTraceRecord, identity)
+      !identitiesEqual(existing as ActiveSlotRecord, identity)
     ) {
-      // Conflicting identity or post-consume reuse under same traceId: poison with conflict tombstone
-      storeWrite(key, JSON.stringify({ conflict: true, ts: now }));
-      maintainTraceCleanupIndex(key, now);
+      // Conflicting identity or post-consume reuse under same traceId:
+      // erase identity fields and persist conflict tombstone; if write fails,
+      // physically delete the slot so stale identity can never be used.
+      records[existingIdx] = { k: compoundKey, conflict: true, ts: now };
+      const ok = storeWrite(slotKey, JSON.stringify(records));
+      if (!ok) {
+        storeDelete(slotKey);
+      }
       return;
     }
-  }
 
-  storeWrite(
-    key,
-    JSON.stringify({
+    // Legitimate retry of exact same unconsumed request: refresh timestamp
+    records[existingIdx] = {
+      k: compoundKey,
       aid: identity.aid,
       bvid: identity.bvid,
       cid: identity.cid,
       segmentIndex: identity.segmentIndex,
       ts: now,
-    })
-  );
-  maintainTraceCleanupIndex(key, now);
+    };
+    storeWrite(slotKey, JSON.stringify(records));
+    return;
+  }
+
+  records.push({
+    k: compoundKey,
+    aid: identity.aid,
+    bvid: identity.bvid,
+    cid: identity.cid,
+    segmentIndex: identity.segmentIndex,
+    ts: now,
+  });
+
+  while (records.length > MAX_RECORDS_PER_SLOT) {
+    let oldestIdx = 0;
+    for (let i = 1; i < records.length; i += 1) {
+      if (records[i]!.ts < records[oldestIdx]!.ts) {
+        oldestIdx = i;
+      }
+    }
+    records.splice(oldestIdx, 1);
+  }
+
+  storeWrite(slotKey, JSON.stringify(records));
 }
 
 export function consumeTraceIdentity(
@@ -306,28 +344,49 @@ export function consumeTraceIdentity(
   traceId: string,
   now = Date.now()
 ): ResolvedVideoIdentity | null {
-  const key = makeTraceStorageKey(endpointKind, traceId);
-  const existing = parseStoredTraceRecord(storeRead(key));
-  if (!existing || !isValidTraceTimestamp(existing.ts, now)) {
+  const compoundKey = makeTraceCompoundKey(endpointKind, traceId);
+  const slotKey = makeTraceStorageKey(endpointKind, traceId);
+  const raw = storeRead(slotKey);
+  if (raw === null) {
     return null;
   }
+
+  const parsed = parseAndFilterSlot(raw, now);
+  const records = [...parsed.records];
+  const idx = records.findIndex((r) => r.k === compoundKey);
+
+  if (idx === -1) {
+    // Target record expired or absent: physically clean/delete slot if dirty or now empty.
+    if (parsed.dirty || records.length === 0) {
+      writeOrDeleteSlot(slotKey, records);
+    }
+    return null;
+  }
+
+  const existing = records[idx]!;
   if (existing.conflict === true || existing.consumed === true) {
+    if (parsed.dirty) {
+      writeOrDeleteSlot(slotKey, records);
+    }
     return null;
   }
 
-  const active = existing as ActiveTraceRecord;
-  // Strictly enforce 1:1 single-use consumption: only return identity if consumed marker persists.
-  const marked = storeWrite(key, JSON.stringify({ consumed: true, ts: active.ts }));
-  if (!marked) {
-    return null;
-  }
-
-  return {
+  const active = existing as ActiveSlotRecord;
+  const resolved: ResolvedVideoIdentity = {
     aid: active.aid,
     bvid: active.bvid,
     cid: active.cid,
     segmentIndex: active.segmentIndex,
   };
+
+  // Wipe video identity fields in place and keep only consumed tombstone + original ts.
+  records[idx] = { k: compoundKey, consumed: true, ts: active.ts };
+  const marked = storeWrite(slotKey, JSON.stringify(records));
+  if (!marked) {
+    return null;
+  }
+
+  return resolved;
 }
 
 function readNotifyDedupMap(now: number): NotifyDedupMap {
@@ -350,6 +409,10 @@ function readNotifyDedupMap(now: number): NotifyDedupMap {
 
 function writeNotifyDedupMap(map: NotifyDedupMap): void {
   const entries = Object.entries(map);
+  if (entries.length === 0) {
+    storeDelete(NOTIFY_STORE_KEY);
+    return;
+  }
   if (entries.length > MAX_NOTIFY_ENTRIES) {
     entries.sort((a, b) => a[1] - b[1]);
     const trimmed = entries.slice(entries.length - MAX_NOTIFY_ENTRIES);

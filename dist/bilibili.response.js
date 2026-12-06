@@ -276,6 +276,16 @@
       return false;
     }
   }
+  function storeDelete(key) {
+    try {
+      if (typeof $persistentStore === "undefined" || typeof $persistentStore.write !== "function") {
+        return false;
+      }
+      return Boolean($persistentStore.write(null, key));
+    } catch {
+      return false;
+    }
+  }
   function notify(title, subtitle, content) {
     try {
       if (typeof $notification === "undefined" || typeof $notification.post !== "function") {
@@ -1933,7 +1943,23 @@
     "#CM#",
     "#PROMO#"
   ]);
-  var COMMERCIAL_COMMAND_DM_PATTERN = /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"app_package_name")/i;
+  var COMMERCIAL_COMMAND_DM_URL_PATTERN = /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com)/i;
+  var COMMERCIAL_COMMAND_DM_PATTERN = /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
+  var STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
+    "ad_id",
+    "creative_id",
+    "goods_id",
+    "ad_extra",
+    "app_package_name"
+  ];
+  var EXTRA_URL_KEYS = ["url", "link", "jump_url", "target_url"];
+  function hasNonEmptyValue(val) {
+    if (val === null || val === void 0 || val === false || val === 0) return false;
+    if (typeof val === "string") return val.trim().length > 0;
+    if (Array.isArray(val)) return val.length > 0;
+    if (typeof val === "object") return Object.keys(val).length > 0;
+    return true;
+  }
   function isCommercialCommandDm(bytes) {
     try {
       const fields = decodeFields(bytes);
@@ -1946,6 +1972,33 @@
       }
       const content = getLastString(fields, 5) ?? "";
       const extra = getLastString(fields, 9) ?? "";
+      const trimmedExtra = extra.trim();
+      if (trimmedExtra.startsWith("{") && trimmedExtra.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(trimmedExtra);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const obj = parsed;
+            if (obj.is_ad === true) {
+              return true;
+            }
+            for (const key of STRUCTURED_COMMERCIAL_EXTRA_KEYS) {
+              if (hasNonEmptyValue(obj[key])) {
+                return true;
+              }
+            }
+            for (const urlKey of EXTRA_URL_KEYS) {
+              const urlVal = obj[urlKey];
+              if (typeof urlVal === "string" && COMMERCIAL_COMMAND_DM_URL_PATTERN.test(urlVal)) {
+                return true;
+              }
+            }
+            if (obj.is_ad === false) {
+              return false;
+            }
+          }
+        } catch {
+        }
+      }
       return COMMERCIAL_COMMAND_DM_PATTERN.test(extra) || COMMERCIAL_COMMAND_DM_PATTERN.test(content);
     } catch {
       return false;
@@ -2156,6 +2209,10 @@
   }
   function writeCacheMap(map) {
     const entries = Object.entries(map);
+    if (entries.length === 0) {
+      storeDelete(CACHE_STORE_KEY);
+      return;
+    }
     if (entries.length > MAX_CACHE_ENTRIES) {
       entries.sort((a, b) => a[1].ts - b[1].ts);
       const trimmed = entries.slice(entries.length - MAX_CACHE_ENTRIES);
@@ -2550,7 +2607,8 @@
 
   // src/handlers/sponsorblock.ts
   var BVID_REGEX = /^BV1[0-9A-Za-z]{9}$/;
-  var TRACE_KEY_PREFIX = "bsb:t:v2:";
+  var TRACE_SLOT_PREFIX = "bsb:tslot:v3:";
+  var TRACE_SLOT_COUNT = 32;
   var TRACE_TTL_MS = 60 * 1e3;
   var TRACE_FUTURE_SKEW_MS = 5 * 1e3;
   var MIN_TRACE_ID_LEN = 8;
@@ -2617,59 +2675,120 @@
     if (/[\s\r\n\0]/.test(raw)) return null;
     return raw;
   }
+  function hash32Fnv1a(input) {
+    let h = 2166136261;
+    for (let i = 0; i < input.length; i += 1) {
+      h ^= input.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+  function makeTraceCompoundKey(endpointKind, traceId) {
+    return `${endpointKind}:${traceId}`;
+  }
+  function getTraceSlotIndex(endpointKind, traceId) {
+    return hash32Fnv1a(makeTraceCompoundKey(endpointKind, traceId)) & TRACE_SLOT_COUNT - 1;
+  }
   function makeTraceStorageKey(endpointKind, traceId) {
-    return `${TRACE_KEY_PREFIX}${endpointKind}:${traceId}`;
+    return `${TRACE_SLOT_PREFIX}${getTraceSlotIndex(endpointKind, traceId)}`;
   }
   function isValidTraceTimestamp(ts, now) {
     return typeof ts === "number" && Number.isFinite(ts) && ts <= now + TRACE_FUTURE_SKEW_MS && now - ts < TRACE_TTL_MS;
   }
-  function parseStoredTraceRecord(raw) {
-    if (!raw) return null;
+  function parseSlotRecordItem(rawItem, now) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return null;
+    const rec = rawItem;
+    if (typeof rec.k !== "string" || rec.k.length === 0) return null;
+    if (!isValidTraceTimestamp(rec.ts, now)) return null;
+    if (rec.conflict === true) {
+      return { k: rec.k, conflict: true, ts: rec.ts };
+    }
+    if (rec.consumed === true) {
+      return { k: rec.k, consumed: true, ts: rec.ts };
+    }
+    if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
+      return {
+        k: rec.k,
+        aid: rec.aid,
+        bvid: rec.bvid,
+        cid: rec.cid,
+        segmentIndex: rec.segmentIndex,
+        ts: rec.ts
+      };
+    }
+    return null;
+  }
+  function parseAndFilterSlot(raw, now) {
+    if (raw === null) {
+      return { records: [], hadData: false, dirty: false };
+    }
+    if (raw.length === 0) {
+      return { records: [], hadData: true, dirty: true };
+    }
     try {
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-      const rec = parsed;
-      if (typeof rec.ts !== "number" || !Number.isFinite(rec.ts)) return null;
-      if (rec.conflict === true) {
-        return { conflict: true, ts: rec.ts };
+      if (!Array.isArray(parsed)) {
+        return { records: [], hadData: true, dirty: true };
       }
-      if (rec.consumed === true) {
-        return { consumed: true, ts: rec.ts };
+      const records = [];
+      const seen = /* @__PURE__ */ new Set();
+      let dirty = false;
+      for (const item of parsed) {
+        const valid = parseSlotRecordItem(item, now);
+        if (!valid || seen.has(valid.k)) {
+          dirty = true;
+          continue;
+        }
+        seen.add(valid.k);
+        records.push(valid);
       }
-      if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
-        return {
-          aid: rec.aid,
-          bvid: rec.bvid,
-          cid: rec.cid,
-          segmentIndex: rec.segmentIndex,
-          ts: rec.ts
-        };
-      }
-      return null;
+      return { records, hadData: true, dirty };
     } catch {
-      return null;
+      return { records: [], hadData: true, dirty: true };
     }
   }
+  function writeOrDeleteSlot(slotKey, records) {
+    if (records.length === 0) {
+      return storeDelete(slotKey);
+    }
+    return storeWrite(slotKey, JSON.stringify(records));
+  }
   function consumeTraceIdentity(endpointKind, traceId, now = Date.now()) {
-    const key = makeTraceStorageKey(endpointKind, traceId);
-    const existing = parseStoredTraceRecord(storeRead(key));
-    if (!existing || !isValidTraceTimestamp(existing.ts, now)) {
+    const compoundKey = makeTraceCompoundKey(endpointKind, traceId);
+    const slotKey = makeTraceStorageKey(endpointKind, traceId);
+    const raw = storeRead(slotKey);
+    if (raw === null) {
       return null;
     }
+    const parsed = parseAndFilterSlot(raw, now);
+    const records = [...parsed.records];
+    const idx = records.findIndex((r) => r.k === compoundKey);
+    if (idx === -1) {
+      if (parsed.dirty || records.length === 0) {
+        writeOrDeleteSlot(slotKey, records);
+      }
+      return null;
+    }
+    const existing = records[idx];
     if (existing.conflict === true || existing.consumed === true) {
+      if (parsed.dirty) {
+        writeOrDeleteSlot(slotKey, records);
+      }
       return null;
     }
     const active = existing;
-    const marked = storeWrite(key, JSON.stringify({ consumed: true, ts: active.ts }));
-    if (!marked) {
-      return null;
-    }
-    return {
+    const resolved = {
       aid: active.aid,
       bvid: active.bvid,
       cid: active.cid,
       segmentIndex: active.segmentIndex
     };
+    records[idx] = { k: compoundKey, consumed: true, ts: active.ts };
+    const marked = storeWrite(slotKey, JSON.stringify(records));
+    if (!marked) {
+      return null;
+    }
+    return resolved;
   }
   function readNotifyDedupMap(now) {
     const raw = storeRead(NOTIFY_STORE_KEY);
@@ -2690,6 +2809,10 @@
   }
   function writeNotifyDedupMap(map) {
     const entries = Object.entries(map);
+    if (entries.length === 0) {
+      storeDelete(NOTIFY_STORE_KEY);
+      return;
+    }
     if (entries.length > MAX_NOTIFY_ENTRIES) {
       entries.sort((a, b) => a[1] - b[1]);
       const trimmed = entries.slice(entries.length - MAX_NOTIFY_ENTRIES);

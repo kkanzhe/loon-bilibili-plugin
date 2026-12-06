@@ -39,6 +39,8 @@ import {
   handleSponsorBlockResponse,
   makeTraceStorageKey,
   recordTraceIdentity,
+  TRACE_SLOT_COUNT,
+  TRACE_SLOT_PREFIX,
 } from '../src/handlers/sponsorblock.js';
 import { createLogger, DEFAULT_CONFIG } from '../src/loon/runtime.js';
 import { buildTeenagerModeStatusPayload, handleTeenagerJson } from '../src/handlers/teenager.js';
@@ -391,7 +393,8 @@ describe('Player & Comment ad handlers', () => {
     expect(pvuRes.changed).toBe(true);
     expect(hasField(decodeFields(getLastBytes(decodeFields(pvuRes.payload), 9)!), 2)).toBe(false);
 
-    // DmView: removes activity_meta (18), qoe (25), and commercial #MALL# CommandDm, while preserving #VOTE# & #ATTENTION#
+    // DmView: removes activity_meta (18), qoe (25), and commercial #MALL#/goods_id CommandDm,
+    // while preserving #VOTE#, #ATTENTION#, and #LINK# with explicit is_ad:false even when content mentions a domain
     const voteCmd = makeMessageField(1, [
       makeStringField(4, '#VOTE#'),
       makeStringField(5, '喜欢哪个选项'),
@@ -403,15 +406,33 @@ describe('Player & Comment ad handlers', () => {
       makeStringField(5, '关注UP主'),
       makeVarintField(6, 25000),
     ]);
+    const nonAdLinkCmd = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, 'jd.com 的 DNS 配置详解'),
+      makeVarintField(6, 30000),
+      makeStringField(9, '{"bvid":"BV1xx411c7mD","is_ad":false}'),
+    ]);
+    const disguisedGoodsLinkCmd = makeMessageField(1, [
+      makeStringField(4, '#LINK#'),
+      makeStringField(5, '普通标题'),
+      makeStringField(9, '{"is_ad":false,"goods_id":"998877"}'),
+    ]);
     const commercialCmd = makeMessageField(1, [
       makeStringField(4, '#MALL#'),
       makeStringField(5, '限时特惠'),
-      makeStringField(9, '{"url":"https://mall.bilibili.com/promo"}'),
+      makeStringField(9, '{"url":"https://mall.bilibili.com/promo","is_ad":false}'),
     ]);
     const dmRes = handleDmViewGrpc(
       encodeFields([
         makeBytesField(18, new Uint8Array([1])),
-        makeMessageField(22, [voteCmd, commercialCmd, attentionCmd, makeVarintField(2, 99)]),
+        makeMessageField(22, [
+          voteCmd,
+          commercialCmd,
+          nonAdLinkCmd,
+          disguisedGoodsLinkCmd,
+          attentionCmd,
+          makeVarintField(2, 99),
+        ]),
         makeBytesField(25, new Uint8Array([3])),
       ])
     );
@@ -422,8 +443,15 @@ describe('Player & Comment ad handlers', () => {
     const cmdFields = decodeFields(getLastBytes(dmFields, 22)!);
     const keptCmds = cmdFields
       .filter((f) => f.fieldNumber === 1)
-      .map((f) => getLastString(decodeFields(f.bytes!), 4));
-    expect(keptCmds).toEqual(['#VOTE#', '#ATTENTION#']);
+      .map((f) => ({
+        command: getLastString(decodeFields(f.bytes!), 4),
+        content: getLastString(decodeFields(f.bytes!), 5),
+      }));
+    expect(keptCmds).toEqual([
+      { command: '#VOTE#', content: '喜欢哪个选项' },
+      { command: '#LINK#', content: 'jd.com 的 DNS 配置详解' },
+      { command: '#ATTENTION#', content: '关注UP主' },
+    ]);
     expect(getLastVarint(cmdFields, 2)).toBe(99n);
   });
 
@@ -834,17 +862,26 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
     expect(decodeFields(seg1Again.payload).filter((f) => f.fieldNumber === 1)).toHaveLength(6);
   });
 
-  it('uses per-request independent trace keys, conflict tombstones, write-failure guards, pathname isolation, and notify-before-dedup', async () => {
-    const store = new Map<string, string>();
-    let failWrites = false;
+  it('uses fixed 32-slot trace keys with Loon null-delete contract, conflict tombstones, write-failure fallback, and 130-request physical bound', async () => {
+    // Strict Loon persistent storage contract adapter:
+    // - write(str, key) stores string (including "" — empty string does NOT delete key!)
+    // - ONLY write(null, key) or write(undefined, key) physically deletes the key
+    // - no automatic TTL
+    const backing: Record<string, string> = Object.create(null);
+    let failStringWrites = false;
     const prevStore = globalThis.$persistentStore;
     const prevNotify = globalThis.$notification;
     const prevHttp = globalThis.$httpClient;
     globalThis.$persistentStore = {
-      read: (k: string) => store.get(k) ?? null,
-      write: (v: string, k: string) => {
-        if (failWrites) return false;
-        store.set(k, v);
+      read: (k: string) => (Object.prototype.hasOwnProperty.call(backing, k) ? backing[k] : null),
+      write: (v: string | null | undefined, k?: string) => {
+        if (!k) return false;
+        if (v === null || v === undefined) {
+          delete backing[k];
+          return true;
+        }
+        if (failStringWrites) return false;
+        backing[k] = String(v);
         return true;
       },
     };
@@ -866,17 +903,16 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       const idA = { aid: '170001', bvid: 'BV17x411w7KC', cid: '1001', segmentIndex: 1 };
       const idB = { aid: '455017605', bvid: 'BV1Q541167Qg', cid: '2002', segmentIndex: 1 };
 
-      // 1) Independent per-request keys: two interleaved trace IDs store under distinct keys and never overwrite each other
+      // 1) Two interleaved trace IDs store and consume cleanly under fixed slot keys
       recordTraceIdentity('view_progress', 'trace-ind-11111111', idA, 1000);
       recordTraceIdentity('view_progress', 'trace-ind-22222222', idB, 1001);
-      expect(store.has(makeTraceStorageKey('view_progress', 'trace-ind-11111111'))).toBe(true);
-      expect(store.has(makeTraceStorageKey('view_progress', 'trace-ind-22222222'))).toBe(true);
-      // Endpoint kind isolation
+      expect(makeTraceStorageKey('view_progress', 'trace-ind-11111111').startsWith(TRACE_SLOT_PREFIX)).toBe(true);
       expect(consumeTraceIdentity('dm_seg', 'trace-ind-11111111', 2000)).toBeNull();
-      // Independent consumption in reverse order
       expect(consumeTraceIdentity('view_progress', 'trace-ind-22222222', 2000)).toEqual(idB);
       expect(consumeTraceIdentity('view_progress', 'trace-ind-11111111', 2000)).toEqual(idA);
-      // Single-use: second consume returns null
+      // Consumed tombstone wipes identity fields (no aid/bvid/cid left in slot)
+      const slotAfterConsume = backing[makeTraceStorageKey('view_progress', 'trace-ind-11111111')] ?? '';
+      expect(slotAfterConsume).not.toContain('BV17x411w7KC');
       expect(consumeTraceIdentity('view_progress', 'trace-ind-11111111', 2001)).toBeNull();
 
       // 2) Legitimate retry with identical identity before consumption succeeds
@@ -884,30 +920,77 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
       recordTraceIdentity('view_progress', 'trace-retry-1234', idA, 5100);
       expect(consumeTraceIdentity('view_progress', 'trace-retry-1234', 5200)).toEqual(idA);
 
-      // 3) Conflicting identity on same traceId poisons with conflict tombstone -> returns null (never leaks B!)
+      // 3) Conflicting identity on same traceId wipes identity and poisons with conflict tombstone
       recordTraceIdentity('view_progress', 'trace-conflict-1', idA, 10000);
       recordTraceIdentity('view_progress', 'trace-conflict-1', idB, 10100);
+      expect(backing[makeTraceStorageKey('view_progress', 'trace-conflict-1')] ?? '').not.toContain('BV17x411w7KC');
+      expect(backing[makeTraceStorageKey('view_progress', 'trace-conflict-1')] ?? '').not.toContain('BV1Q541167Qg');
       expect(consumeTraceIdentity('view_progress', 'trace-conflict-1', 10200)).toBeNull();
 
-      // 4) Reuse of same traceId after consumption also poisons with conflict tombstone
+      // 4) Conflict when string storeWrite fails falls back to storeDelete so stale idA is erased!
+      recordTraceIdentity('view_progress', 'trace-conflict-fw', idA, 15000);
+      failStringWrites = true;
+      recordTraceIdentity('view_progress', 'trace-conflict-fw', idB, 15100);
+      failStringWrites = false;
+      expect(consumeTraceIdentity('view_progress', 'trace-conflict-fw', 15200)).toBeNull();
+
+      // 5) Reuse of same traceId after consumption also poisons with conflict tombstone
       recordTraceIdentity('view_progress', 'trace-post-reuse', idA, 20000);
       expect(consumeTraceIdentity('view_progress', 'trace-post-reuse', 20100)).toEqual(idA);
       recordTraceIdentity('view_progress', 'trace-post-reuse', idA, 20200);
       expect(consumeTraceIdentity('view_progress', 'trace-post-reuse', 20300)).toBeNull();
 
-      // 5) TTL expiry (60s) & future skew rejection (> now + 5000ms)
+      // 6) TTL expiry (60s) physically deletes expired slot on read, & future skew (> now + 5000ms) rejected
       recordTraceIdentity('dm_seg', 'trace-ttl-12345', idA, 30000);
       expect(consumeTraceIdentity('dm_seg', 'trace-ttl-12345', 90001)).toBeNull();
       recordTraceIdentity('dm_seg', 'trace-future-123', idA, 50000);
       expect(consumeTraceIdentity('dm_seg', 'trace-future-123', 40000)).toBeNull();
 
-      // 6) storeWrite failure during consume MUST return null to enforce strict single-use
+      // 7) storeWrite failure during consume MUST return null to enforce strict single-use
       recordTraceIdentity('view_progress', 'trace-writefail1', idA, 100000);
-      failWrites = true;
+      failStringWrites = true;
       expect(consumeTraceIdentity('view_progress', 'trace-writefail1', 100100)).toBeNull();
-      failWrites = false;
+      failStringWrites = false;
 
-      // 7) Notify dedup ordering: when $notification is missing (notify returns false), dedup is NOT recorded
+      // 8) 130-request physical bound & full physical garbage-collection under strict Loon contract
+      for (const k of Object.keys(backing)) delete backing[k];
+      const t0 = 1_000_000;
+      for (let i = 0; i < 130; i += 1) {
+        recordTraceIdentity(
+          'view_progress',
+          `trace-burst-${String(i).padStart(4, '0')}`,
+          { aid: String(170001 + i), bvid: 'BV17x411w7KC', cid: String(1000 + i), segmentIndex: 1 },
+          t0
+        );
+      }
+      const keysAfter130 = Object.keys(backing);
+      expect(keysAfter130.every((k) => k.startsWith(TRACE_SLOT_PREFIX))).toBe(true);
+      expect(keysAfter130.length).toBeLessThanOrEqual(TRACE_SLOT_COUNT);
+      expect(keysAfter130.filter((k) => backing[k] === '')).toHaveLength(0);
+      let totalRecordsAfter130 = 0;
+      for (const k of keysAfter130) {
+        const arr = JSON.parse(backing[k]!) as unknown[];
+        expect(arr.length).toBeLessThanOrEqual(2);
+        totalRecordsAfter130 += arr.length;
+      }
+      expect(totalRecordsAfter130).toBeLessThanOrEqual(64);
+
+      // Advance +60_001ms and record 1 new request -> all 31 other slots physically deleted, only 1 key & 1 record remain
+      const t1 = t0 + 60_001;
+      recordTraceIdentity('view_progress', 'trace-fresh-9999', idB, t1);
+      const keysAfterExpiry = Object.keys(backing);
+      expect(keysAfterExpiry).toHaveLength(1);
+      expect(keysAfterExpiry.filter((k) => backing[k] === '')).toHaveLength(0);
+      const surviving = JSON.parse(backing[keysAfterExpiry[0]!]!) as Array<Record<string, unknown>>;
+      expect(surviving).toHaveLength(1);
+      expect(surviving[0]?.k).toBe('view_progress:trace-fresh-9999');
+
+      // Advance +2_000_000ms and read that expired trace -> returns null AND physically deletes the last slot (0 keys!)
+      const t2 = t1 + 2_000_000;
+      expect(consumeTraceIdentity('view_progress', 'trace-fresh-9999', t2)).toBeNull();
+      expect(Object.keys(backing)).toHaveLength(0);
+
+      // 9) Notify dedup ordering: when $notification is missing (notify returns false), dedup is NOT recorded
       globalThis.$notification = undefined;
       globalThis.$httpClient = {
         get: (_opts, cb) => {
@@ -929,7 +1012,7 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
         undefined,
         200000
       );
-      expect(store.get('bsb:notify:v1')).toBeUndefined();
+      expect(backing['bsb:notify:v1']).toBeUndefined();
 
       // Now once $notification is available, notification fires and dedup IS recorded
       const posted: Array<{ title: string; subtitle: string; content: string }> = [];
@@ -946,7 +1029,7 @@ describe('SponsorBlock parsing, last-one-wins requests, and split-message protob
         201000
       );
       expect(posted).toHaveLength(1);
-      expect(store.get('bsb:notify:v1')).toContain('BV17x411w7KC:1001');
+      expect(backing['bsb:notify:v1']).toContain('BV17x411w7KC:1001');
     } finally {
       globalThis.$persistentStore = prevStore;
       globalThis.$notification = prevNotify;

@@ -237,8 +237,29 @@ const COMMERCIAL_COMMAND_DM_TAGS = new Set<string>([
   '#PROMO#',
 ]);
 
+const COMMERCIAL_COMMAND_DM_URL_PATTERN =
+  /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com)/i;
+
 const COMMERCIAL_COMMAND_DM_PATTERN =
-  /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"app_package_name")/i;
+  /(?:mall\.bilibili\.com|cm\.bilibili\.com|b23\.tv\/cm|show\.bilibili\.com|taobao\.com|tmall\.com|jd\.com|pinduoduo\.com|"is_ad"\s*:\s*true|"ad_extra"|"goods_id"|"ad_id"|"creative_id"|"app_package_name")/i;
+
+const STRUCTURED_COMMERCIAL_EXTRA_KEYS = [
+  'ad_id',
+  'creative_id',
+  'goods_id',
+  'ad_extra',
+  'app_package_name',
+] as const;
+
+const EXTRA_URL_KEYS = ['url', 'link', 'jump_url', 'target_url'] as const;
+
+function hasNonEmptyValue(val: unknown): boolean {
+  if (val === null || val === undefined || val === false || val === 0) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object') return Object.keys(val as Record<string, unknown>).length > 0;
+  return true;
+}
 
 function isCommercialCommandDm(bytes: Uint8Array): boolean {
   try {
@@ -258,6 +279,38 @@ function isCommercialCommandDm(bytes: Uint8Array): boolean {
     }
     const content = getLastString(fields, 5) ?? '';
     const extra = getLastString(fields, 9) ?? '';
+
+    const trimmedExtra = extra.trim();
+    if (trimmedExtra.startsWith('{') && trimmedExtra.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmedExtra);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const obj = parsed as Record<string, unknown>;
+          if (obj.is_ad === true) {
+            return true;
+          }
+          for (const key of STRUCTURED_COMMERCIAL_EXTRA_KEYS) {
+            if (hasNonEmptyValue(obj[key])) {
+              return true;
+            }
+          }
+          for (const urlKey of EXTRA_URL_KEYS) {
+            const urlVal = obj[urlKey];
+            if (typeof urlVal === 'string' && COMMERCIAL_COMMAND_DM_URL_PATTERN.test(urlVal)) {
+              return true;
+            }
+          }
+          // When extra JSON explicitly declares is_ad === false with no structured commercial
+          // fields or commercial URLs, do not drop solely because content text mentions a domain.
+          if (obj.is_ad === false) {
+            return false;
+          }
+        }
+      } catch {
+        // Fall through to pattern check for malformed JSON
+      }
+    }
+
     return COMMERCIAL_COMMAND_DM_PATTERN.test(extra) || COMMERCIAL_COMMAND_DM_PATTERN.test(content);
   } catch {
     return false;

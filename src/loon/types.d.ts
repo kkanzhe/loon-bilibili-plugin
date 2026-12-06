@@ -37,7 +37,7 @@ export interface LoonHttpClient {
 
 export interface LoonPersistentStore {
   read(key: string): string | null | undefined;
-  write(value: string, key: string): boolean;
+  write(value: string | null | undefined, key?: string): boolean;
 }
 
 export interface LoonNotification {

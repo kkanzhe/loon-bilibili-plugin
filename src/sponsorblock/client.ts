@@ -1,6 +1,7 @@
 import {
   DEFAULT_BSB_SERVER,
   httpGet,
+  storeDelete,
   storeRead,
   storeWrite,
   type Logger,
@@ -181,6 +182,10 @@ function readCacheMap(now: number): CacheMap {
 
 function writeCacheMap(map: CacheMap): void {
   const entries = Object.entries(map);
+  if (entries.length === 0) {
+    storeDelete(CACHE_STORE_KEY);
+    return;
+  }
   if (entries.length > MAX_CACHE_ENTRIES) {
     entries.sort((a, b) => a[1].ts - b[1].ts);
     const trimmed = entries.slice(entries.length - MAX_CACHE_ENTRIES);

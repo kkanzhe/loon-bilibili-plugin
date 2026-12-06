@@ -35,6 +35,8 @@ interface LoonVmRunOptions {
   response?: { status?: number; body?: string | Uint8Array; headers?: Record<string, string> };
   argument?: unknown;
   store?: Map<string, string>;
+  failStringWrites?: boolean;
+  nowMs?: number;
   httpMock?: (opts: MockHttpCall) => { status: number; body: string; error?: string };
   isLoon?: boolean;
 }
@@ -54,6 +56,15 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
   const store = options.store ?? new Map<string, string>();
   const httpCalls: MockHttpCall[] = [];
   const notifications: MockNotificationCall[] = [];
+  const DateImpl =
+    options.nowMs !== undefined
+      ? Object.assign(
+          function MockDate(...args: unknown[]): Date {
+            return args.length === 0 ? new Date(options.nowMs!) : new (Date as unknown as new (...a: unknown[]) => Date)(...args);
+          },
+          { now: () => options.nowMs!, parse: Date.parse, UTC: Date.UTC }
+        )
+      : Date;
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -67,7 +78,7 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
       TextDecoder,
       JSON,
       Math,
-      Date,
+      Date: DateImpl,
       RegExp,
       Map,
       Set,
@@ -82,9 +93,18 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
       $argument: options.argument,
       $loon: options.isLoon === false ? undefined : 'iPhone 3.5.1(992)',
       $persistentStore: {
-        read: (key: string) => store.get(key) ?? null,
-        write: (val: string, key: string) => {
-          store.set(key, val);
+        read: (key: string) => (store.has(key) ? store.get(key)! : null),
+        write: (val: string | null | undefined, key?: string) => {
+          if (!key) return false;
+          // Strict Loon storage contract: ONLY null/undefined deletes the key; "" stays stored!
+          if (val === null || val === undefined) {
+            store.delete(key);
+            return true;
+          }
+          if (options.failStringWrites) {
+            return false;
+          }
+          store.set(key, String(val));
           return true;
         },
       },
@@ -1116,6 +1136,141 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
         { from: 46, to: 141, content: '正片' },
       ]);
     }
+  });
+
+  it('7d) enforces fixed 32-slot physical key bound & Loon null-delete GC across 130 burst requests in built bundles', async () => {
+    const store = new Map<string, string>();
+    const aidA = 170001n; // BV17x411w7KC
+    const aidB = 455017605n; // BV1Q541167Qg
+    const arg = {
+      enableSponsorBlock: true,
+      bsbServer: 'https://bsb.mugendaimewtype.com',
+      bsbCategories: 'sponsor',
+      bsbDanmakuHint: true,
+      bsbNotify: false,
+      logLevel: 'off',
+    };
+    const httpMock = () => ({
+      status: 200,
+      body: JSON.stringify([
+        { actionType: 'skip', category: 'sponsor', segment: [10, 25], cid: '0', videoDuration: 120 },
+      ]),
+    });
+
+    const t0 = 1_000_000;
+    // 1) Replay 130 distinct trace requests at the same virtual timestamp through dist/bilibili.request.js
+    for (let i = 0; i < 130; i += 1) {
+      const reqBody = wrapGrpcFrame(
+        encodeFields([makeVarintField(1, aidA), makeVarintField(2, BigInt(1000 + i))]),
+        0
+      );
+      await runInLoonVm({
+        script: REQUEST_BUNDLE,
+        request: {
+          url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+          headers: { 'x-bili-trace-id': `e2e-burst-${String(i).padStart(4, '0')}` },
+          body: reqBody,
+        },
+        argument: arg,
+        store,
+        nowMs: t0,
+        httpMock,
+      });
+    }
+
+    const traceKeysAfter130 = Array.from(store.keys()).filter((k) => k.startsWith('bsb:t'));
+    expect(traceKeysAfter130.every((k) => k.startsWith('bsb:tslot:v3:'))).toBe(true);
+    expect(traceKeysAfter130.length).toBeLessThanOrEqual(32);
+    expect(traceKeysAfter130.filter((k) => store.get(k) === '')).toHaveLength(0);
+    let liveRecords = 0;
+    for (const k of traceKeysAfter130) {
+      const arr = JSON.parse(store.get(k)!) as unknown[];
+      expect(arr.length).toBeLessThanOrEqual(2);
+      liveRecords += arr.length;
+    }
+    expect(liveRecords).toBeLessThanOrEqual(64);
+
+    // 2) Advance clock +60_001ms and send 1 new request -> physically deletes all 31 other expired slots!
+    const t1 = t0 + 60_001;
+    const reqBodyB = wrapGrpcFrame(encodeFields([makeVarintField(1, aidB), makeVarintField(2, 2002n)]), 0);
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'e2e-fresh-0001' },
+        body: reqBodyB,
+      },
+      argument: arg,
+      store,
+      nowMs: t1,
+      httpMock,
+    });
+    const traceKeysAfterExpiry = Array.from(store.keys()).filter((k) => k.startsWith('bsb:t'));
+    expect(traceKeysAfterExpiry).toHaveLength(1);
+    expect(traceKeysAfterExpiry.filter((k) => store.get(k) === '')).toHaveLength(0);
+    const remainingArr = JSON.parse(store.get(traceKeysAfterExpiry[0]!)!) as Array<Record<string, unknown>>;
+    expect(remainingArr).toHaveLength(1);
+    expect(remainingArr[0]?.k).toBe('view_progress:e2e-fresh-0001');
+
+    // 3) Advance clock +2_000_000ms and read that expired trace via dist/bilibili.response.js ->
+    //    returns {} untouched AND physically deletes the expired slot key (0 trace keys remain!)
+    const t2 = t1 + 2_000_000;
+    const expiredResp = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'e2e-fresh-0001' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: arg,
+      store,
+      nowMs: t2,
+      httpMock,
+    });
+    expect(expiredResp.doneResult).toEqual({});
+    expect(Array.from(store.keys()).filter((k) => k.startsWith('bsb:t'))).toHaveLength(0);
+
+    // 4) Conflict under same traceId when string write fails falls back to storeDelete -> bodyless response returns {}
+    const t3 = t2 + 1000;
+    const reqBodyA = wrapGrpcFrame(encodeFields([makeVarintField(1, aidA), makeVarintField(2, 1001n)]), 0);
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'e2e-conflict-fw1' },
+        body: reqBodyA,
+      },
+      argument: arg,
+      store,
+      nowMs: t3,
+      httpMock,
+    });
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'e2e-conflict-fw1' },
+        body: reqBodyB,
+      },
+      argument: arg,
+      store,
+      failStringWrites: true,
+      nowMs: t3 + 100,
+      httpMock,
+    });
+    const conflictResp = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/ViewProgress',
+        headers: { 'x-bili-trace-id': 'e2e-conflict-fw1' },
+      },
+      response: { status: 200, body: wrapGrpcFrame(new Uint8Array(0), 0) },
+      argument: arg,
+      store,
+      nowMs: t3 + 200,
+      httpMock,
+    });
+    expect(conflictResp.doneResult).toEqual({});
   });
 
   it('8) safely passes through forged 25-byte gzip bomb and real deflate bomb without OOM', async () => {
