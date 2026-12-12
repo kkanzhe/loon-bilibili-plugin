@@ -505,6 +505,270 @@ describe('Bilibili CDN host classification & signature-safe URL optimization', (
     ]);
     expect(findSampleUposUrlFromGrpc(mcdnOnly)).toBeNull();
   });
+
+  it('P2-A regression: strictly honors Protobuf Stream oneof content state machine for interleaved 2->3->2, 3->2->3, and 2->3->2->2 (both optimization and sampling)', () => {
+    const uposA =
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/10/10/100/streamA.m4s?e=a&os=alibv&upsig=sigA';
+    const uposB =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
+    const uposCosB =
+      'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
+    const uposS1 =
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/30/30/300/seg1.m4s?e=s1&os=alibv&upsig=sigS1';
+    const uposS2 =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2';
+
+    // Reference Protobuf oneof decoder for Stream (2=dash_video, 3=segment_video, 4=multi_dash_video)
+    const decodeFinalStreamOneof = (streamBytes: Uint8Array) => {
+      const sFields = decodeFields(streamBytes);
+      let activeTag: number | null = null;
+      let merged: ReturnType<typeof decodeFields> = [];
+      for (const f of sFields) {
+        if ((f.fieldNumber === 2 || f.fieldNumber === 3 || f.fieldNumber === 4) && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+          if (f.fieldNumber !== activeTag) {
+            activeTag = f.fieldNumber;
+            merged = f.bytes.length > 0 ? decodeFields(f.bytes) : [];
+          } else if (f.bytes.length > 0) {
+            merged.push(...decodeFields(f.bytes));
+          }
+        }
+      }
+      return { activeTag, merged, rawFields: sFields };
+    };
+
+    // Case 1a: 2(A) -> 3(empty) -> 2(B) with cdnPreference='cos'
+    const interleaved232Empty = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(1, [makeVarintField(1, 80)]), // stream_info
+          makeMessageField(2, [makeStringField(1, uposA)]), // superseded DashVideo(A)
+          makeBytesField(3, new Uint8Array(0)), // empty SegmentVideo clears A!
+          makeMessageField(2, [makeStringField(1, SAMPLE_MCDN), makeStringField(2, uposB)]), // live DashVideo(B)
+          makeVarintField(2, 77n), // alien wireType=0 on tag 2 must survive
+        ]),
+      ]),
+    ]);
+    expect(findSampleUposUrlFromGrpc(interleaved232Empty)).toBe(uposB);
+    const opt232Empty = optimizePlayViewGrpcPayload(interleaved232Empty, {
+      preferredHosts: ['upos-sz-mirrorcos.bilivideo.com'],
+    });
+    expect(opt232Empty.changed).toBe(true);
+    const decoded232Empty = decodeFinalStreamOneof(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(opt232Empty.payload), 1)!), 5)!
+    );
+    expect(decoded232Empty.activeTag).toBe(2); // MUST stay DashVideo (NOT overwritten by empty SegmentVideo!)
+    expect(getLastString(decoded232Empty.merged, 1)).toBe(uposCosB);
+    const backups232 = decoded232Empty.merged
+      .filter((f) => f.fieldNumber === 2 && f.wireType === WIRE_TYPE_BYTES)
+      .map((f) => getLastString([f], 2));
+    expect(backups232).toEqual([uposB, SAMPLE_MCDN]); // uposA MUST NOT leak into DashVideo(B)!
+    expect(getLastVarint(decoded232Empty.rawFields, 2)).toBe(77n);
+
+    // Case 1b: 2(A) -> 3(non-empty S1) -> 2(B)
+    const interleaved232NonEmpty = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, uposA)]),
+          makeMessageField(3, [makeMessageField(1, [makeStringField(4, uposS1)])]),
+          makeMessageField(2, [makeStringField(1, SAMPLE_MCDN), makeStringField(2, uposB)]),
+        ]),
+      ]),
+    ]);
+    expect(findSampleUposUrlFromGrpc(interleaved232NonEmpty)).toBe(uposB);
+    const opt232NonEmpty = optimizePlayViewGrpcPayload(interleaved232NonEmpty, {
+      preferredHosts: ['upos-sz-mirrorcos.bilivideo.com'],
+    });
+    const decoded232NonEmpty = decodeFinalStreamOneof(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(opt232NonEmpty.payload), 1)!), 5)!
+    );
+    expect(decoded232NonEmpty.activeTag).toBe(2);
+    expect(getLastString(decoded232NonEmpty.merged, 1)).toBe(uposCosB);
+
+    // Case 2: 3(S1) -> 2(D1) -> 3(S2)
+    const interleaved323 = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(3, [makeMessageField(1, [makeStringField(4, uposS1)])]),
+          makeMessageField(2, [makeStringField(1, uposA)]),
+          makeMessageField(3, [
+            makeMessageField(1, [makeStringField(4, SAMPLE_MCDN), makeStringField(5, uposS2)]),
+          ]),
+        ]),
+      ]),
+    ]);
+    expect(findSampleUposUrlFromGrpc(interleaved323)).toBe(uposS2);
+    const opt323 = optimizePlayViewGrpcPayload(interleaved323, {
+      preferredHosts: ['upos-sz-mirrorcos.bilivideo.com'],
+    });
+    expect(opt323.changed).toBe(true);
+    const decoded323 = decodeFinalStreamOneof(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(opt323.payload), 1)!), 5)!
+    );
+    expect(decoded323.activeTag).toBe(3);
+    const segEntries323 = decoded323.merged.filter((f) => f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES);
+    expect(segEntries323).toHaveLength(1);
+    const respUrl323 = decodeFields(segEntries323[0]!.bytes!);
+    expect(getLastString(respUrl323, 4)).toBe(
+      'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2'
+    );
+
+    // Case 3: 2(A) -> 3(empty) -> 2(B1: cos base_url) -> 2(B2: hw backup_url)
+    // MUST merge ONLY trailing consecutive 2(B1)+2(B2), NOT mix superseded 2(A)!
+    const interleaved2322 = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, uposA), makeVarintField(701, 1n)]), // superseded!
+          makeBytesField(3, new Uint8Array(0)), // clears 2(A)
+          makeMessageField(2, [makeStringField(1, uposCosB), makeVarintField(702, 2n)]), // live B1
+          makeMessageField(2, [makeStringField(2, uposB), makeVarintField(703, 3n)]), // live B2
+        ]),
+      ]),
+    ]);
+    expect(findSampleUposUrlFromGrpc(interleaved2322)).toBe(uposCosB);
+    const opt2322 = optimizePlayViewGrpcPayload(interleaved2322, {
+      preferredHosts: ['upos-sz-mirrorcos.bilivideo.com', 'upos-sz-mirrorcosb.bilivideo.com'],
+    });
+    expect(opt2322.changed).toBe(true);
+    const decoded2322 = decodeFinalStreamOneof(
+      getLastBytes(decodeFields(getLastBytes(decodeFields(opt2322.payload), 1)!), 5)!
+    );
+    expect(decoded2322.activeTag).toBe(2);
+    expect(getLastString(decoded2322.merged, 1)).toBe(uposCosB);
+    expect(getLastVarint(decoded2322.merged, 701)).toBeUndefined(); // superseded 2(A) NOT mixed in!
+    expect(getLastVarint(decoded2322.merged, 702)).toBe(2n);
+    expect(getLastVarint(decoded2322.merged, 703)).toBe(3n);
+    const backups2322 = decoded2322.merged
+      .filter((f) => f.fieldNumber === 2 && f.wireType === WIRE_TYPE_BYTES)
+      .map((f) => getLastString([f], 2));
+    expect(backups2322).toEqual([
+      'https://upos-sz-mirrorcosb.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB',
+      uposB,
+    ]);
+
+    // Case 4: Superseded UPOS branch cleared by trailing empty SegmentVideo or MCDN DashVideo MUST NOT be sampled
+    const deadUposClearedByEmpty = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, uposA)]),
+          makeBytesField(3, new Uint8Array(0)),
+        ]),
+      ]),
+    ]);
+    expect(findSampleUposUrlFromGrpc(deadUposClearedByEmpty)).toBeNull();
+
+    const deadUposClearedByMcdn = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, uposA)]),
+          makeBytesField(3, new Uint8Array(0)),
+          makeMessageField(2, [makeStringField(1, SAMPLE_MCDN)]),
+        ]),
+      ]),
+    ]);
+    expect(findSampleUposUrlFromGrpc(deadUposClearedByMcdn)).toBeNull();
+  });
+
+  it('P2-B regression: never empties backup_url when JSON media item has missing, empty-string, or null primary key (audio/dolby/flac/durl + pure MCDN)', () => {
+    // 1) Completely missing primary keys + no preferred hosts (e.g. auto probe all 403) -> MUST preserve [U] intact!
+    const missingPrimaryNoPref: Record<string, unknown> = {
+      code: 0,
+      data: {
+        dash: {
+          audio: [{ id: 30280, backup_url: [SAMPLE_UPOS_HW] }],
+          dolby: { audio: [{ id: 30250, backup_url: [SAMPLE_UPOS_COS] }] },
+          flac: { audio: { id: 30251, backup_url: [SAMPLE_UPOS_HW] } },
+        },
+        durl: [{ order: 1, backup_url: [SAMPLE_MCDN] }],
+      },
+    };
+    expect(optimizePlayUrlJson(missingPrimaryNoPref, { preferredHosts: [] })).toBe(false);
+    const d1 = missingPrimaryNoPref.data as Record<string, unknown>;
+    const dash1 = d1.dash as Record<string, unknown>;
+    expect(((dash1.audio as Array<Record<string, unknown>>)[0]!).backup_url).toEqual([SAMPLE_UPOS_HW]);
+    expect((((dash1.dolby as Record<string, unknown>).audio as Array<Record<string, unknown>>)[0]!).backup_url).toEqual([SAMPLE_UPOS_COS]);
+    expect(((dash1.flac as Record<string, unknown>).audio as Record<string, unknown>).backup_url).toEqual([SAMPLE_UPOS_HW]);
+    expect(((d1.durl as Array<Record<string, unknown>>)[0]!).backup_url).toEqual([SAMPLE_MCDN]);
+
+    // 2) Completely missing primary keys + preferred host 'ali' -> writes [ali(U), U] into backup_url (never drops primary!)
+    const missingPrimaryWithPref: Record<string, unknown> = {
+      code: 0,
+      data: {
+        dash: {
+          audio: [{ id: 30280, backup_url: [SAMPLE_UPOS_HW] }],
+          dolby: { audio: [{ id: 30250, backup_url: [SAMPLE_UPOS_COS] }] },
+          flac: { audio: { id: 30251, backup_url: [SAMPLE_MCDN, SAMPLE_UPOS_HW] } },
+        },
+        durl: [{ order: 1, backup_url: [SAMPLE_MCDN] }],
+      },
+    };
+    expect(
+      optimizePlayUrlJson(missingPrimaryWithPref, {
+        preferredHosts: ['upos-sz-mirrorali.bilivideo.com'],
+      })
+    ).toBe(true);
+    const d2 = missingPrimaryWithPref.data as Record<string, unknown>;
+    const dash2 = d2.dash as Record<string, unknown>;
+    expect(((dash2.audio as Array<Record<string, unknown>>)[0]!).backup_url).toEqual([
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig123&uparams=e,os',
+      SAMPLE_UPOS_HW,
+    ]);
+    expect((((dash2.dolby as Record<string, unknown>).audio as Array<Record<string, unknown>>)[0]!).backup_url).toEqual([
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=cosbv&upsig=sig456&uparams=e,os',
+      SAMPLE_UPOS_COS,
+    ]);
+    expect(((dash2.flac as Record<string, unknown>).audio as Record<string, unknown>).backup_url).toEqual([
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig123&uparams=e,os',
+      SAMPLE_UPOS_HW,
+      SAMPLE_MCDN,
+    ]);
+    // Pure MCDN with no primary key still stays [SAMPLE_MCDN]
+    expect(((d2.durl as Array<Record<string, unknown>>)[0]!).backup_url).toEqual([SAMPLE_MCDN]);
+
+    // 3) Empty-string "" and null primary keys -> primary key receives valid non-empty URL and remaining backups survive
+    const emptyAndNullPrimary: Record<string, unknown> = {
+      code: 0,
+      data: {
+        dash: {
+          audio: [{ id: 30280, base_url: '', backup_url: [SAMPLE_UPOS_HW] }],
+          dolby: { audio: [{ id: 30250, base_url: null, backup_url: [SAMPLE_UPOS_COS] }] },
+          flac: { audio: { id: 30251, baseUrl: null, backupUrl: [SAMPLE_MCDN] } },
+        },
+        durl: [
+          { order: 1, url: '', backup_url: [SAMPLE_MCDN, SAMPLE_PCDN_SZBDYD] },
+          { order: 2, url: SAMPLE_MCDN, backup_url: [SAMPLE_PCDN_SZBDYD] },
+        ],
+      },
+    };
+    expect(
+      optimizePlayUrlJson(emptyAndNullPrimary, {
+        preferredHosts: ['upos-sz-mirrorali.bilivideo.com'],
+      })
+    ).toBe(true);
+    const d3 = emptyAndNullPrimary.data as Record<string, unknown>;
+    const dash3 = d3.dash as Record<string, unknown>;
+    const aud3 = (dash3.audio as Array<Record<string, unknown>>)[0]!;
+    expect(aud3.base_url).toBe(
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig123&uparams=e,os'
+    );
+    expect(aud3.backup_url).toEqual([SAMPLE_UPOS_HW]);
+
+    const dolby3 = ((dash3.dolby as Record<string, unknown>).audio as Array<Record<string, unknown>>)[0]!;
+    expect(dolby3.base_url).toBe(
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=cosbv&upsig=sig456&uparams=e,os'
+    );
+    expect(dolby3.backup_url).toEqual([SAMPLE_UPOS_COS]);
+
+    const flac3 = (dash3.flac as Record<string, unknown>).audio as Record<string, unknown>;
+    expect(flac3.baseUrl).toBe(SAMPLE_MCDN);
+    expect(flac3.backupUrl).toEqual([]);
+
+    const durl3_0 = (d3.durl as Array<Record<string, unknown>>)[0]!;
+    expect(durl3_0.url).toBe(SAMPLE_MCDN);
+    expect(durl3_0.backup_url).toEqual([SAMPLE_PCDN_SZBDYD]);
+    const durl3_1 = (d3.durl as Array<Record<string, unknown>>)[1]!;
+    expect(durl3_1.url).toBe(SAMPLE_MCDN);
+    expect(durl3_1.backup_url).toEqual([SAMPLE_PCDN_SZBDYD]);
+  });
 });
 
 describe('Bilibili CDN auto-probe, persistent cache, TTL, cooldown & manual override', () => {

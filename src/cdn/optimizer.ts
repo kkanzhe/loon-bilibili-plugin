@@ -453,6 +453,114 @@ function optimizeResponseUrlFields(
   return optimizeProtoUrlPair(fields, 4, 5, options);
 }
 
+const STREAM_ONEOF_CONTENT_FIELDS = new Set<number>([2, 3, 4]);
+
+interface ActiveStreamOneof {
+  fieldNumber: 2 | 3 | 4;
+  /** Wire indices of the final uninterrupted run of the active oneof member */
+  activeIndices: number[];
+  /** Merged decoded fields of ONLY that final uninterrupted active oneof member */
+  mergedFields: ProtoField[];
+}
+
+/**
+ * Resolves the final active `oneof content` branch (`2: dash_video`, `3: segment_video`,
+ * `4: multi_dash_video`, strictly `wireType === WIRE_TYPE_BYTES`) in a `Stream` message
+ * according to Google Protobuf `oneof` wire semantics:
+ * - Switching to a different oneof field number clears all previously accumulated state
+ *   of the superseded member.
+ * - Only consecutive/uninterrupted occurrences of the final active member are merged.
+ * - Non-oneof fields and same-tag fields with `wireType !== WIRE_TYPE_BYTES` are ignored
+ *   and left untouched.
+ */
+function resolveActiveStreamOneof(streamFields: readonly ProtoField[]): ActiveStreamOneof | null {
+  let currentFieldNumber: (2 | 3 | 4) | null = null;
+  let activeIndices: number[] = [];
+
+  for (let i = 0; i < streamFields.length; i += 1) {
+    const f = streamFields[i]!;
+    if (
+      STREAM_ONEOF_CONTENT_FIELDS.has(f.fieldNumber) &&
+      f.wireType === WIRE_TYPE_BYTES &&
+      f.bytes !== undefined
+    ) {
+      const fn = f.fieldNumber as 2 | 3 | 4;
+      if (fn !== currentFieldNumber) {
+        currentFieldNumber = fn;
+        activeIndices = [i];
+      } else {
+        activeIndices.push(i);
+      }
+    }
+  }
+
+  if (currentFieldNumber === null || activeIndices.length === 0) {
+    return null;
+  }
+
+  const mergedFields: ProtoField[] = [];
+  for (const idx of activeIndices) {
+    const bytes = streamFields[idx]!.bytes!;
+    if (bytes.length > 0) {
+      try {
+        mergedFields.push(...decodeFields(bytes));
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return {
+    fieldNumber: currentFieldNumber,
+    activeIndices,
+    mergedFields,
+  };
+}
+
+function optimizeStreamFields(
+  streamFields: ProtoField[],
+  options: OptimizeUrlListOptions
+): { fields: ProtoField[]; changed: boolean } {
+  const active = resolveActiveStreamOneof(streamFields);
+  if (!active) {
+    return { fields: streamFields, changed: false };
+  }
+
+  let transformed: { fields: ProtoField[]; changed: boolean };
+  if (active.fieldNumber === 2) {
+    // Active branch: DashVideo dash_video
+    transformed = optimizeDashVideoFields(active.mergedFields, options);
+  } else if (active.fieldNumber === 3) {
+    // Active branch: SegmentVideo segment_video -> Field 1: repeated ResponseUrl segment
+    transformed = mapNestedMessageFields(active.mergedFields, 1, (f) =>
+      optimizeResponseUrlFields(f, options)
+    );
+  } else {
+    // Active branch: MultiDashVideo multi_dash_video -> Field 1: repeated DashVideo dash_videos
+    transformed = mapNestedMessageFields(active.mergedFields, 1, (f) =>
+      optimizeDashVideoFields(f, options)
+    );
+  }
+
+  if (!transformed.changed) {
+    return { fields: streamFields, changed: false };
+  }
+
+  // Replace ONLY the final active oneof run at its live position (strictly after any superseded
+  // earlier oneof branches), preserving all non-oneof and non-bytes unknown fields byte-for-byte.
+  const activeSet = new Set<number>(active.activeIndices);
+  const insertAt = active.activeIndices[0]!;
+  const next: ProtoField[] = [];
+  for (let i = 0; i < streamFields.length; i += 1) {
+    if (i === insertAt) {
+      next.push(makeMessageField(active.fieldNumber, transformed.fields));
+    } else if (!activeSet.has(i)) {
+      next.push(streamFields[i]!);
+    }
+  }
+  return { fields: next, changed: true };
+}
+
 function optimizeVodOrVideoInfoFields(
   vodFields: ProtoField[],
   options: OptimizeUrlListOptions
@@ -460,35 +568,10 @@ function optimizeVodOrVideoInfoFields(
   let fields = vodFields;
   let changed = false;
 
-  // Field 5: repeated Stream stream_list (each Stream entry processed independently;
-  // singular oneof branches inside a Stream are merged before optimizing)
-  const streamRes = mapNestedMessageFields(fields, 5, (streamFields) => {
-    let cur = streamFields;
-    let sc = false;
-    // Field 2: singular DashVideo dash_video
-    const dv = mapSingularMessageField(cur, 2, (f) => optimizeDashVideoFields(f, options));
-    if (dv.changed) {
-      cur = dv.fields;
-      sc = true;
-    }
-    // Field 3: singular SegmentVideo segment_video -> Field 1: repeated ResponseUrl segment
-    const sv = mapSingularMessageField(cur, 3, (segVidFields) =>
-      mapNestedMessageFields(segVidFields, 1, (f) => optimizeResponseUrlFields(f, options))
-    );
-    if (sv.changed) {
-      cur = sv.fields;
-      sc = true;
-    }
-    // Field 4: singular MultiDashVideo multi_dash_video -> Field 1: repeated DashVideo dash_videos
-    const mdv = mapSingularMessageField(cur, 4, (multiFields) =>
-      mapNestedMessageFields(multiFields, 1, (f) => optimizeDashVideoFields(f, options))
-    );
-    if (mdv.changed) {
-      cur = mdv.fields;
-      sc = true;
-    }
-    return { fields: cur, changed: sc };
-  });
+  // Field 5: repeated Stream stream_list (each Stream resolves its final active oneof content branch)
+  const streamRes = mapNestedMessageFields(fields, 5, (streamFields) =>
+    optimizeStreamFields(streamFields, options)
+  );
   if (streamRes.changed) {
     fields = streamRes.fields;
     changed = true;
@@ -617,25 +700,21 @@ export function findSampleUposUrlFromGrpc(payload: Uint8Array): string | null {
       }
     }
 
-    // 4. stream_list (field 5 repeated Stream -> singular DashVideo / SegmentVideo / MultiDashVideo)
+    // 4. stream_list (field 5 repeated Stream -> ONLY the final active oneof content branch!)
     for (const streamFields of collectRepeatedMessageFields(vod, 5)) {
-      const dashVideo = getMergedSingularMessageFields(streamFields, 2);
-      if (dashVideo) {
-        const found = findSwappableUrlInProtoFields(dashVideo, 1, 2);
-        if (found) return found;
-      }
+      const active = resolveActiveStreamOneof(streamFields);
+      if (!active) continue;
 
-      const segmentVideo = getMergedSingularMessageFields(streamFields, 3);
-      if (segmentVideo) {
-        for (const respUrlFields of collectRepeatedMessageFields(segmentVideo, 1)) {
+      if (active.fieldNumber === 2) {
+        const found = findSwappableUrlInProtoFields(active.mergedFields, 1, 2);
+        if (found) return found;
+      } else if (active.fieldNumber === 3) {
+        for (const respUrlFields of collectRepeatedMessageFields(active.mergedFields, 1)) {
           const found = findSwappableUrlInProtoFields(respUrlFields, 4, 5);
           if (found) return found;
         }
-      }
-
-      const multiDashVideo = getMergedSingularMessageFields(streamFields, 4);
-      if (multiDashVideo) {
-        for (const subDashVideo of collectRepeatedMessageFields(multiDashVideo, 1)) {
+      } else {
+        for (const subDashVideo of collectRepeatedMessageFields(active.mergedFields, 1)) {
           const found = findSwappableUrlInProtoFields(subDashVideo, 1, 2);
           if (found) return found;
         }
@@ -647,32 +726,39 @@ export function findSampleUposUrlFromGrpc(payload: Uint8Array): string | null {
   return null;
 }
 
-function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
+function arrayMatchesStrings(raw: unknown, expected: readonly string[]): boolean {
+  if (!Array.isArray(raw) || raw.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (raw[i] !== expected[i]) return false;
   }
   return true;
+}
+
+function isWritablePrimaryKey(item: Record<string, unknown>, key: string): boolean {
+  if (!Object.prototype.hasOwnProperty.call(item, key)) return false;
+  const val = item[key];
+  return typeof val === 'string' || val === null;
 }
 
 function optimizeJsonMediaItem(
   item: Record<string, unknown>,
   options: OptimizeUrlListOptions
 ): boolean {
-  const hasCamelBase = typeof item.baseUrl === 'string';
-  const hasSnakeBase = typeof item.base_url === 'string';
-  const hasUrl = typeof item.url === 'string';
+  const writableCamelBase = isWritablePrimaryKey(item, 'baseUrl');
+  const writableSnakeBase = isWritablePrimaryKey(item, 'base_url');
+  const writableUrl = isWritablePrimaryKey(item, 'url');
+  const hasWritablePrimaryKey = writableCamelBase || writableSnakeBase || writableUrl;
 
   // Collect ALL non-empty primary URL aliases in stable order so distinct alias values are never dropped
   const rawPrimaryUrls: string[] = [];
-  if (hasCamelBase && (item.baseUrl as string).trim().length > 0) {
-    rawPrimaryUrls.push((item.baseUrl as string).trim());
+  if (typeof item.baseUrl === 'string' && item.baseUrl.trim().length > 0) {
+    rawPrimaryUrls.push(item.baseUrl.trim());
   }
-  if (hasSnakeBase && (item.base_url as string).trim().length > 0) {
-    rawPrimaryUrls.push((item.base_url as string).trim());
+  if (typeof item.base_url === 'string' && item.base_url.trim().length > 0) {
+    rawPrimaryUrls.push(item.base_url.trim());
   }
-  if (hasUrl && (item.url as string).trim().length > 0) {
-    rawPrimaryUrls.push((item.url as string).trim());
+  if (typeof item.url === 'string' && item.url.trim().length > 0) {
+    rawPrimaryUrls.push(item.url.trim());
   }
 
   const camelBackups = Array.isArray(item.backupUrl)
@@ -710,29 +796,44 @@ function optimizeJsonMediaItem(
 
   const res = optimizeUrlList(primaryBaseUrl, mergedBackups, options);
 
+  // When the JSON item has NO writable primary key (baseUrl / base_url / url), we MUST NOT strip
+  // `res.baseUrl` from backups; write the full deduplicated ordered list `[res.baseUrl, ...res.backupUrls]`
+  // back into the existing backup key(s) so the preferred/only URL is never lost.
+  const targetBackups = hasWritablePrimaryKey
+    ? res.backupUrls
+    : [res.baseUrl, ...res.backupUrls];
+
   const needsBaseWrite =
-    (hasCamelBase && item.baseUrl !== res.baseUrl) ||
-    (hasSnakeBase && item.base_url !== res.baseUrl) ||
-    (hasUrl && item.url !== res.baseUrl);
+    hasWritablePrimaryKey &&
+    ((writableCamelBase && item.baseUrl !== res.baseUrl) ||
+      (writableSnakeBase && item.base_url !== res.baseUrl) ||
+      (writableUrl && item.url !== res.baseUrl));
 
   const needsBackupWrite =
-    (camelBackups !== null && !stringArraysEqual(camelBackups, res.backupUrls)) ||
-    (snakeBackups !== null && !stringArraysEqual(snakeBackups, res.backupUrls)) ||
-    (camelBackups === null && snakeBackups === null && res.backupUrls.length > 0);
+    (camelBackups !== null && !arrayMatchesStrings(item.backupUrl, targetBackups)) ||
+    (snakeBackups !== null && !arrayMatchesStrings(item.backup_url, targetBackups)) ||
+    (camelBackups === null && snakeBackups === null && targetBackups.length > 0);
 
-  if (!res.changed && !needsBaseWrite && !needsBackupWrite) {
+  if (!needsBaseWrite && !needsBackupWrite) {
     return false;
   }
 
-  if (hasCamelBase) item.baseUrl = res.baseUrl;
-  if (hasSnakeBase) item.base_url = res.baseUrl;
-  if (hasUrl) item.url = res.baseUrl;
+  if (writableCamelBase) item.baseUrl = res.baseUrl;
+  if (writableSnakeBase) item.base_url = res.baseUrl;
+  if (writableUrl) item.url = res.baseUrl;
 
-  if (camelBackups !== null) item.backupUrl = [...res.backupUrls];
-  if (snakeBackups !== null) item.backup_url = [...res.backupUrls];
-  if (camelBackups === null && snakeBackups === null && res.backupUrls.length > 0) {
-    if (hasCamelBase) item.backupUrl = [...res.backupUrls];
-    else item.backup_url = [...res.backupUrls];
+  if (camelBackups !== null) item.backupUrl = [...targetBackups];
+  if (snakeBackups !== null) item.backup_url = [...targetBackups];
+  if (camelBackups === null && snakeBackups === null && targetBackups.length > 0) {
+    if (Object.prototype.hasOwnProperty.call(item, 'backupUrl') && item.backupUrl === null) {
+      item.backupUrl = [...targetBackups];
+    } else if (Object.prototype.hasOwnProperty.call(item, 'backup_url') && item.backup_url === null) {
+      item.backup_url = [...targetBackups];
+    } else if (writableCamelBase) {
+      item.backupUrl = [...targetBackups];
+    } else {
+      item.backup_url = [...targetBackups];
+    }
   }
 
   return true;

@@ -2848,4 +2848,259 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       .map((f) => getLastString([f], 5));
     expect(p24Backups).toEqual([mcdn]);
   });
+
+  it('14) P2-A/P2-B E2E regressions against built dist/bilibili.response.js & dist/bilibili.json.js (Stream oneof interleaving + JSON missing/empty/null primary keys)', async () => {
+    const uposA =
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/10/10/100/streamA.m4s?e=a&os=alibv&upsig=sigA';
+    const uposB =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
+    const uposCosB =
+      'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
+    const uposS1 =
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/30/30/300/seg1.m4s?e=s1&os=alibv&upsig=sigS1';
+    const uposS2 =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2';
+    const mcdn =
+      'https://xy111.mcdn.bilivideo.cn:4483/v1/resource/30808542485.m4s?os=mcdn&sign=m1';
+    const pcdn =
+      'https://edge.szbdyd.com/v1/resource/30808542485.m4s?os=pcdn&sign=p1';
+
+    const decodeFinalStreamOneof = (streamBytes: Uint8Array) => {
+      const sFields = decodeFields(streamBytes);
+      let activeTag: number | null = null;
+      let merged: ReturnType<typeof decodeFields> = [];
+      for (const f of sFields) {
+        if ((f.fieldNumber === 2 || f.fieldNumber === 3 || f.fieldNumber === 4) && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+          if (f.fieldNumber !== activeTag) {
+            activeTag = f.fieldNumber;
+            merged = f.bytes.length > 0 ? decodeFields(f.bytes) : [];
+          } else if (f.bytes.length > 0) {
+            merged.push(...decodeFields(f.bytes));
+          }
+        }
+      }
+      return { activeTag, merged };
+    };
+
+    // P2-A E2E 1: 2(A) -> 3(empty) -> 2(B) under removePauseAd=false, cdnPreference='cos'
+    const payload232 = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, uposA)]),
+          makeBytesField(3, new Uint8Array(0)),
+          makeMessageField(2, [makeStringField(1, mcdn), makeStringField(2, uposB)]),
+        ]),
+      ]),
+    ]);
+    const res232 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite' },
+      response: { status: 200, body: wrapGrpcFrame(payload232, 0) },
+      argument: {
+        removePauseAd: false,
+        enableCdnOptimize: true,
+        cdnPreference: 'cos',
+        cdnCacheTtl: '30',
+        logLevel: 'off',
+      },
+    });
+    const out232 = decodeFinalStreamOneof(
+      getLastBytes(
+        decodeFields(getLastBytes(decodeFields(unwrapGrpcFrame(res232.doneResult.body, 200)!.payload), 1)!),
+        5
+      )!
+    );
+    expect(out232.activeTag).toBe(2);
+    expect(getLastString(out232.merged, 1)).toBe(uposCosB);
+    expect(
+      out232.merged
+        .filter((f) => f.fieldNumber === 2 && f.wireType === WIRE_TYPE_BYTES)
+        .map((f) => getLastString([f], 2))
+    ).toEqual([
+      'https://upos-sz-mirrorcosb.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB',
+      uposB,
+      mcdn,
+    ]);
+
+    // P2-A E2E 2: 3(S1) -> 2(D1) -> 3(S2)
+    const payload323 = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(3, [makeMessageField(1, [makeStringField(4, uposS1)])]),
+          makeMessageField(2, [makeStringField(1, uposA)]),
+          makeMessageField(3, [makeMessageField(1, [makeStringField(4, mcdn), makeStringField(5, uposS2)])]),
+        ]),
+      ]),
+    ]);
+    const res323 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite' },
+      response: { status: 200, body: wrapGrpcFrame(payload323, 0) },
+      argument: {
+        removePauseAd: false,
+        enableCdnOptimize: true,
+        cdnPreference: 'cos',
+        cdnCacheTtl: '30',
+        logLevel: 'off',
+      },
+    });
+    const out323 = decodeFinalStreamOneof(
+      getLastBytes(
+        decodeFields(getLastBytes(decodeFields(unwrapGrpcFrame(res323.doneResult.body, 200)!.payload), 1)!),
+        5
+      )!
+    );
+    expect(out323.activeTag).toBe(3);
+    const segUrl323 = decodeFields(
+      out323.merged.find((f) => f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES)!.bytes!
+    );
+    expect(getLastString(segUrl323, 4)).toBe(
+      'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2'
+    );
+
+    // P2-A E2E 3: 2(A) -> 3(empty) -> 2(B1: cos) -> 2(B2: hw)
+    const payload2322 = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, uposA), makeVarintField(701, 11n)]),
+          makeBytesField(3, new Uint8Array(0)),
+          makeMessageField(2, [makeStringField(1, uposCosB), makeVarintField(702, 22n)]),
+          makeMessageField(2, [makeStringField(2, uposB), makeVarintField(703, 33n)]),
+        ]),
+      ]),
+    ]);
+    const res2322 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite' },
+      response: { status: 200, body: wrapGrpcFrame(payload2322, 0) },
+      argument: {
+        removePauseAd: false,
+        enableCdnOptimize: true,
+        cdnPreference: 'cos',
+        cdnCacheTtl: '30',
+        logLevel: 'off',
+      },
+    });
+    const out2322 = decodeFinalStreamOneof(
+      getLastBytes(
+        decodeFields(getLastBytes(decodeFields(unwrapGrpcFrame(res2322.doneResult.body, 200)!.payload), 1)!),
+        5
+      )!
+    );
+    expect(out2322.activeTag).toBe(2);
+    expect(getLastString(out2322.merged, 1)).toBe(uposCosB);
+    expect(getLastVarint(out2322.merged, 701)).toBeUndefined();
+    expect(getLastVarint(out2322.merged, 702)).toBe(22n);
+    expect(getLastVarint(out2322.merged, 703)).toBe(33n);
+
+    // P2-A E2E 4: Auto-probe MUST NOT sample superseded DashVideo(UPOS_A) cleared by trailing empty SegmentVideo
+    const deadUposPayload = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, uposA)]),
+          makeBytesField(3, new Uint8Array(0)),
+        ]),
+      ]),
+    ]);
+    const deadProbeRes = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      nowMs: 9_000_000,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite' },
+      response: { status: 200, body: wrapGrpcFrame(deadUposPayload, 0) },
+      argument: {
+        removePauseAd: false,
+        enableCdnOptimize: true,
+        cdnPreference: 'auto',
+        cdnCacheTtl: '30',
+        logLevel: 'off',
+      },
+      httpMock: () => ({ status: 959, body: '' }),
+    });
+    expect(deadProbeRes.httpCalls.length).toBe(8);
+    expect(deadProbeRes.httpCalls.every((c) => !c.url.includes('streamA.m4s'))).toBe(true);
+
+    // P2-B E2E 1: JSON missing primary keys (`backup_url: [U]` only) under auto mode with all Range probes returning 403
+    // MUST NOT empty `backup_url` (passes through untouched with all addresses intact)!
+    const p2bMissing403 = await runInLoonVm({
+      script: JSON_BUNDLE,
+      nowMs: 9_100_000,
+      request: { url: 'https://api.bilibili.com/x/player/wbi/playurl?bvid=BV1Yo3sz6EbG&cid=30808542485' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            dash: {
+              audio: [{ id: 30280, backup_url: [uposB] }],
+              dolby: { audio: [{ id: 30250, backup_url: [uposA] }] },
+              flac: { audio: { id: 30251, backup_url: [uposB] } },
+            },
+            durl: [{ order: 1, backup_url: [mcdn] }],
+          },
+        }),
+      },
+      argument: {
+        enableCdnOptimize: true,
+        cdnPreference: 'auto',
+        cdnCacheTtl: '30',
+        logLevel: 'off',
+      },
+      httpMock: () => ({ status: 403, body: 'Forbidden' }),
+    });
+    // No mutation needed because backup_url already holds the single untouched URL -> safeDone({})!
+    expect(p2bMissing403.doneResult).toEqual({});
+
+    // P2-B E2E 2: JSON missing primary keys + empty "" primary + null primary + pure MCDN under preference='cos'
+    const p2bCos = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://api.bilibili.com/x/player/wbi/playurl?bvid=BV1Yo3sz6EbG&cid=30808542485' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            dash: {
+              audio: [{ id: 30280, backup_url: [uposB] }],
+              dolby: { audio: [{ id: 30250, base_url: '', backup_url: [uposB] }] },
+              flac: { audio: { id: 30251, base_url: null, backup_url: [uposB] } },
+            },
+            durl: [
+              { order: 1, backup_url: [mcdn] },
+              { order: 2, url: mcdn, backup_url: [pcdn] },
+            ],
+          },
+        }),
+      },
+      argument: {
+        enableCdnOptimize: true,
+        cdnPreference: 'cos',
+        cdnCacheTtl: '30',
+        logLevel: 'off',
+      },
+    });
+    const p2bParsed = JSON.parse(p2bCos.doneResult.body as string);
+    // audio (no primary key): full ordered list written to backup_url (preferred + backup + original!)
+    expect(p2bParsed.data.dash.audio[0].base_url).toBeUndefined();
+    expect(p2bParsed.data.dash.audio[0].backup_url).toEqual([
+      uposCosB,
+      'https://upos-sz-mirrorcosb.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB',
+      uposB,
+    ]);
+    // dolby (base_url: ""): base_url receives valid non-empty URL, backups keep remaining
+    expect(p2bParsed.data.dash.dolby.audio[0].base_url).toBe(uposCosB);
+    expect(p2bParsed.data.dash.dolby.audio[0].backup_url).toEqual([
+      'https://upos-sz-mirrorcosb.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB',
+      uposB,
+    ]);
+    // flac (base_url: null): base_url receives valid non-empty URL, backups keep remaining
+    expect(p2bParsed.data.dash.flac.audio.base_url).toBe(uposCosB);
+    expect(p2bParsed.data.dash.flac.audio.backup_url).toEqual([
+      'https://upos-sz-mirrorcosb.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB',
+      uposB,
+    ]);
+    // durl pure MCDN (missing primary key AND with primary key): neither loses any URL!
+    expect(p2bParsed.data.durl[0].backup_url).toEqual([mcdn]);
+    expect(p2bParsed.data.durl[1].url).toBe(mcdn);
+    expect(p2bParsed.data.durl[1].backup_url).toEqual([pcdn]);
+  });
 });

@@ -215,25 +215,31 @@
       changed: origChanged
     };
   }
-  function stringArraysEqual(a, b) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] !== b[i]) return false;
+  function arrayMatchesStrings(raw, expected) {
+    if (!Array.isArray(raw) || raw.length !== expected.length) return false;
+    for (let i = 0; i < expected.length; i += 1) {
+      if (raw[i] !== expected[i]) return false;
     }
     return true;
   }
+  function isWritablePrimaryKey(item, key) {
+    if (!Object.prototype.hasOwnProperty.call(item, key)) return false;
+    const val = item[key];
+    return typeof val === "string" || val === null;
+  }
   function optimizeJsonMediaItem(item, options) {
-    const hasCamelBase = typeof item.baseUrl === "string";
-    const hasSnakeBase = typeof item.base_url === "string";
-    const hasUrl = typeof item.url === "string";
+    const writableCamelBase = isWritablePrimaryKey(item, "baseUrl");
+    const writableSnakeBase = isWritablePrimaryKey(item, "base_url");
+    const writableUrl = isWritablePrimaryKey(item, "url");
+    const hasWritablePrimaryKey = writableCamelBase || writableSnakeBase || writableUrl;
     const rawPrimaryUrls = [];
-    if (hasCamelBase && item.baseUrl.trim().length > 0) {
+    if (typeof item.baseUrl === "string" && item.baseUrl.trim().length > 0) {
       rawPrimaryUrls.push(item.baseUrl.trim());
     }
-    if (hasSnakeBase && item.base_url.trim().length > 0) {
+    if (typeof item.base_url === "string" && item.base_url.trim().length > 0) {
       rawPrimaryUrls.push(item.base_url.trim());
     }
-    if (hasUrl && item.url.trim().length > 0) {
+    if (typeof item.url === "string" && item.url.trim().length > 0) {
       rawPrimaryUrls.push(item.url.trim());
     }
     const camelBackups = Array.isArray(item.backupUrl) ? item.backupUrl.filter((u) => typeof u === "string" && u.trim().length > 0) : null;
@@ -261,19 +267,27 @@
       return false;
     }
     const res = optimizeUrlList(primaryBaseUrl, mergedBackups, options);
-    const needsBaseWrite = hasCamelBase && item.baseUrl !== res.baseUrl || hasSnakeBase && item.base_url !== res.baseUrl || hasUrl && item.url !== res.baseUrl;
-    const needsBackupWrite = camelBackups !== null && !stringArraysEqual(camelBackups, res.backupUrls) || snakeBackups !== null && !stringArraysEqual(snakeBackups, res.backupUrls) || camelBackups === null && snakeBackups === null && res.backupUrls.length > 0;
-    if (!res.changed && !needsBaseWrite && !needsBackupWrite) {
+    const targetBackups = hasWritablePrimaryKey ? res.backupUrls : [res.baseUrl, ...res.backupUrls];
+    const needsBaseWrite = hasWritablePrimaryKey && (writableCamelBase && item.baseUrl !== res.baseUrl || writableSnakeBase && item.base_url !== res.baseUrl || writableUrl && item.url !== res.baseUrl);
+    const needsBackupWrite = camelBackups !== null && !arrayMatchesStrings(item.backupUrl, targetBackups) || snakeBackups !== null && !arrayMatchesStrings(item.backup_url, targetBackups) || camelBackups === null && snakeBackups === null && targetBackups.length > 0;
+    if (!needsBaseWrite && !needsBackupWrite) {
       return false;
     }
-    if (hasCamelBase) item.baseUrl = res.baseUrl;
-    if (hasSnakeBase) item.base_url = res.baseUrl;
-    if (hasUrl) item.url = res.baseUrl;
-    if (camelBackups !== null) item.backupUrl = [...res.backupUrls];
-    if (snakeBackups !== null) item.backup_url = [...res.backupUrls];
-    if (camelBackups === null && snakeBackups === null && res.backupUrls.length > 0) {
-      if (hasCamelBase) item.backupUrl = [...res.backupUrls];
-      else item.backup_url = [...res.backupUrls];
+    if (writableCamelBase) item.baseUrl = res.baseUrl;
+    if (writableSnakeBase) item.base_url = res.baseUrl;
+    if (writableUrl) item.url = res.baseUrl;
+    if (camelBackups !== null) item.backupUrl = [...targetBackups];
+    if (snakeBackups !== null) item.backup_url = [...targetBackups];
+    if (camelBackups === null && snakeBackups === null && targetBackups.length > 0) {
+      if (Object.prototype.hasOwnProperty.call(item, "backupUrl") && item.backupUrl === null) {
+        item.backupUrl = [...targetBackups];
+      } else if (Object.prototype.hasOwnProperty.call(item, "backup_url") && item.backup_url === null) {
+        item.backup_url = [...targetBackups];
+      } else if (writableCamelBase) {
+        item.backupUrl = [...targetBackups];
+      } else {
+        item.backup_url = [...targetBackups];
+      }
     }
     return true;
   }

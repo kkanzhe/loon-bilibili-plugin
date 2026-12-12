@@ -653,37 +653,86 @@
   function optimizeResponseUrlFields(fields, options) {
     return optimizeProtoUrlPair(fields, 4, 5, options);
   }
+  var STREAM_ONEOF_CONTENT_FIELDS = /* @__PURE__ */ new Set([2, 3, 4]);
+  function resolveActiveStreamOneof(streamFields) {
+    let currentFieldNumber = null;
+    let activeIndices = [];
+    for (let i = 0; i < streamFields.length; i += 1) {
+      const f = streamFields[i];
+      if (STREAM_ONEOF_CONTENT_FIELDS.has(f.fieldNumber) && f.wireType === WIRE_TYPE_BYTES && f.bytes !== void 0) {
+        const fn = f.fieldNumber;
+        if (fn !== currentFieldNumber) {
+          currentFieldNumber = fn;
+          activeIndices = [i];
+        } else {
+          activeIndices.push(i);
+        }
+      }
+    }
+    if (currentFieldNumber === null || activeIndices.length === 0) {
+      return null;
+    }
+    const mergedFields = [];
+    for (const idx of activeIndices) {
+      const bytes = streamFields[idx].bytes;
+      if (bytes.length > 0) {
+        try {
+          mergedFields.push(...decodeFields(bytes));
+        } catch {
+          return null;
+        }
+      }
+    }
+    return {
+      fieldNumber: currentFieldNumber,
+      activeIndices,
+      mergedFields
+    };
+  }
+  function optimizeStreamFields(streamFields, options) {
+    const active = resolveActiveStreamOneof(streamFields);
+    if (!active) {
+      return { fields: streamFields, changed: false };
+    }
+    let transformed;
+    if (active.fieldNumber === 2) {
+      transformed = optimizeDashVideoFields(active.mergedFields, options);
+    } else if (active.fieldNumber === 3) {
+      transformed = mapNestedMessageFields(
+        active.mergedFields,
+        1,
+        (f) => optimizeResponseUrlFields(f, options)
+      );
+    } else {
+      transformed = mapNestedMessageFields(
+        active.mergedFields,
+        1,
+        (f) => optimizeDashVideoFields(f, options)
+      );
+    }
+    if (!transformed.changed) {
+      return { fields: streamFields, changed: false };
+    }
+    const activeSet = new Set(active.activeIndices);
+    const insertAt = active.activeIndices[0];
+    const next = [];
+    for (let i = 0; i < streamFields.length; i += 1) {
+      if (i === insertAt) {
+        next.push(makeMessageField(active.fieldNumber, transformed.fields));
+      } else if (!activeSet.has(i)) {
+        next.push(streamFields[i]);
+      }
+    }
+    return { fields: next, changed: true };
+  }
   function optimizeVodOrVideoInfoFields(vodFields, options) {
     let fields = vodFields;
     let changed = false;
-    const streamRes = mapNestedMessageFields(fields, 5, (streamFields) => {
-      let cur = streamFields;
-      let sc = false;
-      const dv = mapSingularMessageField(cur, 2, (f) => optimizeDashVideoFields(f, options));
-      if (dv.changed) {
-        cur = dv.fields;
-        sc = true;
-      }
-      const sv = mapSingularMessageField(
-        cur,
-        3,
-        (segVidFields) => mapNestedMessageFields(segVidFields, 1, (f) => optimizeResponseUrlFields(f, options))
-      );
-      if (sv.changed) {
-        cur = sv.fields;
-        sc = true;
-      }
-      const mdv = mapSingularMessageField(
-        cur,
-        4,
-        (multiFields) => mapNestedMessageFields(multiFields, 1, (f) => optimizeDashVideoFields(f, options))
-      );
-      if (mdv.changed) {
-        cur = mdv.fields;
-        sc = true;
-      }
-      return { fields: cur, changed: sc };
-    });
+    const streamRes = mapNestedMessageFields(
+      fields,
+      5,
+      (streamFields) => optimizeStreamFields(streamFields, options)
+    );
     if (streamRes.changed) {
       fields = streamRes.fields;
       changed = true;
@@ -779,21 +828,18 @@
         }
       }
       for (const streamFields of collectRepeatedMessageFields(vod, 5)) {
-        const dashVideo = getMergedSingularMessageFields(streamFields, 2);
-        if (dashVideo) {
-          const found = findSwappableUrlInProtoFields(dashVideo, 1, 2);
+        const active = resolveActiveStreamOneof(streamFields);
+        if (!active) continue;
+        if (active.fieldNumber === 2) {
+          const found = findSwappableUrlInProtoFields(active.mergedFields, 1, 2);
           if (found) return found;
-        }
-        const segmentVideo = getMergedSingularMessageFields(streamFields, 3);
-        if (segmentVideo) {
-          for (const respUrlFields of collectRepeatedMessageFields(segmentVideo, 1)) {
+        } else if (active.fieldNumber === 3) {
+          for (const respUrlFields of collectRepeatedMessageFields(active.mergedFields, 1)) {
             const found = findSwappableUrlInProtoFields(respUrlFields, 4, 5);
             if (found) return found;
           }
-        }
-        const multiDashVideo = getMergedSingularMessageFields(streamFields, 4);
-        if (multiDashVideo) {
-          for (const subDashVideo of collectRepeatedMessageFields(multiDashVideo, 1)) {
+        } else {
+          for (const subDashVideo of collectRepeatedMessageFields(active.mergedFields, 1)) {
             const found = findSwappableUrlInProtoFields(subDashVideo, 1, 2);
             if (found) return found;
           }
