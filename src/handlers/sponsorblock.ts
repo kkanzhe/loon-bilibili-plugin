@@ -7,10 +7,17 @@ import {
   type PluginConfig,
 } from '../loon/runtime.js';
 import { unwrapGrpcFrame } from '../proto/grpc.js';
-import { decodeFields, getLastVarint, WIRE_TYPE_BYTES } from '../proto/wire.js';
+import { decodeFields, getLastVarint } from '../proto/wire.js';
 import { aidToBvid, bvidToAid } from '../sponsorblock/bvid.js';
-import { fetchSegmentsForVideo, type SkipSegment } from '../sponsorblock/client.js';
 import {
+  BSB_DM_PREFETCH_TIMEOUT_MS,
+  BSB_DM_RESPONSE_TIMEOUT_MS,
+  BSB_TIMEOUT_MS,
+  fetchSegmentsForVideo,
+  type SkipSegment,
+} from '../sponsorblock/client.js';
+import {
+  extractFirstDmSegOid,
   formatTimestamp,
   getCategoryChapterLabel,
   injectDmSegMobile,
@@ -28,6 +35,8 @@ export interface DecodedDmSegMobileReq {
   aid: bigint;
   cid: bigint;
   segmentIndex: number;
+  windowStartMs?: number;
+  windowEndMs?: number;
 }
 
 export interface ResolvedVideoIdentity {
@@ -35,6 +44,8 @@ export interface ResolvedVideoIdentity {
   bvid: string;
   cid: string;
   segmentIndex: number;
+  windowStartMs?: number;
+  windowEndMs?: number;
 }
 
 export type SponsorBlockEndpointKind = 'view_progress' | 'dm_seg';
@@ -198,7 +209,7 @@ function parseSlotRecordItem(rawItem: unknown, now: number): StoredSlotRecord | 
     Number.isInteger(rec.segmentIndex) &&
     rec.segmentIndex >= 1
   ) {
-    return {
+    const out: ActiveSlotRecord = {
       k: rec.k,
       aid: rec.aid,
       bvid: rec.bvid,
@@ -206,6 +217,18 @@ function parseSlotRecordItem(rawItem: unknown, now: number): StoredSlotRecord | 
       segmentIndex: rec.segmentIndex,
       ts: rec.ts,
     };
+    if (
+      typeof rec.windowStartMs === 'number' &&
+      typeof rec.windowEndMs === 'number' &&
+      Number.isInteger(rec.windowStartMs) &&
+      Number.isInteger(rec.windowEndMs) &&
+      rec.windowStartMs >= 0 &&
+      rec.windowEndMs > rec.windowStartMs
+    ) {
+      out.windowStartMs = rec.windowStartMs;
+      out.windowEndMs = rec.windowEndMs;
+    }
+    return out;
   }
   return null;
 }
@@ -285,7 +308,9 @@ function identitiesEqual(a: ResolvedVideoIdentity, b: ResolvedVideoIdentity): bo
     a.aid === b.aid &&
     a.bvid === b.bvid &&
     a.cid === b.cid &&
-    a.segmentIndex === b.segmentIndex
+    a.segmentIndex === b.segmentIndex &&
+    a.windowStartMs === b.windowStartMs &&
+    a.windowEndMs === b.windowEndMs
   );
 }
 
@@ -345,7 +370,7 @@ export function recordTraceIdentity(
     }
 
     // Legitimate retry of exact same unconsumed request: refresh timestamp
-    entries[existingIdx] = {
+    const refreshed: ActiveSlotRecord = {
       k: compoundKey,
       aid: identity.aid,
       bvid: identity.bvid,
@@ -353,6 +378,11 @@ export function recordTraceIdentity(
       segmentIndex: identity.segmentIndex,
       ts: now,
     };
+    if (identity.windowStartMs !== undefined && identity.windowEndMs !== undefined) {
+      refreshed.windowStartMs = identity.windowStartMs;
+      refreshed.windowEndMs = identity.windowEndMs;
+    }
+    entries[existingIdx] = refreshed;
     writeOrDeleteSlot(slotKey, entries, rejectedUntil);
     return;
   }
@@ -367,14 +397,19 @@ export function recordTraceIdentity(
     return;
   }
 
-  entries.push({
+  const created: ActiveSlotRecord = {
     k: compoundKey,
     aid: identity.aid,
     bvid: identity.bvid,
     cid: identity.cid,
     segmentIndex: identity.segmentIndex,
     ts: now,
-  });
+  };
+  if (identity.windowStartMs !== undefined && identity.windowEndMs !== undefined) {
+    created.windowStartMs = identity.windowStartMs;
+    created.windowEndMs = identity.windowEndMs;
+  }
+  entries.push(created);
   writeOrDeleteSlot(slotKey, entries, undefined);
 }
 
@@ -418,6 +453,10 @@ export function consumeTraceIdentity(
     cid: active.cid,
     segmentIndex: active.segmentIndex,
   };
+  if (active.windowStartMs !== undefined && active.windowEndMs !== undefined) {
+    resolved.windowStartMs = active.windowStartMs;
+    resolved.windowEndMs = active.windowEndMs;
+  }
 
   // Wipe video identity fields in place and keep only consumed tombstone + original ts.
   entries[idx] = { k: compoundKey, consumed: true, ts: active.ts };
@@ -537,9 +576,17 @@ export function decodeDmSegMobileReq(reqBody: unknown): DecodedDmSegMobileReq | 
     const oid = getLastVarint(fields, 2); // cid
     const dmType = getLastVarint(fields, 3); // 1 = video danmaku
     const segIdx = getLastVarint(fields, 4) ?? 1n;
+    const ps = getLastVarint(fields, 6); // pull_mode=1 range start (ms)
+    const pe = getLastVarint(fields, 7); // pull_mode=1 range end (ms)
+    const pullMode = getLastVarint(fields, 8);
     if (dmType !== 1n || !pid || pid <= 0n || !oid || oid <= 0n) return null;
     const segmentIndex = segIdx >= 1n ? Number(segIdx) : 1;
-    return { aid: pid, cid: oid, segmentIndex };
+    const result: DecodedDmSegMobileReq = { aid: pid, cid: oid, segmentIndex };
+    if (pullMode === 1n && ps !== undefined && pe !== undefined && pe > ps && pe <= 86_400_000n) {
+      result.windowStartMs = Number(ps);
+      result.windowEndMs = Number(pe);
+    }
+    return result;
   } catch {
     return null;
   }
@@ -615,24 +662,12 @@ function resolveIdentityFromUrlOrHeaders(
 /**
  * Defensive cross-check for DmSegMobileReply: if existing danmaku elements carry non-zero `oid`
  * (field 26 = cid), confirm they do not contradict the resolved request `cid`.
+ * Uses zero-allocation wire scanning so 10,000+ danmaku responses never spike memory or latency.
  */
 function dmSegPayloadMatchesCid(resPayload: Uint8Array, expectedCid: string): boolean {
   if (resPayload.length === 0) return true;
-  try {
-    const fields = decodeFields(resPayload);
-    for (const f of fields) {
-      if (f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES && f.bytes && f.bytes.length > 0) {
-        const elemFields = decodeFields(f.bytes);
-        const elemOid = getLastVarint(elemFields, 26);
-        if (elemOid !== undefined && elemOid > 0n) {
-          return elemOid.toString() === expectedCid;
-        }
-      }
-    }
-  } catch {
-    return true;
-  }
-  return true;
+  const firstOid = extractFirstDmSegOid(resPayload);
+  return firstOid === null || firstOid === expectedCid;
 }
 
 export async function handleSponsorBlockRequest(
@@ -664,6 +699,9 @@ export async function handleSponsorBlockRequest(
           bvid: aidToBvid(decoded.aid),
           cid: decoded.cid.toString(),
           segmentIndex: decoded.segmentIndex,
+          ...(decoded.windowStartMs !== undefined && decoded.windowEndMs !== undefined
+            ? { windowStartMs: decoded.windowStartMs, windowEndMs: decoded.windowEndMs }
+            : {}),
         };
       } catch (err) {
         logger.warn('Failed to convert aid to bvid:', err);
@@ -702,8 +740,15 @@ export async function handleSponsorBlockRequest(
   }
 
   // Warm the strictly (server, categories, bvid, cid)-keyed segment cache.
-  // Never store any cross-request global unkeyed "latest video" pointer.
-  await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
+  // Use a tighter timeout on DmSegMobile so danmaku delivery is never delayed past Bilibili's gRPC deadline.
+  await fetchSegmentsForVideo(
+    config,
+    identity.bvid,
+    identity.cid,
+    logger,
+    now,
+    isDmSeg ? BSB_DM_PREFETCH_TIMEOUT_MS : BSB_TIMEOUT_MS
+  );
 }
 
 export async function handleSponsorBlockResponse(
@@ -750,6 +795,9 @@ export async function handleSponsorBlockResponse(
           bvid: aidToBvid(direct.aid),
           cid: direct.cid.toString(),
           segmentIndex: direct.segmentIndex,
+          ...(direct.windowStartMs !== undefined && direct.windowEndMs !== undefined
+            ? { windowStartMs: direct.windowStartMs, windowEndMs: direct.windowEndMs }
+            : {}),
         };
       } catch {
         identity = null;
@@ -799,7 +847,14 @@ export async function handleSponsorBlockResponse(
     return { payload: resPayload, changed: false };
   }
 
-  const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
+  const segments = await fetchSegmentsForVideo(
+    config,
+    identity.bvid,
+    identity.cid,
+    logger,
+    now,
+    isDmSeg ? BSB_DM_RESPONSE_TIMEOUT_MS : BSB_TIMEOUT_MS
+  );
   if (segments.length === 0) {
     return { payload: resPayload, changed: false };
   }
@@ -816,7 +871,11 @@ export async function handleSponsorBlockResponse(
       identity.segmentIndex,
       identity.cid,
       Math.floor(now / 1000),
-      { returnJump: config.bsbReturnJump }
+      {
+        returnJump: config.bsbReturnJump,
+        windowStartMs: identity.windowStartMs,
+        windowEndMs: identity.windowEndMs,
+      }
     );
   }
 

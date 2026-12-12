@@ -4,7 +4,8 @@ export const MAX_GRPC_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const MAX_GRPC_DECOMPRESSED_BYTES = 4 * 1024 * 1024; // 4 MiB
 
 const GZIP_MIN_BYTES = 18; // 10-byte RFC 1952 header + 8-byte trailer (CRC32 + ISIZE)
-const GZIP_STREAM_CHUNK_BYTES = 256;
+const GZIP_STREAM_CHUNK_BYTES = 4096;
+const FAST_GZIP_THRESHOLD_BYTES = 16 * 1024;
 
 const CRC32_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i += 1) {
@@ -131,7 +132,10 @@ export interface UnwrapGrpcOptions {
  *   decompressed member bytes.
  * - Supports concatenated multi-member gzip streams and rejects any truncated trailer or trailing garbage.
  */
-function boundedGunzip(rawPayload: Uint8Array, maxDecompressedBytes: number): Uint8Array | null {
+export function boundedGunzip(
+  rawPayload: Uint8Array,
+  maxDecompressedBytes = MAX_GRPC_DECOMPRESSED_BYTES
+): Uint8Array | null {
   if (rawPayload.length < GZIP_MIN_BYTES) {
     return null;
   }
@@ -288,7 +292,12 @@ export function wrapGrpcFrame(
   compressedFlag: 0 | 1 = 0,
   trailing: Uint8Array = new Uint8Array(0)
 ): Uint8Array {
-  const encodedPayload = compressedFlag === 1 ? gzipSync(payload) : payload;
+  const encodedPayload =
+    compressedFlag === 1
+      ? payload.length > FAST_GZIP_THRESHOLD_BYTES
+        ? gzipSync(payload, { level: 1 })
+        : gzipSync(payload)
+      : payload;
   const frameLen = encodedPayload.length;
   const out = new Uint8Array(5 + frameLen + trailing.length);
   out[0] = compressedFlag;

@@ -29,6 +29,9 @@
     bsbDanmakuHint: true,
     bsbReturnJump: false,
     bsbNotify: true,
+    enableCdnOptimize: true,
+    cdnPreference: "auto",
+    cdnCacheTtlMinutes: 30,
     logLevel: "warn"
   };
   var KNOWN_KEYS = /* @__PURE__ */ new Set([
@@ -43,6 +46,9 @@
     "bsbDanmakuHint",
     "bsbReturnJump",
     "bsbNotify",
+    "enableCdnOptimize",
+    "cdnPreference",
+    "cdnCacheTtl",
     "logLevel"
   ]);
   var LOG_PRIORITY = {
@@ -89,6 +95,30 @@
     const s = parseString(value, fallback).toLowerCase();
     if (s === "off" || s === "error" || s === "warn" || s === "info" || s === "debug") {
       return s;
+    }
+    return fallback;
+  }
+  function parseCdnPreference(value, fallback) {
+    const s = parseString(value, fallback).toLowerCase();
+    if (s === "auto" || s === "ali" || s === "cos" || s === "hw" || s === "bos" || s === "aliov" || s === "cosov") {
+      return s;
+    }
+    return fallback;
+  }
+  function parseCdnCacheTtlMinutes(value, fallback) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      const rounded = Math.floor(value);
+      if (rounded >= 1 && rounded <= 1440) return rounded;
+      return fallback;
+    }
+    if (typeof value === "string") {
+      const cleaned = stripQuotes(value);
+      if (!cleaned || isTemplatePlaceholder(cleaned)) return fallback;
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed)) {
+        const rounded = Math.floor(parsed);
+        if (rounded >= 1 && rounded <= 1440) return rounded;
+      }
     }
     return fallback;
   }
@@ -202,6 +232,9 @@
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
       bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
       bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
+      enableCdnOptimize: parseBool(map.enableCdnOptimize, DEFAULT_CONFIG.enableCdnOptimize),
+      cdnPreference: parseCdnPreference(map.cdnPreference, DEFAULT_CONFIG.cdnPreference),
+      cdnCacheTtlMinutes: parseCdnCacheTtlMinutes(map.cdnCacheTtl, DEFAULT_CONFIG.cdnCacheTtlMinutes),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };
   }
@@ -241,10 +274,38 @@
         headers,
         timeout: getHttpTimeoutValue(timeoutMs)
       };
+      const timers = globalThis;
+      let settled = false;
+      let timer;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0 && typeof timers.clearTimeout === "function") {
+          try {
+            timers.clearTimeout(timer);
+          } catch {
+          }
+        }
+        resolve(result);
+      };
+      if (typeof timers.setTimeout === "function" && timeoutMs > 0) {
+        try {
+          timer = timers.setTimeout(() => {
+            finish({
+              status: 0,
+              headers: {},
+              body: "",
+              error: `HTTP request timed out after ${timeoutMs}ms`
+            });
+          }, timeoutMs + 50);
+        } catch {
+          timer = void 0;
+        }
+      }
       try {
         $httpClient.get(opts, (error, response, data) => {
           if (error) {
-            resolve({
+            finish({
               status: response?.status ?? response?.statusCode ?? 0,
               headers: response?.headers ?? {},
               body: typeof data === "string" ? data : "",
@@ -252,14 +313,14 @@
             });
             return;
           }
-          resolve({
+          finish({
             status: response?.status ?? response?.statusCode ?? 0,
             headers: response?.headers ?? {},
             body: typeof data === "string" ? data : ""
           });
         });
       } catch (err2) {
-        resolve({
+        finish({
           status: 0,
           headers: {},
           body: "",
@@ -709,7 +770,8 @@
   var MAX_GRPC_FRAME_BYTES = 4 * 1024 * 1024;
   var MAX_GRPC_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
   var GZIP_MIN_BYTES = 18;
-  var GZIP_STREAM_CHUNK_BYTES = 256;
+  var GZIP_STREAM_CHUNK_BYTES = 4096;
+  var FAST_GZIP_THRESHOLD_BYTES = 16 * 1024;
   var CRC32_TABLE = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
     let c = i;
@@ -775,7 +837,7 @@
     }
     return pos;
   }
-  function boundedGunzip(rawPayload, maxDecompressedBytes) {
+  function boundedGunzip(rawPayload, maxDecompressedBytes = MAX_GRPC_DECOMPRESSED_BYTES) {
     if (rawPayload.length < GZIP_MIN_BYTES) {
       return null;
     }
@@ -1058,7 +1120,9 @@
   var CACHE_STORE_KEY = "bsb:cache:v1";
   var MAX_CACHE_ENTRIES = 30;
   var CACHE_TTL_MS = 10 * 60 * 1e3;
+  var ERROR_COOLDOWN_MS = 30 * 1e3;
   var BSB_TIMEOUT_MS = 3e3;
+  var BSB_DM_PREFETCH_TIMEOUT_MS = 1500;
   function normalizeBsbServer(raw) {
     if (typeof raw !== "string") {
       return DEFAULT_BSB_SERVER;
@@ -1181,8 +1245,17 @@
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
       const out = {};
       for (const [k, v] of Object.entries(parsed)) {
-        if (v && typeof v === "object" && Array.isArray(v.segments) && typeof v.ts === "number" && now - v.ts < CACHE_TTL_MS) {
-          out[k] = v;
+        if (!v || typeof v !== "object") continue;
+        const entry = v;
+        if (!Array.isArray(entry.segments) || typeof entry.ts !== "number") continue;
+        if (typeof entry.errUntil === "number") {
+          if (Number.isFinite(entry.errUntil) && now < entry.errUntil && entry.errUntil - now <= ERROR_COOLDOWN_MS + 5e3) {
+            out[k] = entry;
+          }
+          continue;
+        }
+        if (now - entry.ts < CACHE_TTL_MS) {
+          out[k] = entry;
         }
       }
       return out;
@@ -1214,8 +1287,10 @@
     const map = readCacheMap(now);
     const entry = map[key];
     if (!entry) return null;
-    entry.ts = now;
-    writeCacheMap(map);
+    if (entry.errUntil === void 0) {
+      entry.ts = now;
+      writeCacheMap(map);
+    }
     return entry.segments;
   }
   function writeCachedSegments(serverRaw, categories, bvid, cid, segments, now = Date.now()) {
@@ -1225,7 +1300,14 @@
     map[key] = { segments, ts: now };
     writeCacheMap(map);
   }
-  async function fetchSegmentsForVideo(config, bvid, cid, logger, now = Date.now()) {
+  function writeErrorCooldown(serverRaw, categories, bvid, cid, now) {
+    const server = normalizeBsbServer(serverRaw);
+    const key = makeCacheKey(server, categories, bvid, cid);
+    const map = readCacheMap(now);
+    map[key] = { segments: [], ts: now, errUntil: now + ERROR_COOLDOWN_MS };
+    writeCacheMap(map);
+  }
+  async function fetchSegmentsForVideo(config, bvid, cid, logger, now = Date.now(), timeoutMs = BSB_TIMEOUT_MS) {
     const cached = readCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, now);
     if (cached !== null) {
       logger.debug(`SponsorBlock cache hit for ${bvid} (cid=${cid}): ${cached.length} segments`);
@@ -1233,9 +1315,10 @@
     }
     const url = buildSkipSegmentsUrl(config.bsbServer, bvid, config.bsbCategories);
     logger.debug(`Fetching SponsorBlock segments: ${url}`);
-    const res = await httpGet(url, { Accept: "application/json" }, BSB_TIMEOUT_MS);
+    const res = await httpGet(url, { Accept: "application/json" }, timeoutMs);
     if (res.error) {
       logger.warn(`SponsorBlock fetch failed for ${bvid}:`, res.error);
+      writeErrorCooldown(config.bsbServer, config.bsbCategories, bvid, cid, now);
       return [];
     }
     if (res.status === 404) {
@@ -1245,6 +1328,9 @@
     }
     if (res.status !== 200) {
       logger.warn(`SponsorBlock unexpected HTTP ${res.status} for ${bvid}`);
+      if (res.status === 0 || res.status >= 500 || res.status === 429) {
+        writeErrorCooldown(config.bsbServer, config.bsbCategories, bvid, cid, now);
+      }
       return [];
     }
     const segments = parseAndMergeSegments(res.body, cid);
@@ -1352,7 +1438,7 @@
       return { k: rec.k, consumed: true, ts: rec.ts };
     }
     if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
-      return {
+      const out = {
         k: rec.k,
         aid: rec.aid,
         bvid: rec.bvid,
@@ -1360,6 +1446,11 @@
         segmentIndex: rec.segmentIndex,
         ts: rec.ts
       };
+      if (typeof rec.windowStartMs === "number" && typeof rec.windowEndMs === "number" && Number.isInteger(rec.windowStartMs) && Number.isInteger(rec.windowEndMs) && rec.windowStartMs >= 0 && rec.windowEndMs > rec.windowStartMs) {
+        out.windowStartMs = rec.windowStartMs;
+        out.windowEndMs = rec.windowEndMs;
+      }
+      return out;
     }
     return null;
   }
@@ -1415,7 +1506,7 @@
     return storeWrite(slotKey, JSON.stringify(payload));
   }
   function identitiesEqual(a, b) {
-    return a.aid === b.aid && a.bvid === b.bvid && a.cid === b.cid && a.segmentIndex === b.segmentIndex;
+    return a.aid === b.aid && a.bvid === b.bvid && a.cid === b.cid && a.segmentIndex === b.segmentIndex && a.windowStartMs === b.windowStartMs && a.windowEndMs === b.windowEndMs;
   }
   function sweepExpiredOtherSlots(skipSlot, now) {
     for (let s = 0; s < TRACE_SLOT_COUNT; s += 1) {
@@ -1450,7 +1541,7 @@
         }
         return;
       }
-      entries[existingIdx] = {
+      const refreshed = {
         k: compoundKey,
         aid: identity.aid,
         bvid: identity.bvid,
@@ -1458,6 +1549,11 @@
         segmentIndex: identity.segmentIndex,
         ts: now
       };
+      if (identity.windowStartMs !== void 0 && identity.windowEndMs !== void 0) {
+        refreshed.windowStartMs = identity.windowStartMs;
+        refreshed.windowEndMs = identity.windowEndMs;
+      }
+      entries[existingIdx] = refreshed;
       writeOrDeleteSlot(slotKey, entries, rejectedUntil);
       return;
     }
@@ -1466,14 +1562,19 @@
       writeOrDeleteSlot(slotKey, entries, nextRejectedUntil);
       return;
     }
-    entries.push({
+    const created = {
       k: compoundKey,
       aid: identity.aid,
       bvid: identity.bvid,
       cid: identity.cid,
       segmentIndex: identity.segmentIndex,
       ts: now
-    });
+    };
+    if (identity.windowStartMs !== void 0 && identity.windowEndMs !== void 0) {
+      created.windowStartMs = identity.windowStartMs;
+      created.windowEndMs = identity.windowEndMs;
+    }
+    entries.push(created);
     writeOrDeleteSlot(slotKey, entries, void 0);
   }
   function decodeViewProgressReq(reqBody) {
@@ -1498,9 +1599,17 @@
       const oid = getLastVarint(fields, 2);
       const dmType = getLastVarint(fields, 3);
       const segIdx = getLastVarint(fields, 4) ?? 1n;
+      const ps = getLastVarint(fields, 6);
+      const pe = getLastVarint(fields, 7);
+      const pullMode = getLastVarint(fields, 8);
       if (dmType !== 1n || !pid || pid <= 0n || !oid || oid <= 0n) return null;
       const segmentIndex = segIdx >= 1n ? Number(segIdx) : 1;
-      return { aid: pid, cid: oid, segmentIndex };
+      const result = { aid: pid, cid: oid, segmentIndex };
+      if (pullMode === 1n && ps !== void 0 && pe !== void 0 && pe > ps && pe <= 86400000n) {
+        result.windowStartMs = Number(ps);
+        result.windowEndMs = Number(pe);
+      }
+      return result;
     } catch {
       return null;
     }
@@ -1565,7 +1674,8 @@
             aid: decoded.aid.toString(),
             bvid: aidToBvid(decoded.aid),
             cid: decoded.cid.toString(),
-            segmentIndex: decoded.segmentIndex
+            segmentIndex: decoded.segmentIndex,
+            ...decoded.windowStartMs !== void 0 && decoded.windowEndMs !== void 0 ? { windowStartMs: decoded.windowStartMs, windowEndMs: decoded.windowEndMs } : {}
           };
         } catch (err2) {
           logger.warn("Failed to convert aid to bvid:", err2);
@@ -1597,7 +1707,14 @@
       recordTraceIdentity(endpointKind, traceId, identity, now);
       logger.debug(`Recorded SponsorBlock trace mapping ${endpointKind}:${traceId} -> ${identity.bvid} (cid=${identity.cid})`);
     }
-    await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
+    await fetchSegmentsForVideo(
+      config,
+      identity.bvid,
+      identity.cid,
+      logger,
+      now,
+      isDmSeg ? BSB_DM_PREFETCH_TIMEOUT_MS : BSB_TIMEOUT_MS
+    );
   }
 
   // src/entries/bilibili.request.ts

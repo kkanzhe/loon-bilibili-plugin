@@ -87,6 +87,8 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
       Error,
       RangeError,
       TypeError,
+      setTimeout,
+      clearTimeout,
       encodeURIComponent,
       decodeURIComponent,
       $request: options.request,
@@ -189,6 +191,12 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/View',
       'https://grpc.biliapi.net/bilibili.app.view.v1.View/View',
       'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite',
+      'https://grpc.biliapi.net/bilibili.app.playurl.v1.PlayURL/PlayView',
+      'https://grpc.biliapi.net/bilibili.pgc.gateway.player.v2.PlayURL/PlayView',
+      'https://api.bilibili.com/x/player/playurl?bvid=BV1Yo3sz6EbG&cid=30808542485',
+      'https://api.bilibili.com/x/player/wbi/playurl?bvid=BV1Yo3sz6EbG&cid=30808542485',
+      'https://api.bilibili.com/pgc/player/web/playurl?ep_id=123',
+      'https://app.bilibili.com/pgc/player/api/playurl?ep_id=123',
       'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmView',
       'https://grpc.biliapi.net/bilibili.main.community.reply.v1.Reply/MainList',
       'https://api.bilibili.com/x/v2/reply/main?oid=123',
@@ -2306,5 +2314,320 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       argument: { removeSplashAd: false },
     });
     expect(rDisabled.doneResult).toEqual({});
+  });
+
+  it('11) CDN auto-optimization E2E across PlayViewUnite, legacy/PGC PlayView gRPC, and JSON playurl with cache hit & fallback preservation', async () => {
+    const sampleUposHw =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig1';
+    const sampleMcdn =
+      'https://xy111.mcdn.bilivideo.cn:4483/v1/resource/30808542485-1-100047.m4s?os=mcdn&sign=m1';
+    const samplePcdn =
+      'https://edge.szbdyd.com/v1/resource/30808542485-1-100047.m4s?os=pcdn&sign=p1';
+
+    const playViewUnitePayload = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [
+            makeStringField(1, sampleMcdn),
+            makeStringField(2, sampleUposHw),
+            makeStringField(2, samplePcdn),
+          ]),
+        ]),
+        makeMessageField(6, [
+          makeVarintField(1, 30280),
+          makeStringField(2, samplePcdn),
+          makeStringField(3, sampleUposHw),
+        ]),
+      ]),
+      makeMessageField(9, [makeVarintField(1, 1), makeBytesField(2, new Uint8Array([9]))]), // prompt_bar
+    ]);
+
+    const sharedStore = new Map<string, string>();
+    // 1st call: auto-probes candidate mirrors, picks mirrorali (206), caches in $persistentStore,
+    // removes prompt_bar AND swaps base_url to mirrorali while preserving original UPOS + MCDN/PCDN fallbacks!
+    const res1 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      store: sharedStore,
+      nowMs: 5_000_000,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.playerunite.v1.Player/PlayViewUnite' },
+      response: { status: 200, body: wrapGrpcFrame(playViewUnitePayload, 1) },
+      argument: {
+        removePauseAd: true,
+        enableCdnOptimize: true,
+        cdnPreference: 'auto',
+        cdnCacheTtl: '30',
+        logLevel: 'off',
+      },
+      httpMock: (call) => {
+        if (call.url.includes('upos-sz-mirrorali.bilivideo.com')) {
+          return { status: 206, body: '' };
+        }
+        return { status: 403, body: 'Forbidden' };
+      },
+    });
+    expect(res1.httpCalls.length).toBeGreaterThan(0);
+    expect(sharedStore.get('bili:cdn:best:v1')).toContain('upos-sz-mirrorali.bilivideo.com');
+
+    const out1 = unwrapGrpcFrame(res1.doneResult.body, 200)!;
+    expect(out1.compressedFlag).toBe(1);
+    const root1 = decodeFields(out1.payload);
+    // prompt_bar removed
+    expect(hasField(decodeFields(getLastBytes(root1, 9)!), 2)).toBe(false);
+    // Video base_url upgraded to optimal upos-sz-mirrorali, backups keep original UPOS + MCDN + PCDN
+    const vod1 = decodeFields(getLastBytes(root1, 1)!);
+    const dv1 = decodeFields(getLastBytes(decodeFields(getLastBytes(vod1, 5)!), 2)!);
+    expect(getLastString(dv1, 1)).toBe(
+      'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig1'
+    );
+    const dvBackups1 = dv1.filter((f) => f.fieldNumber === 2).map((f) => getLastString([f], 2));
+    expect(dvBackups1).toEqual([sampleUposHw, sampleMcdn, samplePcdn]);
+
+    // 2nd call (PGC PlayView gRPC, within 30m TTL): hits cache with 0 HTTP calls!
+    const pgcPayload = encodeFields([
+      makeMessageField(1, [
+        makeMessageField(5, [
+          makeMessageField(2, [makeStringField(1, samplePcdn), makeStringField(2, sampleUposHw)]),
+        ]),
+      ]),
+    ]);
+    const res2 = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      store: sharedStore,
+      nowMs: 5_060_000,
+      request: { url: 'https://grpc.biliapi.net/bilibili.pgc.gateway.player.v2.PlayURL/PlayView' },
+      response: { status: 200, body: wrapGrpcFrame(pgcPayload, 0) },
+      argument: { enableCdnOptimize: true, cdnPreference: 'auto', cdnCacheTtl: '30', logLevel: 'off' },
+    });
+    expect(res2.httpCalls).toHaveLength(0);
+    const pgcVod = decodeFields(getLastBytes(decodeFields(unwrapGrpcFrame(res2.doneResult.body, 200)!.payload), 1)!);
+    const pgcDv = decodeFields(getLastBytes(decodeFields(getLastBytes(pgcVod, 5)!), 2)!);
+    expect(getLastString(pgcDv, 1)).toContain('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/');
+
+    // 3rd call (JSON /x/player/wbi/playurl): uses same cache with 0 HTTP calls!
+    const jsonRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      store: sharedStore,
+      nowMs: 5_120_000,
+      request: { url: 'https://api.bilibili.com/x/player/wbi/playurl?bvid=BV1Yo3sz6EbG&cid=30808542485' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            dash: {
+              video: [{ id: 80, baseUrl: sampleMcdn, backupUrl: [sampleUposHw] }],
+              audio: [{ id: 30280, baseUrl: samplePcdn, backupUrl: [sampleUposHw] }],
+            },
+          },
+        }),
+      },
+      argument: { enableCdnOptimize: true, cdnPreference: 'auto', cdnCacheTtl: '30', logLevel: 'off' },
+    });
+    expect(jsonRes.httpCalls).toHaveLength(0);
+    const parsedJson = JSON.parse(jsonRes.doneResult.body as string);
+    expect(parsedJson.data.dash.video[0].baseUrl).toContain('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/');
+    expect(parsedJson.data.dash.video[0].backupUrl).toEqual([sampleUposHw, sampleMcdn]);
+  });
+
+  it('12) DmSegMobile non-loss E2E: preserves 3,000 danmaku + headers (Content-Length & HTTP gzip) + seek pull_mode=1 across built bundles', async () => {
+    const aid = 114782732553975n;
+    const cid = 30808542485n;
+    const sharedStore = new Map<string, string>();
+    const bsbMock = () => ({
+      status: 200,
+      body: JSON.stringify([
+        { actionType: 'skip', category: 'sponsor', segment: [30, 50], cid: cid.toString(), videoDuration: 420 },
+        { actionType: 'skip', category: 'selfpromo', segment: [370, 400], cid: cid.toString(), videoDuration: 420 },
+      ]),
+    });
+
+    // Build realistic 3,000-danmaku DmSegMobileReply + trailing fields 4 & 5 + unknown field 999
+    const origCount = 3000;
+    const elems = [];
+    for (let i = 0; i < origCount; i += 1) {
+      const id = 1882977440000000000n + BigInt(i);
+      elems.push(
+        makeMessageField(1, [
+          makeVarintField(1, id),
+          makeVarintField(2, (i * 100) % 350000),
+          makeVarintField(3, 1),
+          makeVarintField(4, 25),
+          makeVarintField(5, 16777215),
+          makeStringField(6, '9bdfb85c'),
+          makeStringField(7, `原弹幕_${i}_🎉`),
+          makeVarintField(8, 1751559602),
+          makeVarintField(9, 10),
+          makeStringField(12, id.toString()),
+          makeVarintField(13, 1048576),
+          makeVarintField(25, 1),
+          makeVarintField(26, cid),
+          makeVarintField(27, 1),
+        ])
+      );
+    }
+    const replyPayload = encodeFields([
+      ...elems,
+      makeBytesField(4, new Uint8Array([0x00, 0xc0, 0xfc, 0x15])),
+      makeMessageField(5, [makeVarintField(1, 60001)]),
+      makeBytesField(999, new Uint8Array([0xbe, 0xef])),
+    ]);
+
+    // Case A: Raw HTTP-level Content-Encoding: gzip + Content-Length header
+    const grpcUncompressed = wrapGrpcFrame(replyPayload, 0);
+    const httpGzippedBody = gzipSync(grpcUncompressed);
+    const traceA = 'trace-dm-nonloss-httpgz-1';
+    const dmReqSeg1 = wrapGrpcFrame(
+      encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1n), makeVarintField(4, 1n)]),
+      0
+    );
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      store: sharedStore,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: dmReqSeg1,
+        headers: { 'x-bili-trace-id': traceA },
+      },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, logLevel: 'off' },
+      httpMock: bsbMock,
+    });
+    const resA = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      store: sharedStore,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        headers: { 'x-bili-trace-id': traceA },
+      },
+      response: {
+        status: 200,
+        headers: {
+          'content-type': 'application/grpc',
+          'content-encoding': 'gzip',
+          'content-length': String(httpGzippedBody.byteLength),
+        },
+        body: httpGzippedBody,
+      },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, bsbNotify: false, logLevel: 'off' },
+      httpMock: bsbMock,
+    });
+    const outBodyA = resA.doneResult.body as Uint8Array;
+    const outHeadersA = resA.doneResult.headers as Record<string, string>;
+    expect(outHeadersA['content-encoding']).toBeUndefined();
+    expect(outHeadersA['content-length']).toBe(String(outBodyA.byteLength));
+    const fieldsA = decodeFields(unwrapGrpcFrame(outBodyA, 200)!.payload);
+    expect(fieldsA.filter((f) => f.fieldNumber === 1)).toHaveLength(origCount + 3);
+    expect(getLastBytes(fieldsA, 999)).toEqual(new Uint8Array([0xbe, 0xef]));
+
+    // Case B: Stale Content-Encoding: gzip on ALREADY-decompressed gRPC body (Loon auto-decompressed scenario)
+    const traceB = 'trace-dm-nonloss-stalece-2';
+    const dmReqSeg2 = wrapGrpcFrame(
+      encodeFields([makeVarintField(1, aid), makeVarintField(2, cid), makeVarintField(3, 1n), makeVarintField(4, 2n)]),
+      0
+    );
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      store: sharedStore,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: dmReqSeg2,
+        headers: { 'x-bili-trace-id': traceB },
+      },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, logLevel: 'off' },
+      httpMock: bsbMock,
+    });
+    const seg2Body = wrapGrpcFrame(
+      encodeFields([
+        makeMessageField(1, [
+          makeVarintField(1, 2000001n),
+          makeVarintField(2, 365000),
+          makeStringField(7, '第二分段原弹幕'),
+          makeVarintField(26, cid),
+        ]),
+      ]),
+      1
+    );
+    const resB = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      store: sharedStore,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        headers: { 'x-bili-trace-id': traceB },
+      },
+      response: {
+        status: 200,
+        headers: {
+          'content-type': 'application/grpc',
+          'Content-Encoding': 'gzip',
+          'Content-Length': String(seg2Body.byteLength),
+        },
+        body: seg2Body,
+      },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, bsbNotify: false, logLevel: 'off' },
+      httpMock: bsbMock,
+    });
+    const outBodyB = resB.doneResult.body as Uint8Array;
+    const outHeadersB = resB.doneResult.headers as Record<string, string>;
+    expect(outHeadersB['Content-Encoding']).toBeUndefined();
+    expect(outHeadersB['Content-Length']).toBe(String(outBodyB.byteLength));
+    const elemsB = decodeFields(unwrapGrpcFrame(outBodyB, 200)!.payload).filter((f) => f.fieldNumber === 1);
+    expect(elemsB).toHaveLength(1 + 3); // 1 original + 3 airborne reminders (370s, 376s, 382s)
+    expect(getLastString(decodeFields(elemsB[0]!.bytes!), 7)).toBe('第二分段原弹幕');
+
+    // Case C: Seek range pull (pull_mode=1, ps=380000, pe=410000) via trace correlation (no $request.body in response)
+    const traceC = 'trace-dm-seek-pullmode-3';
+    const seekReq = wrapGrpcFrame(
+      encodeFields([
+        makeVarintField(1, aid),
+        makeVarintField(2, cid),
+        makeVarintField(3, 1n),
+        makeVarintField(4, 0n),
+        makeVarintField(6, 380000n),
+        makeVarintField(7, 410000n),
+        makeVarintField(8, 1n),
+      ]),
+      0
+    );
+    await runInLoonVm({
+      script: REQUEST_BUNDLE,
+      store: sharedStore,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        body: seekReq,
+        headers: { 'x-bili-trace-id': traceC },
+      },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, logLevel: 'off' },
+      httpMock: bsbMock,
+    });
+    const resC = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      store: sharedStore,
+      request: {
+        url: 'https://grpc.biliapi.net/bilibili.community.service.dm.v1.DM/DmSegMobile',
+        headers: { 'x-bili-trace-id': traceC },
+      },
+      response: {
+        status: 200,
+        body: wrapGrpcFrame(
+          encodeFields([
+            makeMessageField(1, [
+              makeVarintField(1, 3000001n),
+              makeVarintField(2, 385000),
+              makeStringField(7, '区间拉取原弹幕'),
+              makeVarintField(26, cid),
+            ]),
+          ]),
+          0
+        ),
+      },
+      argument: { enableSponsorBlock: true, bsbDanmakuHint: true, bsbNotify: false, logLevel: 'off' },
+      httpMock: bsbMock,
+    });
+    // Standard HTTP/2 gRPC without Content-Length/Content-Encoding -> headers NOT unnecessarily added
+    expect(resC.doneResult.headers).toBeUndefined();
+    const elemsC = decodeFields(unwrapGrpcFrame(resC.doneResult.body, 200)!.payload).filter((f) => f.fieldNumber === 1);
+    // Only 382000ms falls inside [380000, 410000)! (370s & 376s excluded, 30s..42s excluded)
+    expect(elemsC).toHaveLength(1 + 1);
+    expect(getLastString(decodeFields(elemsC[0]!.bytes!), 7)).toBe('区间拉取原弹幕');
+    expect(Number(getLastVarint(decodeFields(elemsC[1]!.bytes!), 2))).toBe(382000);
   });
 });

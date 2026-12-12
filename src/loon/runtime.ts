@@ -3,6 +3,8 @@ import type { LoonHttpClientOptions } from './types.js';
 
 export type LogLevel = 'off' | 'error' | 'warn' | 'info' | 'debug';
 
+export type CdnPreference = 'auto' | 'ali' | 'cos' | 'hw' | 'bos' | 'aliov' | 'cosov';
+
 export interface PluginConfig {
   removeSplashAd: boolean;
   removeTeenagerPopup: boolean;
@@ -15,6 +17,9 @@ export interface PluginConfig {
   bsbDanmakuHint: boolean;
   bsbReturnJump: boolean;
   bsbNotify: boolean;
+  enableCdnOptimize: boolean;
+  cdnPreference: CdnPreference;
+  cdnCacheTtlMinutes: number;
   logLevel: LogLevel;
 }
 
@@ -32,6 +37,9 @@ export const DEFAULT_CONFIG: PluginConfig = {
   bsbDanmakuHint: true,
   bsbReturnJump: false,
   bsbNotify: true,
+  enableCdnOptimize: true,
+  cdnPreference: 'auto',
+  cdnCacheTtlMinutes: 30,
   logLevel: 'warn',
 };
 
@@ -47,6 +55,9 @@ const KNOWN_KEYS = new Set<string>([
   'bsbDanmakuHint',
   'bsbReturnJump',
   'bsbNotify',
+  'enableCdnOptimize',
+  'cdnPreference',
+  'cdnCacheTtl',
   'logLevel',
 ]);
 
@@ -105,6 +116,40 @@ function parseLogLevel(value: unknown, fallback: LogLevel): LogLevel {
   const s = parseString(value, fallback).toLowerCase();
   if (s === 'off' || s === 'error' || s === 'warn' || s === 'info' || s === 'debug') {
     return s;
+  }
+  return fallback;
+}
+
+function parseCdnPreference(value: unknown, fallback: CdnPreference): CdnPreference {
+  const s = parseString(value, fallback).toLowerCase();
+  if (
+    s === 'auto' ||
+    s === 'ali' ||
+    s === 'cos' ||
+    s === 'hw' ||
+    s === 'bos' ||
+    s === 'aliov' ||
+    s === 'cosov'
+  ) {
+    return s;
+  }
+  return fallback;
+}
+
+function parseCdnCacheTtlMinutes(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const rounded = Math.floor(value);
+    if (rounded >= 1 && rounded <= 1440) return rounded;
+    return fallback;
+  }
+  if (typeof value === 'string') {
+    const cleaned = stripQuotes(value);
+    if (!cleaned || isTemplatePlaceholder(cleaned)) return fallback;
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const rounded = Math.floor(parsed);
+      if (rounded >= 1 && rounded <= 1440) return rounded;
+    }
   }
   return fallback;
 }
@@ -235,6 +280,9 @@ export function parseArguments(raw: unknown): PluginConfig {
     bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
     bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
     bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
+    enableCdnOptimize: parseBool(map.enableCdnOptimize, DEFAULT_CONFIG.enableCdnOptimize),
+    cdnPreference: parseCdnPreference(map.cdnPreference, DEFAULT_CONFIG.cdnPreference),
+    cdnCacheTtlMinutes: parseCdnCacheTtlMinutes(map.cdnCacheTtl, DEFAULT_CONFIG.cdnCacheTtlMinutes),
     logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel),
   };
 }
@@ -297,10 +345,44 @@ export function httpGet(
       headers,
       timeout: getHttpTimeoutValue(timeoutMs),
     };
+    const timers = globalThis as unknown as {
+      setTimeout?: (handler: () => void, timeout?: number) => unknown;
+      clearTimeout?: (handle: unknown) => void;
+    };
+    let settled = false;
+    let timer: unknown;
+    const finish = (result: HttpGetResult): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined && typeof timers.clearTimeout === 'function') {
+        try {
+          timers.clearTimeout(timer);
+        } catch {
+          // ignore
+        }
+      }
+      resolve(result);
+    };
+
+    if (typeof timers.setTimeout === 'function' && timeoutMs > 0) {
+      try {
+        timer = timers.setTimeout(() => {
+          finish({
+            status: 0,
+            headers: {},
+            body: '',
+            error: `HTTP request timed out after ${timeoutMs}ms`,
+          });
+        }, timeoutMs + 50);
+      } catch {
+        timer = undefined;
+      }
+    }
+
     try {
       $httpClient.get(opts, (error, response, data) => {
         if (error) {
-          resolve({
+          finish({
             status: response?.status ?? response?.statusCode ?? 0,
             headers: response?.headers ?? {},
             body: typeof data === 'string' ? data : '',
@@ -308,14 +390,14 @@ export function httpGet(
           });
           return;
         }
-        resolve({
+        finish({
           status: response?.status ?? response?.statusCode ?? 0,
           headers: response?.headers ?? {},
           body: typeof data === 'string' ? data : '',
         });
       });
     } catch (err) {
-      resolve({
+      finish({
         status: 0,
         headers: {},
         body: '',

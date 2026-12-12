@@ -47,6 +47,9 @@ const ARGUMENTS_BLOCK = [
   'bsbDanmakuHint = switch, true, tag = 空降助手弹幕提示与直达, desc = 在片段起始位置注入大号高亮彩色可点击空降弹幕',
   'bsbReturnJump = switch, false, tag = 片段结束点手动回跳弹幕, desc = 片段结束点添加手动回看弹幕（默认关闭；防误跳手动回看，非自动跳过）',
   'bsbNotify = switch, true, tag = 空降命中系统通知, desc = 检测到空降片段时发送系统通知提示（同一视频 2 分钟内仅提示一次）',
+  'enableCdnOptimize = switch, true, tag = 启用 B 站 CDN 优选, desc = 自动测速优选低延迟官方 UPOS 镜像节点并降权 PCDN/MCDN，保留原节点兜底',
+  'cdnPreference = select, "auto", "ali", "cos", "hw", "bos", "aliov", "cosov", tag = CDN 优选模式, desc = auto 自动并发测速优选；也可手动指定阿里/腾讯/华为/百度/海外镜像节点',
+  'cdnCacheTtl = select, "30", "15", "60", "180", tag = CDN 测速缓存时长(分钟), desc = 自动测速结果本地缓存有效期，避免每次起播重复测速',
   'logLevel = select, "warn", "info", "debug", "error", "off", tag = 日志等级, desc = 调试日志输出级别',
 ].join('\n');
 
@@ -113,13 +116,13 @@ const SCRIPT_DEFINITIONS = [
   },
   {
     type: 'http-response',
-    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.(?:app\\.(?:viewunite\\.v1\\.View\\/(?:PlayPause|ViewEndPage|View|AIRelateAsync|RelatesFeed)|view\\.v1\\.View\\/(?:TFInfo|View|RelatesFeed)|playerunite\\.v1\\.Player\\/PlayViewUnite)|community\\.service\\.dm\\.v1\\.DM\\/DmView)(?:\\?.*)?$`,
+    pattern: `^https:\\/\\/${GRPC_HOST_PATTERN}\\/bilibili\\.(?:app\\.(?:viewunite\\.v1\\.View\\/(?:PlayPause|ViewEndPage|View|AIRelateAsync|RelatesFeed)|view\\.v1\\.View\\/(?:TFInfo|View|RelatesFeed)|playerunite\\.v1\\.Player\\/PlayViewUnite|playurl\\.v1\\.PlayURL\\/PlayView)|pgc\\.gateway\\.player\\.v2\\.PlayURL\\/PlayView|community\\.service\\.dm\\.v1\\.DM\\/DmView)(?:\\?.*)?$`,
     scriptFile: 'bilibili.response.js',
     requiresBody: true,
     binaryBodyMode: true,
     timeout: 10,
     tag: 'Bilibili-gRPC-Player',
-    args: ['removePauseAd', 'logLevel'],
+    args: ['removePauseAd', 'enableCdnOptimize', 'cdnPreference', 'cdnCacheTtl', 'logLevel'],
   },
   {
     type: 'http-response',
@@ -181,6 +184,16 @@ const SCRIPT_DEFINITIONS = [
     tag: 'Bilibili-JSON-Comment',
     args: ['removeCommentAd', 'logLevel'],
   },
+  {
+    type: 'http-response',
+    pattern: `^https:\\/\\/${JSON_HOST_PATTERN}\\/(?:x\\/player\\/(?:wbi\\/)?playurl|pgc\\/player\\/(?:web|api)\\/playurl)(?:\\?.*)?$`,
+    scriptFile: 'bilibili.json.js',
+    requiresBody: true,
+    binaryBodyMode: false,
+    timeout: 10,
+    tag: 'Bilibili-JSON-PlayURL-CDN',
+    args: ['enableCdnOptimize', 'cdnPreference', 'cdnCacheTtl', 'logLevel'],
+  },
 ];
 
 function resolveScriptPath(scriptFile, scriptPrefix) {
@@ -215,10 +228,10 @@ export function generatePluginContent(format, scriptPrefix) {
   const isLpx = format === 'lpx';
   const headers = [
     '#!name = 哔哩哔哩净化与空降助手',
-    '#!desc = 移除开屏广告、青少年模式弹窗、主页流与动态广告、视频暂停与播放页广告、评论区上方与置顶广告，并集成空降助手（SponsorBlock）。',
+    '#!desc = 移除开屏广告、青少年模式弹窗、主页流与动态广告、视频暂停与播放页广告、评论区上方与置顶广告，集成空降助手（SponsorBlock）与 B 站 CDN 自动测速优选。',
     '#!openUrl = https://www.bilibili.com',
     '#!author = loon-bilibili-plugin (MIT)',
-    '#!tag = 去广告, 哔哩哔哩, 空降助手',
+    '#!tag = 去广告, 哔哩哔哩, 空降助手, CDN优选',
     '#!system = iOS, iPadOS',
   ];
   if (isLpx) {

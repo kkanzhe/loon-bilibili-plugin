@@ -1,15 +1,21 @@
 import {
   decodeFields,
   encodeFields,
+  encodeUtf8,
   getLastString,
   getLastVarint,
   getMergedMessageFields,
   makeMessageField,
   makeStringField,
   makeVarintField,
+  readVarint,
   removeFields,
   setOrReplaceField,
+  writeVarint,
   WIRE_TYPE_BYTES,
+  WIRE_TYPE_FIXED32,
+  WIRE_TYPE_FIXED64,
+  WIRE_TYPE_VARINT,
   type ProtoField,
 } from '../proto/wire.js';
 import {
@@ -43,6 +49,9 @@ export interface VideoPointData {
 export interface InjectDmSegMobileOptions {
   returnJump?: boolean;
   videoDuration?: number;
+  /** Optional explicit pull window [windowStartMs, windowEndMs) for DmSegMobileReq pull_mode=1 (ps/pe) */
+  windowStartMs?: number;
+  windowEndMs?: number;
 }
 
 export function formatTimestamp(seconds: number): string {
@@ -351,30 +360,318 @@ const RETURN_END_MARGIN_MS = 1000; // Keep end-of-video return danmaku inside pl
 const MAX_REMINDERS_PER_SEGMENT = 3;
 const AIRBORNE_DANMAKU_ATTR = 1048576; // 1 << 20
 const AIRBORNE_DANMAKU_FONTSIZE = 36; // Large Bilibili danmaku font for low-opacity visibility
+const AIRBORNE_DANMAKU_MID_HASH = 'b5b00000'; // Valid 8-char lowercase hex CRC32-like midHash
 const FORWARD_DANMAKU_ID_BASE = 900000000000000000n;
 const RETURN_DANMAKU_ID_BASE = 910000000000000000n;
 
-function collectExistingDanmakuIds(replyFields: readonly ProtoField[]): Set<string> {
-  const ids = new Set<string>();
-  for (const f of replyFields) {
-    if (f.fieldNumber !== 1 || f.wireType !== WIRE_TYPE_BYTES || !f.bytes || f.bytes.length === 0) {
-      continue;
+/**
+ * Reads a non-negative protobuf varint that fits in a JS safe 32-bit length/tag without BigInt overhead.
+ * Falls back to BigInt `readVarint` for values > 28 bits.
+ */
+function skipVarintFast(buf: Uint8Array, offset: number, end: number): number {
+  let pos = offset;
+  let count = 0;
+  while (pos < end) {
+    const byte = buf[pos]!;
+    pos += 1;
+    count += 1;
+    if ((byte & 0x80) === 0) {
+      return pos;
     }
-    try {
-      const elemFields = decodeFields(f.bytes);
-      const idNum = getLastVarint(elemFields, 1);
-      if (idNum !== undefined && idNum > 0n) {
-        ids.add(idNum.toString());
-      }
-      const idStr = getLastString(elemFields, 12);
-      if (idStr) {
-        ids.add(idStr);
-      }
-    } catch {
-      // Ignore malformed element
+    if (count >= 10) {
+      throw new Error('Protobuf varint exceeds 10 bytes');
     }
   }
-  return ids;
+  throw new Error('Truncated protobuf varint');
+}
+
+function readSmallVarint(buf: Uint8Array, offset: number, end: number): { value: number; nextOffset: number } {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < end) {
+    const byte = buf[pos]!;
+    pos += 1;
+    if (shift < 28) {
+      result |= (byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) {
+        return { value: result >>> 0, nextOffset: pos };
+      }
+      shift += 7;
+    } else {
+      const full = readVarint(buf, offset);
+      return { value: Number(full.value), nextOffset: full.nextOffset };
+    }
+  }
+  throw new Error('Truncated protobuf varint');
+}
+
+interface CompiledTargetId {
+  idStr: string;
+  idBigInt: bigint;
+  strBytes: Uint8Array;
+  varintBytes: Uint8Array;
+}
+
+function compileTargetIds(targetIds: ReadonlySet<string>): CompiledTargetId[] {
+  const compiled: CompiledTargetId[] = [];
+  for (const idStr of targetIds) {
+    try {
+      const idBigInt = BigInt(idStr);
+      const varintArr: number[] = [];
+      writeVarint(idBigInt, varintArr);
+      compiled.push({
+        idStr,
+        idBigInt,
+        strBytes: encodeUtf8(idStr),
+        varintBytes: new Uint8Array(varintArr),
+      });
+    } catch {
+      compiled.push({
+        idStr,
+        idBigInt: -1n,
+        strBytes: encodeUtf8(idStr),
+        varintBytes: new Uint8Array(0),
+      });
+    }
+  }
+  return compiled;
+}
+
+function sliceEqualsBytes(buf: Uint8Array, start: number, end: number, target: Uint8Array): boolean {
+  if (end - start !== target.length) return false;
+  for (let i = 0; i < target.length; i += 1) {
+    if (buf[start + i] !== target[i]) return false;
+  }
+  return true;
+}
+
+function scanDanmakuElemSlice(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+  compiledTargets: readonly CompiledTargetId[],
+  foundIds: Set<string>,
+  needOid: boolean
+): string | null {
+  let offset = start;
+  let elemOid: string | null = null;
+  let lastIdVarintStart = -1;
+  let lastIdVarintEnd = -1;
+  let lastIdStrStart = -1;
+  let lastIdStrEnd = -1;
+  const checkIds = compiledTargets.length > 0;
+
+  while (offset < end) {
+    const tagRes = readSmallVarint(buf, offset, end);
+    offset = tagRes.nextOffset;
+    const wireType = tagRes.value & 7;
+    const fieldNumber = tagRes.value >>> 3;
+    if (fieldNumber <= 0) {
+      return elemOid;
+    }
+
+    if (wireType === WIRE_TYPE_VARINT) {
+      if (fieldNumber === 1 && checkIds) {
+        const vStart = offset;
+        offset = skipVarintFast(buf, offset, end);
+        lastIdVarintStart = vStart;
+        lastIdVarintEnd = offset;
+      } else if (fieldNumber === 26 && needOid) {
+        const oidRes = readVarint(buf, offset);
+        offset = oidRes.nextOffset;
+        if (offset > end) return elemOid;
+        if (oidRes.value > 0n) {
+          elemOid = oidRes.value.toString();
+        }
+      } else {
+        offset = skipVarintFast(buf, offset, end);
+      }
+    } else if (wireType === WIRE_TYPE_FIXED64) {
+      offset += 8;
+      if (offset > end) return elemOid;
+    } else if (wireType === WIRE_TYPE_BYTES) {
+      const lenRes = readSmallVarint(buf, offset, end);
+      offset = lenRes.nextOffset;
+      const len = lenRes.value;
+      if (len < 0 || offset + len > end) return elemOid;
+      if (fieldNumber === 12 && checkIds && len > 0 && len <= 32) {
+        lastIdStrStart = offset;
+        lastIdStrEnd = offset + len;
+      }
+      offset += len;
+    } else if (wireType === WIRE_TYPE_FIXED32) {
+      offset += 4;
+      if (offset > end) return elemOid;
+    } else {
+      return elemOid;
+    }
+  }
+
+  if (checkIds) {
+    if (lastIdVarintStart !== -1) {
+      for (const target of compiledTargets) {
+        if (
+          target.varintBytes.length > 0 &&
+          sliceEqualsBytes(buf, lastIdVarintStart, lastIdVarintEnd, target.varintBytes)
+        ) {
+          foundIds.add(target.idStr);
+        }
+      }
+    }
+    if (lastIdStrStart !== -1) {
+      for (const target of compiledTargets) {
+        if (sliceEqualsBytes(buf, lastIdStrStart, lastIdStrEnd, target.strBytes)) {
+          foundIds.add(target.idStr);
+        }
+      }
+    }
+  }
+
+  return elemOid;
+}
+
+export interface DmSegWireScanResult {
+  valid: boolean;
+  /** Exact byte offset immediately after the last top-level field 1 (`elems`), preserving wire grouping */
+  insertOffset: number;
+  /** First non-zero `oid` (field 26) observed in any DanmakuElem, if present */
+  firstOid: string | null;
+  /** Subset of `targetIds` already present in `payload` */
+  existingTargetIds: Set<string>;
+}
+
+/**
+ * Zero-allocation streaming wire validator & scanner for `DmSegMobileReply`.
+ * Avoids allocating tens of thousands of ProtoField/BigInt/String objects on popular videos (10k+ danmaku),
+ * preventing OOM/timeout in iOS Loon's NEPacketTunnelProvider while guaranteeing bit-for-bit preservation
+ * of all original danmaku and unknown fields.
+ */
+export function scanDmSegMobileWire(
+  payload: Uint8Array,
+  targetIds: ReadonlySet<string> = new Set(),
+  findFirstOid = false
+): DmSegWireScanResult {
+  const existingTargetIds = new Set<string>();
+  const compiledTargets = compileTargetIds(targetIds);
+  let firstOid: string | null = null;
+  let lastElemEndOffset = -1;
+  let offset = 0;
+
+  try {
+    while (offset < payload.length) {
+      const tagRes = readSmallVarint(payload, offset, payload.length);
+      offset = tagRes.nextOffset;
+      const wireType = tagRes.value & 7;
+      const fieldNumber = tagRes.value >>> 3;
+      if (fieldNumber <= 0) {
+        return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+      }
+
+      if (wireType === WIRE_TYPE_VARINT) {
+        offset = skipVarintFast(payload, offset, payload.length);
+      } else if (wireType === WIRE_TYPE_FIXED64) {
+        if (offset + 8 > payload.length) {
+          return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+        }
+        offset += 8;
+      } else if (wireType === WIRE_TYPE_BYTES) {
+        const lenRes = readSmallVarint(payload, offset, payload.length);
+        offset = lenRes.nextOffset;
+        const len = lenRes.value;
+        if (!Number.isSafeInteger(len) || len < 0 || offset + len > payload.length) {
+          return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+        }
+        const elemStart = offset;
+        const elemEnd = offset + len;
+        offset = elemEnd;
+
+        if (fieldNumber === 1) {
+          lastElemEndOffset = elemEnd;
+          if (len > 0 && (compiledTargets.length > 0 || (findFirstOid && firstOid === null))) {
+            try {
+              const oid = scanDanmakuElemSlice(
+                payload,
+                elemStart,
+                elemEnd,
+                compiledTargets,
+                existingTargetIds,
+                findFirstOid && firstOid === null
+              );
+              if (oid !== null && firstOid === null) {
+                firstOid = oid;
+              }
+            } catch {
+              // Tolerate malformed individual elem without losing the segment
+            }
+          }
+        }
+      } else if (wireType === WIRE_TYPE_FIXED32) {
+        if (offset + 4 > payload.length) {
+          return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+        }
+        offset += 4;
+      } else {
+        return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+      }
+    }
+  } catch {
+    return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+  }
+
+  return {
+    valid: true,
+    insertOffset: lastElemEndOffset === -1 ? 0 : lastElemEndOffset,
+    firstOid,
+    existingTargetIds,
+  };
+}
+
+/**
+ * Zero-allocation lookup of the first non-zero `oid` (field 26) in `DmSegMobileReply`.
+ * Stops scanning immediately after inspecting the first DanmakuElem carrying a non-zero `oid`.
+ */
+export function extractFirstDmSegOid(payload: Uint8Array): string | null {
+  if (payload.length === 0) return null;
+  let offset = 0;
+  try {
+    while (offset < payload.length) {
+      const tagRes = readSmallVarint(payload, offset, payload.length);
+      offset = tagRes.nextOffset;
+      const wireType = tagRes.value & 7;
+      const fieldNumber = tagRes.value >>> 3;
+      if (fieldNumber <= 0) return null;
+
+      if (wireType === WIRE_TYPE_VARINT) {
+        offset = skipVarintFast(payload, offset, payload.length);
+      } else if (wireType === WIRE_TYPE_FIXED64) {
+        if (offset + 8 > payload.length) return null;
+        offset += 8;
+      } else if (wireType === WIRE_TYPE_BYTES) {
+        const lenRes = readSmallVarint(payload, offset, payload.length);
+        offset = lenRes.nextOffset;
+        const len = lenRes.value;
+        if (!Number.isSafeInteger(len) || len < 0 || offset + len > payload.length) return null;
+        const elemStart = offset;
+        const elemEnd = offset + len;
+        offset = elemEnd;
+        if (fieldNumber === 1 && len > 0) {
+          const oid = scanDanmakuElemSlice(payload, elemStart, elemEnd, [], new Set(), true);
+          if (oid !== null) {
+            return oid;
+          }
+        }
+      } else if (wireType === WIRE_TYPE_FIXED32) {
+        if (offset + 4 > payload.length) return null;
+        offset += 4;
+      } else {
+        return null;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function injectDmSegMobile(
@@ -393,8 +690,15 @@ export function injectDmSegMobile(
   const resolvedDuration = resolveMaxVideoDuration(segments, options?.videoDuration);
   const durationMs = resolvedDuration !== undefined ? Math.floor(resolvedDuration * 1000) : undefined;
   const idx = segmentIndex >= 1 ? Math.floor(segmentIndex) : 1;
-  const windowStartMs = (idx - 1) * SEGMENT_WINDOW_MS;
-  const windowEndMs = idx * SEGMENT_WINDOW_MS;
+  const hasExplicitWindow =
+    typeof options?.windowStartMs === 'number' &&
+    typeof options?.windowEndMs === 'number' &&
+    Number.isFinite(options.windowStartMs) &&
+    Number.isFinite(options.windowEndMs) &&
+    options.windowStartMs >= 0 &&
+    options.windowEndMs > options.windowStartMs;
+  const windowStartMs = hasExplicitWindow ? Math.floor(options!.windowStartMs!) : (idx - 1) * SEGMENT_WINDOW_MS;
+  const windowEndMs = hasExplicitWindow ? Math.floor(options!.windowEndMs!) : idx * SEGMENT_WINDOW_MS;
 
   interface PlannedDanmaku {
     kind: 'forward' | 'return';
@@ -480,8 +784,14 @@ export function injectDmSegMobile(
     return { payload, changed: false };
   }
 
-  const replyFields = decodeFields(payload);
-  const existingIds = collectExistingDanmakuIds(replyFields);
+  const plannedIdSet = new Set<string>(planned.map((item) => item.id.toString()));
+  const scan = scanDmSegMobileWire(payload, plannedIdSet, false);
+  if (!scan.valid) {
+    // Never mutate or risk corrupting malformed/truncated DmSegMobileReply bytes
+    return { payload, changed: false };
+  }
+
+  const existingIds = scan.existingTargetIds;
   let oidBigInt = 0n;
   try {
     oidBigInt = cid ? BigInt(cid) : 0n;
@@ -511,7 +821,7 @@ export function injectDmSegMobile(
         makeVarintField(3, 1), // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
         makeVarintField(4, AIRBORNE_DANMAKU_FONTSIZE),
         makeVarintField(5, meta.color),
-        makeStringField(6, 'bsb00000'),
+        makeStringField(6, AIRBORNE_DANMAKU_MID_HASH),
         makeStringField(7, content),
         makeVarintField(8, nowSec),
         makeVarintField(9, 10),
@@ -519,6 +829,8 @@ export function injectDmSegMobile(
         makeVarintField(11, 0),
         makeStringField(12, idStr),
         makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
+        makeStringField(20, '0'),
+        makeStringField(21, '0'),
         makeVarintField(25, 1),
         makeVarintField(26, oidBigInt),
         makeVarintField(27, 1),
@@ -530,8 +842,19 @@ export function injectDmSegMobile(
     return { payload, changed: false };
   }
 
+  const appendedBytes = encodeFields(appended);
+  const insertOffset = scan.insertOffset;
+  const out = new Uint8Array(payload.length + appendedBytes.length);
+  if (insertOffset > 0) {
+    out.set(payload.subarray(0, insertOffset), 0);
+  }
+  out.set(appendedBytes, insertOffset);
+  if (insertOffset < payload.length) {
+    out.set(payload.subarray(insertOffset), insertOffset + appendedBytes.length);
+  }
+
   return {
-    payload: encodeFields([...replyFields, ...appended]),
+    payload: out,
     changed: true,
   };
 }

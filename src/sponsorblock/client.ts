@@ -20,11 +20,16 @@ export interface SkipSegment {
 const CACHE_STORE_KEY = 'bsb:cache:v1';
 const MAX_CACHE_ENTRIES = 30;
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const BSB_TIMEOUT_MS = 3000;
+const ERROR_COOLDOWN_MS = 30 * 1000;
+export const BSB_TIMEOUT_MS = 3000;
+export const BSB_DM_PREFETCH_TIMEOUT_MS = 1500;
+export const BSB_DM_RESPONSE_TIMEOUT_MS = 2000;
 
 interface CacheEntry {
   segments: SkipSegment[];
   ts: number;
+  /** When set, entry is a short-lived negative cache after network/5xx error */
+  errUntil?: number;
 }
 
 type CacheMap = Record<string, CacheEntry>;
@@ -187,14 +192,17 @@ function readCacheMap(now: number): CacheMap {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const out: CacheMap = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (
-        v &&
-        typeof v === 'object' &&
-        Array.isArray((v as CacheEntry).segments) &&
-        typeof (v as CacheEntry).ts === 'number' &&
-        now - (v as CacheEntry).ts < CACHE_TTL_MS
-      ) {
-        out[k] = v as CacheEntry;
+      if (!v || typeof v !== 'object') continue;
+      const entry = v as CacheEntry;
+      if (!Array.isArray(entry.segments) || typeof entry.ts !== 'number') continue;
+      if (typeof entry.errUntil === 'number') {
+        if (Number.isFinite(entry.errUntil) && now < entry.errUntil && entry.errUntil - now <= ERROR_COOLDOWN_MS + 5000) {
+          out[k] = entry;
+        }
+        continue;
+      }
+      if (now - entry.ts < CACHE_TTL_MS) {
+        out[k] = entry;
       }
     }
     return out;
@@ -234,8 +242,11 @@ export function readCachedSegments(
   const map = readCacheMap(now);
   const entry = map[key];
   if (!entry) return null;
-  entry.ts = now;
-  writeCacheMap(map);
+  // Do NOT extend TTL on short-lived error cooldown entries
+  if (entry.errUntil === undefined) {
+    entry.ts = now;
+    writeCacheMap(map);
+  }
   return entry.segments;
 }
 
@@ -254,12 +265,27 @@ export function writeCachedSegments(
   writeCacheMap(map);
 }
 
+function writeErrorCooldown(
+  serverRaw: string,
+  categories: readonly string[],
+  bvid: string,
+  cid: string,
+  now: number
+): void {
+  const server = normalizeBsbServer(serverRaw);
+  const key = makeCacheKey(server, categories, bvid, cid);
+  const map = readCacheMap(now);
+  map[key] = { segments: [], ts: now, errUntil: now + ERROR_COOLDOWN_MS };
+  writeCacheMap(map);
+}
+
 export async function fetchSegmentsForVideo(
   config: PluginConfig,
   bvid: string,
   cid: string,
   logger: Logger,
-  now = Date.now()
+  now = Date.now(),
+  timeoutMs = BSB_TIMEOUT_MS
 ): Promise<SkipSegment[]> {
   const cached = readCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, now);
   if (cached !== null) {
@@ -269,10 +295,11 @@ export async function fetchSegmentsForVideo(
 
   const url = buildSkipSegmentsUrl(config.bsbServer, bvid, config.bsbCategories);
   logger.debug(`Fetching SponsorBlock segments: ${url}`);
-  const res = await httpGet(url, { Accept: 'application/json' }, BSB_TIMEOUT_MS);
+  const res = await httpGet(url, { Accept: 'application/json' }, timeoutMs);
 
   if (res.error) {
     logger.warn(`SponsorBlock fetch failed for ${bvid}:`, res.error);
+    writeErrorCooldown(config.bsbServer, config.bsbCategories, bvid, cid, now);
     return [];
   }
 
@@ -284,6 +311,9 @@ export async function fetchSegmentsForVideo(
 
   if (res.status !== 200) {
     logger.warn(`SponsorBlock unexpected HTTP ${res.status} for ${bvid}`);
+    if (res.status === 0 || res.status >= 500 || res.status === 429) {
+      writeErrorCooldown(config.bsbServer, config.bsbCategories, bvid, cid, now);
+    }
     return [];
   }
 

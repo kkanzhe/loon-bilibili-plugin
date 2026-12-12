@@ -18,6 +18,9 @@ const REQUIRED_ARGUMENTS = [
   'bsbDanmakuHint',
   'bsbReturnJump',
   'bsbNotify',
+  'enableCdnOptimize',
+  'cdnPreference',
+  'cdnCacheTtl',
   'logLevel',
 ];
 

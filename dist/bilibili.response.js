@@ -5,6 +5,733 @@
  */
 "use strict";
 (() => {
+  // src/proto/wire.ts
+  var WIRE_TYPE_VARINT = 0;
+  var WIRE_TYPE_FIXED64 = 1;
+  var WIRE_TYPE_BYTES = 2;
+  var WIRE_TYPE_FIXED32 = 5;
+  var globalCodecs = globalThis;
+  var cachedEncoder = typeof globalCodecs.TextEncoder === "function" ? new globalCodecs.TextEncoder() : null;
+  var cachedDecoder = typeof globalCodecs.TextDecoder === "function" ? new globalCodecs.TextDecoder() : null;
+  function encodeUtf8(text) {
+    if (cachedEncoder) {
+      return cachedEncoder.encode(text);
+    }
+    const out = [];
+    for (let i = 0; i < text.length; i += 1) {
+      let cp = text.charCodeAt(i);
+      if (cp >= 55296 && cp <= 56319 && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 56320 && next <= 57343) {
+          cp = (cp - 55296 << 10) + (next - 56320) + 65536;
+          i += 1;
+        }
+      }
+      if (cp <= 127) {
+        out.push(cp);
+      } else if (cp <= 2047) {
+        out.push(192 | cp >> 6, 128 | cp & 63);
+      } else if (cp <= 65535) {
+        out.push(224 | cp >> 12, 128 | cp >> 6 & 63, 128 | cp & 63);
+      } else {
+        out.push(
+          240 | cp >> 18,
+          128 | cp >> 12 & 63,
+          128 | cp >> 6 & 63,
+          128 | cp & 63
+        );
+      }
+    }
+    return new Uint8Array(out);
+  }
+  function decodeUtf8(bytes) {
+    if (cachedDecoder) {
+      return cachedDecoder.decode(bytes);
+    }
+    let result = "";
+    let i = 0;
+    while (i < bytes.length) {
+      const b0 = bytes[i++];
+      if (b0 < 128) {
+        result += String.fromCharCode(b0);
+      } else if ((b0 & 224) === 192 && i < bytes.length) {
+        const b1 = bytes[i++];
+        result += String.fromCharCode((b0 & 31) << 6 | b1 & 63);
+      } else if ((b0 & 240) === 224 && i + 1 < bytes.length) {
+        const b1 = bytes[i++];
+        const b2 = bytes[i++];
+        result += String.fromCharCode((b0 & 15) << 12 | (b1 & 63) << 6 | b2 & 63);
+      } else if ((b0 & 248) === 240 && i + 2 < bytes.length) {
+        const b1 = bytes[i++];
+        const b2 = bytes[i++];
+        const b3 = bytes[i++];
+        const cp = ((b0 & 7) << 18 | (b1 & 63) << 12 | (b2 & 63) << 6 | b3 & 63) - 65536;
+        result += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023));
+      } else {
+        result += "�";
+      }
+    }
+    return result;
+  }
+  function readVarint(buf, offset) {
+    let result = 0n;
+    let shift = 0n;
+    let pos = offset;
+    while (pos < buf.length) {
+      const byte = buf[pos];
+      pos += 1;
+      result |= BigInt(byte & 127) << shift;
+      if ((byte & 128) === 0) {
+        return { value: BigInt.asUintN(64, result), nextOffset: pos };
+      }
+      shift += 7n;
+      if (shift >= 70n) {
+        throw new Error("Protobuf varint exceeds 10 bytes");
+      }
+    }
+    throw new Error("Truncated protobuf varint");
+  }
+  function writeVarint(value, out) {
+    let v = BigInt.asUintN(64, typeof value === "bigint" ? value : BigInt(value));
+    while (v >= 0x80n) {
+      out.push(Number(v & 0x7fn | 0x80n));
+      v >>= 7n;
+    }
+    out.push(Number(v));
+  }
+  function decodeFields(buf) {
+    const fields = [];
+    let offset = 0;
+    while (offset < buf.length) {
+      const startOffset = offset;
+      const tagRes = readVarint(buf, offset);
+      offset = tagRes.nextOffset;
+      const tag = tagRes.value;
+      const wireTypeNum = Number(tag & 0x7n);
+      const fieldNumber = Number(tag >> 3n);
+      if (fieldNumber <= 0) {
+        throw new Error(`Invalid protobuf field number: ${fieldNumber}`);
+      }
+      if (wireTypeNum === WIRE_TYPE_VARINT) {
+        const valRes = readVarint(buf, offset);
+        offset = valRes.nextOffset;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_VARINT,
+          varint: valRes.value,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else if (wireTypeNum === WIRE_TYPE_FIXED64) {
+        if (offset + 8 > buf.length) {
+          throw new Error("Truncated protobuf fixed64 field");
+        }
+        const bytes = buf.subarray(offset, offset + 8);
+        offset += 8;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_FIXED64,
+          bytes,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else if (wireTypeNum === WIRE_TYPE_BYTES) {
+        const lenRes = readVarint(buf, offset);
+        offset = lenRes.nextOffset;
+        const len = Number(lenRes.value);
+        if (!Number.isSafeInteger(len) || len < 0 || offset + len > buf.length) {
+          throw new Error(`Truncated protobuf length-delimited field (len=${len})`);
+        }
+        const bytes = buf.subarray(offset, offset + len);
+        offset += len;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_BYTES,
+          bytes,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else if (wireTypeNum === WIRE_TYPE_FIXED32) {
+        if (offset + 4 > buf.length) {
+          throw new Error("Truncated protobuf fixed32 field");
+        }
+        const bytes = buf.subarray(offset, offset + 4);
+        offset += 4;
+        fields.push({
+          fieldNumber,
+          wireType: WIRE_TYPE_FIXED32,
+          bytes,
+          raw: buf.subarray(startOffset, offset)
+        });
+      } else {
+        throw new Error(`Unsupported protobuf wireType: ${wireTypeNum}`);
+      }
+    }
+    return fields;
+  }
+  function encodeFields(fields) {
+    const chunks = [];
+    let totalLength = 0;
+    for (const field of fields) {
+      if (field.raw) {
+        chunks.push(field.raw);
+        totalLength += field.raw.length;
+        continue;
+      }
+      const tag = BigInt(field.fieldNumber) << 3n | BigInt(field.wireType);
+      const header = [];
+      writeVarint(tag, header);
+      if (field.wireType === WIRE_TYPE_VARINT) {
+        writeVarint(field.varint ?? 0n, header);
+        const chunk = new Uint8Array(header);
+        chunks.push(chunk);
+        totalLength += chunk.length;
+      } else if (field.wireType === WIRE_TYPE_BYTES) {
+        const payload = field.bytes ?? new Uint8Array(0);
+        writeVarint(payload.length, header);
+        const headChunk = new Uint8Array(header);
+        chunks.push(headChunk, payload);
+        totalLength += headChunk.length + payload.length;
+      } else if (field.wireType === WIRE_TYPE_FIXED64) {
+        const payload = field.bytes ?? new Uint8Array(8);
+        if (payload.length !== 8) {
+          throw new Error(`fixed64 field ${field.fieldNumber} must be 8 bytes`);
+        }
+        const headChunk = new Uint8Array(header);
+        chunks.push(headChunk, payload);
+        totalLength += headChunk.length + 8;
+      } else if (field.wireType === WIRE_TYPE_FIXED32) {
+        const payload = field.bytes ?? new Uint8Array(4);
+        if (payload.length !== 4) {
+          throw new Error(`fixed32 field ${field.fieldNumber} must be 4 bytes`);
+        }
+        const headChunk = new Uint8Array(header);
+        chunks.push(headChunk, payload);
+        totalLength += headChunk.length + 4;
+      }
+    }
+    const out = new Uint8Array(totalLength);
+    let pos = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, pos);
+      pos += chunk.length;
+    }
+    return out;
+  }
+  function makeVarintField(fieldNumber, value) {
+    return {
+      fieldNumber,
+      wireType: WIRE_TYPE_VARINT,
+      varint: BigInt.asUintN(64, typeof value === "bigint" ? value : BigInt(value))
+    };
+  }
+  function makeBytesField(fieldNumber, bytes) {
+    return {
+      fieldNumber,
+      wireType: WIRE_TYPE_BYTES,
+      bytes
+    };
+  }
+  function makeMessageField(fieldNumber, nestedFields) {
+    return makeBytesField(fieldNumber, encodeFields(nestedFields));
+  }
+  function makeStringField(fieldNumber, value) {
+    return makeBytesField(fieldNumber, encodeUtf8(value));
+  }
+  function hasField(fields, fieldNumber) {
+    return fields.some((f) => f.fieldNumber === fieldNumber);
+  }
+  function hasNonEmptyMessageField(fields, fieldNumber) {
+    return fields.some(
+      (f) => f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES && Boolean(f.bytes && f.bytes.length > 0)
+    );
+  }
+  function getLastVarint(fields, fieldNumber) {
+    for (let i = fields.length - 1; i >= 0; i -= 1) {
+      const f = fields[i];
+      if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_VARINT) {
+        return f.varint;
+      }
+    }
+    return void 0;
+  }
+  function getLastBytes(fields, fieldNumber) {
+    for (let i = fields.length - 1; i >= 0; i -= 1) {
+      const f = fields[i];
+      if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES) {
+        return f.bytes;
+      }
+    }
+    return void 0;
+  }
+  function getLastString(fields, fieldNumber) {
+    const bytes = getLastBytes(fields, fieldNumber);
+    return bytes ? decodeUtf8(bytes) : void 0;
+  }
+  function getMergedMessageFields(fields, fieldNumber) {
+    const merged = [];
+    let instanceCount = 0;
+    for (const field of fields) {
+      if (field.fieldNumber === fieldNumber && field.wireType === WIRE_TYPE_BYTES && field.bytes) {
+        instanceCount += 1;
+        if (field.bytes.length > 0) {
+          merged.push(...decodeFields(field.bytes));
+        }
+      }
+    }
+    return { found: instanceCount > 0, fields: merged, instanceCount };
+  }
+  function removeFields(fields, fieldNumbers) {
+    const set = fieldNumbers instanceof Set ? fieldNumbers : new Set(fieldNumbers);
+    const next = [];
+    let removed = 0;
+    for (const field of fields) {
+      if (set.has(field.fieldNumber)) {
+        removed += 1;
+      } else {
+        next.push(field);
+      }
+    }
+    return { fields: next, removed };
+  }
+  function filterFields(fields, fieldNumber, keepPredicate) {
+    const next = [];
+    let removed = 0;
+    for (const field of fields) {
+      if (field.fieldNumber === fieldNumber) {
+        if (keepPredicate(field)) {
+          next.push(field);
+        } else {
+          removed += 1;
+        }
+      } else {
+        next.push(field);
+      }
+    }
+    return { fields: next, removed };
+  }
+  function mapNestedMessageFields(fields, fieldNumber, transformer) {
+    let changed = false;
+    const next = [];
+    for (const field of fields) {
+      if (field.fieldNumber === fieldNumber && field.wireType === WIRE_TYPE_BYTES && field.bytes) {
+        try {
+          const decoded = decodeFields(field.bytes);
+          const res = transformer(decoded);
+          if (res === null) {
+            changed = true;
+            continue;
+          }
+          if (res.changed) {
+            changed = true;
+            next.push(makeMessageField(fieldNumber, res.fields));
+          } else {
+            next.push(field);
+          }
+        } catch {
+          next.push(field);
+        }
+      } else {
+        next.push(field);
+      }
+    }
+    return { fields: next, changed };
+  }
+  function setOrReplaceField(fields, fieldNumber, replacement) {
+    let replaced = false;
+    const next = [];
+    for (const field of fields) {
+      if (field.fieldNumber === fieldNumber) {
+        if (!replaced) {
+          next.push(replacement);
+          replaced = true;
+        }
+      } else {
+        next.push(field);
+      }
+    }
+    if (!replaced) {
+      next.push(replacement);
+    }
+    return next;
+  }
+
+  // src/cdn/optimizer.ts
+  var IPV4_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+  var UPOS_DOMESTIC_MIRROR_REGEX = /^upos-[a-z0-9-]+-mirror[a-z0-9-]*\.bilivideo\.com$/i;
+  var UPOS_OVERSEAS_MIRROR_REGEX = /^(?:upos-[a-z0-9-]+-mirror[a-z0-9-]*ov\.bilivideo\.com|upos-[a-z0-9-]+-mirror[a-z0-9-]*\.akamaized\.net)$/i;
+  var UPOS_BILIVIDEO_HOST_REGEX = /^upos-[a-z0-9-]+\.bilivideo\.com$/i;
+  var UPOS_AKAMAI_HOST_REGEX = /^upos-[a-z0-9-]+\.akamaized\.net$/i;
+  var BCACHE_HOST_REGEX = /^cn-[a-z0-9-]+\.bilivideo\.(?:com|cn)$/i;
+  var PCDN_HOST_REGEX = /(?:\.szbdyd\.com$|\.mcdn\.bilivideo\.(?:cn|com)$|\.xycdn\.com$|pcdn|mcdn)/i;
+  var INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache)(?:&|$)/i;
+  var BCACHE_OS_PARAM_REGEX = /(?:^|[?&])os=bcache(?:&|$)/i;
+  var PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn)(?:&|$)/i;
+  var TIER_WEIGHT = {
+    mirror_domestic: 0,
+    mirror_overseas: 1,
+    upos_other: 2,
+    bcache: 3,
+    other: 4,
+    pcdn: 5
+  };
+  function parseStreamUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    const match = /^(https?):\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?/i.exec(trimmed);
+    if (!match) return null;
+    const scheme = match[1].toLowerCase();
+    let authority = match[2];
+    if (authority.includes("@")) return null;
+    let host = authority;
+    let port = "";
+    if (authority.startsWith("[")) {
+      const closeIdx = authority.indexOf("]");
+      if (closeIdx === -1) return null;
+      host = authority.slice(0, closeIdx + 1).toLowerCase();
+      port = authority.slice(closeIdx + 1);
+    } else {
+      const colonIdx = authority.indexOf(":");
+      if (colonIdx !== -1) {
+        host = authority.slice(0, colonIdx).toLowerCase();
+        port = authority.slice(colonIdx);
+      } else {
+        host = authority.toLowerCase();
+      }
+    }
+    host = host.replace(/\.+$/, "");
+    if (!host) return null;
+    return {
+      scheme,
+      host,
+      port,
+      pathname: match[3] ?? "/",
+      search: match[4] ?? ""
+    };
+  }
+  function classifyCdnHost(host, search = "") {
+    const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+    if (!normalized) return "other";
+    if (IPV4_REGEX.test(normalized) || normalized.startsWith("[")) {
+      return "pcdn";
+    }
+    if (PCDN_HOST_REGEX.test(normalized) || PCDN_OS_PARAM_REGEX.test(search)) {
+      return "pcdn";
+    }
+    if (UPOS_OVERSEAS_MIRROR_REGEX.test(normalized)) {
+      return "mirror_overseas";
+    }
+    if (UPOS_DOMESTIC_MIRROR_REGEX.test(normalized)) {
+      return "mirror_domestic";
+    }
+    if (UPOS_BILIVIDEO_HOST_REGEX.test(normalized) || UPOS_AKAMAI_HOST_REGEX.test(normalized)) {
+      return "upos_other";
+    }
+    if (BCACHE_HOST_REGEX.test(normalized) || BCACHE_OS_PARAM_REGEX.test(search)) {
+      return "bcache";
+    }
+    return "other";
+  }
+  function classifyStreamUrl(rawUrl) {
+    const parsed = parseStreamUrl(rawUrl);
+    if (!parsed) return "other";
+    return classifyCdnHost(parsed.host, parsed.search);
+  }
+  function isHostSwappableUposUrl(rawUrl) {
+    const parsed = parseStreamUrl(rawUrl);
+    if (!parsed) return false;
+    if (parsed.port !== "") return false;
+    if (!UPOS_BILIVIDEO_HOST_REGEX.test(parsed.host)) return false;
+    if (PCDN_HOST_REGEX.test(parsed.host)) return false;
+    if (!parsed.pathname.startsWith("/upgcxcode/")) return false;
+    if (INCOMPATIBLE_OS_PARAM_REGEX.test(parsed.search)) return false;
+    return true;
+  }
+  function isValidTargetUposHost(host) {
+    const cleaned = host.trim().toLowerCase().replace(/\.+$/, "");
+    if (!cleaned || PCDN_HOST_REGEX.test(cleaned)) return false;
+    return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned) || UPOS_OVERSEAS_MIRROR_REGEX.test(cleaned);
+  }
+  function swapUposHost(rawUrl, targetHost) {
+    if (!isHostSwappableUposUrl(rawUrl)) return null;
+    const cleanedHost = targetHost.trim().toLowerCase().replace(/\.+$/, "");
+    if (!isValidTargetUposHost(cleanedHost)) return null;
+    const parsed = parseStreamUrl(rawUrl);
+    if (!parsed) return null;
+    return `https://${cleanedHost}${parsed.pathname}${parsed.search}`;
+  }
+  function optimizeUrlList(baseUrl, backupUrls, options = {}) {
+    const allowHostSwap = options.allowHostSwap !== false;
+    const rawInputs = [];
+    if (typeof baseUrl === "string" && baseUrl.trim().length > 0) {
+      rawInputs.push(baseUrl.trim());
+    }
+    for (const u of backupUrls) {
+      if (typeof u === "string" && u.trim().length > 0) {
+        rawInputs.push(u.trim());
+      }
+    }
+    if (rawInputs.length === 0) {
+      return { baseUrl, backupUrls: [...backupUrls], changed: false };
+    }
+    const dedupedOriginals = [];
+    const seenOrig = /* @__PURE__ */ new Set();
+    for (const u of rawInputs) {
+      if (!seenOrig.has(u)) {
+        seenOrig.add(u);
+        dedupedOriginals.push(u);
+      }
+    }
+    const preferredList = [];
+    const preferredRank = /* @__PURE__ */ new Map();
+    for (const rawHost of options.preferredHosts ?? []) {
+      const cleaned = rawHost.trim().toLowerCase().replace(/\.+$/, "");
+      if (isValidTargetUposHost(cleaned) && !preferredRank.has(cleaned)) {
+        preferredRank.set(cleaned, preferredList.length);
+        preferredList.push(cleaned);
+      }
+    }
+    let swappableTemplate = null;
+    for (const u of dedupedOriginals) {
+      if (isHostSwappableUposUrl(u)) {
+        if (!swappableTemplate || classifyStreamUrl(u) === "mirror_domestic") {
+          swappableTemplate = u;
+          if (classifyStreamUrl(u) === "mirror_domestic") break;
+        }
+      }
+    }
+    const indexedOriginals = dedupedOriginals.map((url, idx) => {
+      const parsed = parseStreamUrl(url);
+      const host = parsed?.host ?? "";
+      const tier = parsed ? classifyCdnHost(parsed.host, parsed.search) : "other";
+      const prefIdx = preferredRank.has(host) ? preferredRank.get(host) : Number.MAX_SAFE_INTEGER;
+      return { url, idx, host, tier, prefIdx };
+    });
+    indexedOriginals.sort((a, b) => {
+      if (a.prefIdx !== b.prefIdx) return a.prefIdx - b.prefIdx;
+      const tw = TIER_WEIGHT[a.tier] - TIER_WEIGHT[b.tier];
+      if (tw !== 0) return tw;
+      return a.idx - b.idx;
+    });
+    const finalUrls = [];
+    const finalSeen = /* @__PURE__ */ new Set();
+    const addUrl = (u) => {
+      if (!finalSeen.has(u)) {
+        finalSeen.add(u);
+        finalUrls.push(u);
+      }
+    };
+    if (allowHostSwap && swappableTemplate && preferredList.length > 0) {
+      const bestHost = preferredList[0];
+      const existingBest = indexedOriginals.find(
+        (item) => item.host === bestHost && isHostSwappableUposUrl(item.url)
+      );
+      if (existingBest) {
+        addUrl(existingBest.url);
+      } else {
+        const swapped = swapUposHost(swappableTemplate, bestHost);
+        if (swapped) {
+          addUrl(swapped);
+        }
+      }
+      if (preferredList.length > 1) {
+        const secondHost = preferredList[1];
+        const existingSecond = indexedOriginals.find(
+          (item) => item.host === secondHost && isHostSwappableUposUrl(item.url)
+        );
+        if (existingSecond) {
+          addUrl(existingSecond.url);
+        } else {
+          const swappedSecond = swapUposHost(swappableTemplate, secondHost);
+          if (swappedSecond) {
+            addUrl(swappedSecond);
+          }
+        }
+      }
+    }
+    for (const item of indexedOriginals) {
+      addUrl(item.url);
+    }
+    const nextBaseUrl = finalUrls[0];
+    const nextBackupUrls = finalUrls.slice(1);
+    const origChanged = nextBaseUrl !== baseUrl || nextBackupUrls.length !== backupUrls.length || nextBackupUrls.some((u, i) => u !== backupUrls[i]);
+    return {
+      baseUrl: nextBaseUrl,
+      backupUrls: nextBackupUrls,
+      changed: origChanged
+    };
+  }
+  function optimizeProtoUrlPair(fields, baseFieldNum, backupFieldNum, options) {
+    const baseUrl = getLastString(fields, baseFieldNum) ?? "";
+    const backupUrls = [];
+    for (const f of fields) {
+      if (f.fieldNumber === backupFieldNum && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+        const s = getLastString([f], backupFieldNum);
+        if (s) backupUrls.push(s);
+      }
+    }
+    if (!baseUrl && backupUrls.length === 0) {
+      return { fields, changed: false };
+    }
+    const res = optimizeUrlList(baseUrl, backupUrls, options);
+    if (!res.changed) {
+      return { fields, changed: false };
+    }
+    const next = [];
+    let insertedBase = false;
+    let insertedBackups = false;
+    for (const f of fields) {
+      if (f.fieldNumber === baseFieldNum) {
+        if (!insertedBase) {
+          next.push(makeStringField(baseFieldNum, res.baseUrl));
+          insertedBase = true;
+        }
+      } else if (f.fieldNumber === backupFieldNum) {
+        if (!insertedBackups) {
+          for (const bu of res.backupUrls) {
+            next.push(makeStringField(backupFieldNum, bu));
+          }
+          insertedBackups = true;
+        }
+      } else {
+        next.push(f);
+      }
+    }
+    if (!insertedBase && res.baseUrl) {
+      next.push(makeStringField(baseFieldNum, res.baseUrl));
+    }
+    if (!insertedBackups && res.backupUrls.length > 0) {
+      for (const bu of res.backupUrls) {
+        next.push(makeStringField(backupFieldNum, bu));
+      }
+    }
+    return { fields: next, changed: true };
+  }
+  function optimizeDashVideoFields(fields, options) {
+    return optimizeProtoUrlPair(fields, 1, 2, options);
+  }
+  function optimizeDashItemFields(fields, options) {
+    return optimizeProtoUrlPair(fields, 2, 3, options);
+  }
+  function optimizeResponseUrlFields(fields, options) {
+    return optimizeProtoUrlPair(fields, 4, 5, options);
+  }
+  function optimizeVodOrVideoInfoFields(vodFields, options) {
+    let fields = vodFields;
+    let changed = false;
+    const streamRes = mapNestedMessageFields(fields, 5, (streamFields) => {
+      let cur = streamFields;
+      let sc = false;
+      const dv = mapNestedMessageFields(cur, 2, (f) => optimizeDashVideoFields(f, options));
+      if (dv.changed) {
+        cur = dv.fields;
+        sc = true;
+      }
+      const sv = mapNestedMessageFields(
+        cur,
+        3,
+        (segVidFields) => mapNestedMessageFields(segVidFields, 1, (f) => optimizeResponseUrlFields(f, options))
+      );
+      if (sv.changed) {
+        cur = sv.fields;
+        sc = true;
+      }
+      const mdv = mapNestedMessageFields(
+        cur,
+        4,
+        (multiFields) => mapNestedMessageFields(multiFields, 1, (f) => optimizeDashVideoFields(f, options))
+      );
+      if (mdv.changed) {
+        cur = mdv.fields;
+        sc = true;
+      }
+      return { fields: cur, changed: sc };
+    });
+    if (streamRes.changed) {
+      fields = streamRes.fields;
+      changed = true;
+    }
+    const audioRes = mapNestedMessageFields(fields, 6, (f) => optimizeDashItemFields(f, options));
+    if (audioRes.changed) {
+      fields = audioRes.fields;
+      changed = true;
+    }
+    const dolbyRes = mapNestedMessageFields(
+      fields,
+      7,
+      (dolbyFields) => mapNestedMessageFields(dolbyFields, 2, (f) => optimizeDashItemFields(f, options))
+    );
+    if (dolbyRes.changed) {
+      fields = dolbyRes.fields;
+      changed = true;
+    }
+    const flacRes = mapNestedMessageFields(
+      fields,
+      9,
+      (flacFields) => mapNestedMessageFields(flacFields, 2, (f) => optimizeDashItemFields(f, options))
+    );
+    if (flacRes.changed) {
+      fields = flacRes.fields;
+      changed = true;
+    }
+    return { fields, changed };
+  }
+  function optimizePlayViewGrpcPayload(payload, options = {}) {
+    if (payload.length === 0) return { payload, changed: false };
+    try {
+      const rootFields = decodeFields(payload);
+      const res = mapNestedMessageFields(
+        rootFields,
+        1,
+        (vodFields) => optimizeVodOrVideoInfoFields(vodFields, options)
+      );
+      if (!res.changed) {
+        return { payload, changed: false };
+      }
+      return { payload: encodeFields(res.fields), changed: true };
+    } catch {
+      return { payload, changed: false };
+    }
+  }
+  function findSwappableUrlInProtoFields(fields, baseFieldNum, backupFieldNum) {
+    const base = getLastString(fields, baseFieldNum);
+    if (base && isHostSwappableUposUrl(base)) return base;
+    for (const f of fields) {
+      if (f.fieldNumber === backupFieldNum && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+        const s = getLastString([f], backupFieldNum);
+        if (s && isHostSwappableUposUrl(s)) return s;
+      }
+    }
+    return null;
+  }
+  function findSampleUposUrlFromGrpc(payload) {
+    if (payload.length === 0) return null;
+    try {
+      const root = decodeFields(payload);
+      for (const f1 of root) {
+        if (f1.fieldNumber !== 1 || f1.wireType !== WIRE_TYPE_BYTES || !f1.bytes) continue;
+        const vod = decodeFields(f1.bytes);
+        for (const f of vod) {
+          if (f.fieldNumber === 6 && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+            const found = findSwappableUrlInProtoFields(decodeFields(f.bytes), 2, 3);
+            if (found) return found;
+          }
+        }
+        for (const f of vod) {
+          if (f.fieldNumber === 5 && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+            const stream = decodeFields(f.bytes);
+            for (const sf of stream) {
+              if (sf.fieldNumber === 2 && sf.wireType === WIRE_TYPE_BYTES && sf.bytes) {
+                const found = findSwappableUrlInProtoFields(decodeFields(sf.bytes), 1, 2);
+                if (found) return found;
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   // src/sponsorblock/categories.ts
   var DEFAULT_BSB_CATEGORIES = [
     "sponsor",
@@ -104,6 +831,9 @@
     bsbDanmakuHint: true,
     bsbReturnJump: false,
     bsbNotify: true,
+    enableCdnOptimize: true,
+    cdnPreference: "auto",
+    cdnCacheTtlMinutes: 30,
     logLevel: "warn"
   };
   var KNOWN_KEYS = /* @__PURE__ */ new Set([
@@ -118,6 +848,9 @@
     "bsbDanmakuHint",
     "bsbReturnJump",
     "bsbNotify",
+    "enableCdnOptimize",
+    "cdnPreference",
+    "cdnCacheTtl",
     "logLevel"
   ]);
   var LOG_PRIORITY = {
@@ -164,6 +897,30 @@
     const s = parseString(value, fallback).toLowerCase();
     if (s === "off" || s === "error" || s === "warn" || s === "info" || s === "debug") {
       return s;
+    }
+    return fallback;
+  }
+  function parseCdnPreference(value, fallback) {
+    const s = parseString(value, fallback).toLowerCase();
+    if (s === "auto" || s === "ali" || s === "cos" || s === "hw" || s === "bos" || s === "aliov" || s === "cosov") {
+      return s;
+    }
+    return fallback;
+  }
+  function parseCdnCacheTtlMinutes(value, fallback) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      const rounded = Math.floor(value);
+      if (rounded >= 1 && rounded <= 1440) return rounded;
+      return fallback;
+    }
+    if (typeof value === "string") {
+      const cleaned = stripQuotes(value);
+      if (!cleaned || isTemplatePlaceholder(cleaned)) return fallback;
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed)) {
+        const rounded = Math.floor(parsed);
+        if (rounded >= 1 && rounded <= 1440) return rounded;
+      }
     }
     return fallback;
   }
@@ -277,6 +1034,9 @@
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
       bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
       bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
+      enableCdnOptimize: parseBool(map.enableCdnOptimize, DEFAULT_CONFIG.enableCdnOptimize),
+      cdnPreference: parseCdnPreference(map.cdnPreference, DEFAULT_CONFIG.cdnPreference),
+      cdnCacheTtlMinutes: parseCdnCacheTtlMinutes(map.cdnCacheTtl, DEFAULT_CONFIG.cdnCacheTtlMinutes),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };
   }
@@ -316,10 +1076,38 @@
         headers,
         timeout: getHttpTimeoutValue(timeoutMs)
       };
+      const timers = globalThis;
+      let settled = false;
+      let timer;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0 && typeof timers.clearTimeout === "function") {
+          try {
+            timers.clearTimeout(timer);
+          } catch {
+          }
+        }
+        resolve(result);
+      };
+      if (typeof timers.setTimeout === "function" && timeoutMs > 0) {
+        try {
+          timer = timers.setTimeout(() => {
+            finish({
+              status: 0,
+              headers: {},
+              body: "",
+              error: `HTTP request timed out after ${timeoutMs}ms`
+            });
+          }, timeoutMs + 50);
+        } catch {
+          timer = void 0;
+        }
+      }
       try {
         $httpClient.get(opts, (error, response, data) => {
           if (error) {
-            resolve({
+            finish({
               status: response?.status ?? response?.statusCode ?? 0,
               headers: response?.headers ?? {},
               body: typeof data === "string" ? data : "",
@@ -327,14 +1115,14 @@
             });
             return;
           }
-          resolve({
+          finish({
             status: response?.status ?? response?.statusCode ?? 0,
             headers: response?.headers ?? {},
             body: typeof data === "string" ? data : ""
           });
         });
       } catch (err2) {
-        resolve({
+        finish({
           status: 0,
           headers: {},
           body: "",
@@ -389,6 +1177,194 @@
     if (typeof $done === "function") {
       $done(result ?? {});
     }
+  }
+
+  // src/cdn/probe.ts
+  var CDN_CACHE_STORE_KEY = "bili:cdn:best:v1";
+  var CDN_PROBE_TIMEOUT_MS = 1200;
+  var CDN_FAIL_COOLDOWN_MS = 2 * 60 * 1e3;
+  var MAX_RANKED_HOSTS = 4;
+  var DEFAULT_AUTO_CDN_CANDIDATES = [
+    "upos-sz-mirrorali.bilivideo.com",
+    "upos-sz-mirroralib.bilivideo.com",
+    "upos-sz-mirrorcos.bilivideo.com",
+    "upos-sz-mirrorcosb.bilivideo.com",
+    "upos-sz-mirrorhw.bilivideo.com",
+    "upos-sz-mirrorhwb.bilivideo.com",
+    "upos-sz-mirror08c.bilivideo.com",
+    "upos-sz-mirrorbos.bilivideo.com"
+  ];
+  var CDN_PREFERENCE_HOSTS = {
+    ali: ["upos-sz-mirrorali.bilivideo.com", "upos-sz-mirroralib.bilivideo.com"],
+    cos: ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorcosb.bilivideo.com"],
+    hw: [
+      "upos-sz-mirrorhw.bilivideo.com",
+      "upos-sz-mirrorhwb.bilivideo.com",
+      "upos-sz-mirror08c.bilivideo.com"
+    ],
+    bos: ["upos-sz-mirrorbos.bilivideo.com", "upos-sz-mirrorbd.bilivideo.com"],
+    aliov: ["upos-sz-mirroraliov.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"],
+    cosov: ["upos-sz-mirrorcosov.bilivideo.com", "upos-sz-mirrorcos.bilivideo.com"]
+  };
+  function readCdnCache(ttlMs, now = Date.now()) {
+    const raw = storeRead(CDN_CACHE_STORE_KEY);
+    if (!raw) {
+      return { hit: false, inCooldown: false, record: null };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        storeDelete(CDN_CACHE_STORE_KEY);
+        return { hit: false, inCooldown: false, record: null };
+      }
+      const rec = parsed;
+      if (typeof rec.cooldownUntil === "number" && Number.isFinite(rec.cooldownUntil) && rec.cooldownUntil > now && rec.cooldownUntil - now <= CDN_FAIL_COOLDOWN_MS + 5e3) {
+        return {
+          hit: false,
+          inCooldown: true,
+          record: {
+            bestHost: "",
+            rankedHosts: [],
+            latencies: {},
+            ts: typeof rec.ts === "number" ? rec.ts : now,
+            cooldownUntil: rec.cooldownUntil
+          }
+        };
+      }
+      if (typeof rec.bestHost === "string" && isValidTargetUposHost(rec.bestHost) && Array.isArray(rec.rankedHosts) && typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts <= now + 5e3 && now - rec.ts < ttlMs) {
+        const rankedHosts = rec.rankedHosts.filter(
+          (h) => typeof h === "string" && isValidTargetUposHost(h)
+        );
+        if (rankedHosts.length > 0) {
+          const latencies = {};
+          if (rec.latencies && typeof rec.latencies === "object" && !Array.isArray(rec.latencies)) {
+            for (const [k, v] of Object.entries(rec.latencies)) {
+              if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+                latencies[k] = v;
+              }
+            }
+          }
+          return {
+            hit: true,
+            inCooldown: false,
+            record: {
+              bestHost: rankedHosts[0],
+              rankedHosts,
+              latencies,
+              ts: rec.ts
+            }
+          };
+        }
+      }
+    } catch {
+      storeDelete(CDN_CACHE_STORE_KEY);
+    }
+    return { hit: false, inCooldown: false, record: null };
+  }
+  function writeCdnCache(record) {
+    return storeWrite(CDN_CACHE_STORE_KEY, JSON.stringify(record));
+  }
+  function writeCdnFailureCooldown(now) {
+    writeCdnCache({
+      bestHost: "",
+      rankedHosts: [],
+      latencies: {},
+      ts: now,
+      cooldownUntil: now + CDN_FAIL_COOLDOWN_MS
+    });
+  }
+  function isReachableRootProbeStatus(status) {
+    return status >= 200 && status < 500 || status === 959;
+  }
+  function isPlayableRangeProbeStatus(status) {
+    return status === 200 || status === 206;
+  }
+  async function probeSingleHost(host, sampleUposUrl, timeoutMs) {
+    const swappedUrl = sampleUposUrl ? swapUposHost(sampleUposUrl, host) : null;
+    const probeUrl = swappedUrl ?? `https://${host}/`;
+    const headers = swappedUrl ? {
+      Referer: "https://www.bilibili.com",
+      Range: "bytes=0-0"
+    } : {
+      Referer: "https://www.bilibili.com"
+    };
+    const startedAt = Date.now();
+    const res = await httpGet(probeUrl, headers, timeoutMs);
+    if (res.error) {
+      return null;
+    }
+    const ok = swappedUrl ? isPlayableRangeProbeStatus(res.status) : isReachableRootProbeStatus(res.status);
+    if (!ok) {
+      return null;
+    }
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    return { host, latencyMs };
+  }
+  async function resolvePreferredCdnHosts(config, logger, options = {}) {
+    if (!config.enableCdnOptimize) {
+      return [];
+    }
+    if (config.cdnPreference !== "auto") {
+      const manual = CDN_PREFERENCE_HOSTS[config.cdnPreference];
+      return manual ? [...manual] : [];
+    }
+    const now = options.now ?? Date.now();
+    const ttlMs = Math.max(6e4, config.cdnCacheTtlMinutes * 60 * 1e3);
+    const cached = readCdnCache(ttlMs, now);
+    if (cached.hit && cached.record) {
+      logger.debug(
+        `CDN cache hit: best=${cached.record.bestHost} (${cached.record.latencies[cached.record.bestHost] ?? "?"}ms)`
+      );
+      return [...cached.record.rankedHosts];
+    }
+    if (cached.inCooldown) {
+      logger.debug("CDN auto-probe in failure cooldown; using static tier ordering");
+      return [];
+    }
+    const sampleUrl = options.sampleUposUrl && isHostSwappableUposUrl(options.sampleUposUrl) ? options.sampleUposUrl : null;
+    const rawCandidates = options.candidates ?? DEFAULT_AUTO_CDN_CANDIDATES;
+    const candidates = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const h of rawCandidates) {
+      const cleaned = h.trim().toLowerCase().replace(/\.+$/, "");
+      if (isValidTargetUposHost(cleaned) && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        candidates.push(cleaned);
+      }
+    }
+    if (candidates.length === 0) {
+      return [];
+    }
+    const timeoutMs = options.timeoutMs ?? CDN_PROBE_TIMEOUT_MS;
+    const probeResults = await Promise.all(
+      candidates.map((host) => probeSingleHost(host, sampleUrl, timeoutMs))
+    );
+    const reachable = probeResults.filter(
+      (item) => item !== null
+    );
+    if (reachable.length === 0) {
+      logger.warn("CDN auto-probe found no reachable mirror nodes; entering 2m cooldown");
+      writeCdnFailureCooldown(now);
+      return [];
+    }
+    reachable.sort((a, b) => a.latencyMs - b.latencyMs);
+    const top = reachable.slice(0, MAX_RANKED_HOSTS);
+    const rankedHosts = top.map((r) => r.host);
+    const latencies = {};
+    for (const r of top) {
+      latencies[r.host] = r.latencyMs;
+    }
+    const record = {
+      bestHost: rankedHosts[0],
+      rankedHosts,
+      latencies,
+      ts: now
+    };
+    writeCdnCache(record);
+    logger.info(
+      `CDN auto-selected ${record.bestHost} (${latencies[record.bestHost]}ms; ${reachable.length}/${candidates.length} reachable)`
+    );
+    return rankedHosts;
   }
 
   // node_modules/fflate/esm/browser.js
@@ -1161,7 +2137,8 @@
   var MAX_GRPC_FRAME_BYTES = 4 * 1024 * 1024;
   var MAX_GRPC_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
   var GZIP_MIN_BYTES = 18;
-  var GZIP_STREAM_CHUNK_BYTES = 256;
+  var GZIP_STREAM_CHUNK_BYTES = 4096;
+  var FAST_GZIP_THRESHOLD_BYTES = 16 * 1024;
   var CRC32_TABLE = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
     let c = i;
@@ -1227,7 +2204,7 @@
     }
     return pos;
   }
-  function boundedGunzip(rawPayload, maxDecompressedBytes) {
+  function boundedGunzip(rawPayload, maxDecompressedBytes = MAX_GRPC_DECOMPRESSED_BYTES) {
     if (rawPayload.length < GZIP_MIN_BYTES) {
       return null;
     }
@@ -1350,7 +2327,7 @@
     };
   }
   function wrapGrpcFrame(payload, compressedFlag = 0, trailing = new Uint8Array(0)) {
-    const encodedPayload = compressedFlag === 1 ? gzipSync(payload) : payload;
+    const encodedPayload = compressedFlag === 1 ? payload.length > FAST_GZIP_THRESHOLD_BYTES ? gzipSync(payload, { level: 1 }) : gzipSync(payload) : payload;
     const frameLen = encodedPayload.length;
     const out = new Uint8Array(5 + frameLen + trailing.length);
     out[0] = compressedFlag;
@@ -1366,354 +2343,6 @@
   }
   function buildEmptyGrpcFrame(compressedFlag = 0, trailing = new Uint8Array(0)) {
     return wrapGrpcFrame(new Uint8Array(0), compressedFlag, trailing);
-  }
-
-  // src/proto/wire.ts
-  var WIRE_TYPE_VARINT = 0;
-  var WIRE_TYPE_FIXED64 = 1;
-  var WIRE_TYPE_BYTES = 2;
-  var WIRE_TYPE_FIXED32 = 5;
-  var globalCodecs = globalThis;
-  var cachedEncoder = typeof globalCodecs.TextEncoder === "function" ? new globalCodecs.TextEncoder() : null;
-  var cachedDecoder = typeof globalCodecs.TextDecoder === "function" ? new globalCodecs.TextDecoder() : null;
-  function encodeUtf8(text) {
-    if (cachedEncoder) {
-      return cachedEncoder.encode(text);
-    }
-    const out = [];
-    for (let i = 0; i < text.length; i += 1) {
-      let cp = text.charCodeAt(i);
-      if (cp >= 55296 && cp <= 56319 && i + 1 < text.length) {
-        const next = text.charCodeAt(i + 1);
-        if (next >= 56320 && next <= 57343) {
-          cp = (cp - 55296 << 10) + (next - 56320) + 65536;
-          i += 1;
-        }
-      }
-      if (cp <= 127) {
-        out.push(cp);
-      } else if (cp <= 2047) {
-        out.push(192 | cp >> 6, 128 | cp & 63);
-      } else if (cp <= 65535) {
-        out.push(224 | cp >> 12, 128 | cp >> 6 & 63, 128 | cp & 63);
-      } else {
-        out.push(
-          240 | cp >> 18,
-          128 | cp >> 12 & 63,
-          128 | cp >> 6 & 63,
-          128 | cp & 63
-        );
-      }
-    }
-    return new Uint8Array(out);
-  }
-  function decodeUtf8(bytes) {
-    if (cachedDecoder) {
-      return cachedDecoder.decode(bytes);
-    }
-    let result = "";
-    let i = 0;
-    while (i < bytes.length) {
-      const b0 = bytes[i++];
-      if (b0 < 128) {
-        result += String.fromCharCode(b0);
-      } else if ((b0 & 224) === 192 && i < bytes.length) {
-        const b1 = bytes[i++];
-        result += String.fromCharCode((b0 & 31) << 6 | b1 & 63);
-      } else if ((b0 & 240) === 224 && i + 1 < bytes.length) {
-        const b1 = bytes[i++];
-        const b2 = bytes[i++];
-        result += String.fromCharCode((b0 & 15) << 12 | (b1 & 63) << 6 | b2 & 63);
-      } else if ((b0 & 248) === 240 && i + 2 < bytes.length) {
-        const b1 = bytes[i++];
-        const b2 = bytes[i++];
-        const b3 = bytes[i++];
-        const cp = ((b0 & 7) << 18 | (b1 & 63) << 12 | (b2 & 63) << 6 | b3 & 63) - 65536;
-        result += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023));
-      } else {
-        result += "�";
-      }
-    }
-    return result;
-  }
-  function readVarint(buf, offset) {
-    let result = 0n;
-    let shift = 0n;
-    let pos = offset;
-    while (pos < buf.length) {
-      const byte = buf[pos];
-      pos += 1;
-      result |= BigInt(byte & 127) << shift;
-      if ((byte & 128) === 0) {
-        return { value: BigInt.asUintN(64, result), nextOffset: pos };
-      }
-      shift += 7n;
-      if (shift >= 70n) {
-        throw new Error("Protobuf varint exceeds 10 bytes");
-      }
-    }
-    throw new Error("Truncated protobuf varint");
-  }
-  function writeVarint(value, out) {
-    let v = BigInt.asUintN(64, typeof value === "bigint" ? value : BigInt(value));
-    while (v >= 0x80n) {
-      out.push(Number(v & 0x7fn | 0x80n));
-      v >>= 7n;
-    }
-    out.push(Number(v));
-  }
-  function decodeFields(buf) {
-    const fields = [];
-    let offset = 0;
-    while (offset < buf.length) {
-      const startOffset = offset;
-      const tagRes = readVarint(buf, offset);
-      offset = tagRes.nextOffset;
-      const tag = tagRes.value;
-      const wireTypeNum = Number(tag & 0x7n);
-      const fieldNumber = Number(tag >> 3n);
-      if (fieldNumber <= 0) {
-        throw new Error(`Invalid protobuf field number: ${fieldNumber}`);
-      }
-      if (wireTypeNum === WIRE_TYPE_VARINT) {
-        const valRes = readVarint(buf, offset);
-        offset = valRes.nextOffset;
-        fields.push({
-          fieldNumber,
-          wireType: WIRE_TYPE_VARINT,
-          varint: valRes.value,
-          raw: buf.subarray(startOffset, offset)
-        });
-      } else if (wireTypeNum === WIRE_TYPE_FIXED64) {
-        if (offset + 8 > buf.length) {
-          throw new Error("Truncated protobuf fixed64 field");
-        }
-        const bytes = buf.subarray(offset, offset + 8);
-        offset += 8;
-        fields.push({
-          fieldNumber,
-          wireType: WIRE_TYPE_FIXED64,
-          bytes,
-          raw: buf.subarray(startOffset, offset)
-        });
-      } else if (wireTypeNum === WIRE_TYPE_BYTES) {
-        const lenRes = readVarint(buf, offset);
-        offset = lenRes.nextOffset;
-        const len = Number(lenRes.value);
-        if (!Number.isSafeInteger(len) || len < 0 || offset + len > buf.length) {
-          throw new Error(`Truncated protobuf length-delimited field (len=${len})`);
-        }
-        const bytes = buf.subarray(offset, offset + len);
-        offset += len;
-        fields.push({
-          fieldNumber,
-          wireType: WIRE_TYPE_BYTES,
-          bytes,
-          raw: buf.subarray(startOffset, offset)
-        });
-      } else if (wireTypeNum === WIRE_TYPE_FIXED32) {
-        if (offset + 4 > buf.length) {
-          throw new Error("Truncated protobuf fixed32 field");
-        }
-        const bytes = buf.subarray(offset, offset + 4);
-        offset += 4;
-        fields.push({
-          fieldNumber,
-          wireType: WIRE_TYPE_FIXED32,
-          bytes,
-          raw: buf.subarray(startOffset, offset)
-        });
-      } else {
-        throw new Error(`Unsupported protobuf wireType: ${wireTypeNum}`);
-      }
-    }
-    return fields;
-  }
-  function encodeFields(fields) {
-    const chunks = [];
-    let totalLength = 0;
-    for (const field of fields) {
-      if (field.raw) {
-        chunks.push(field.raw);
-        totalLength += field.raw.length;
-        continue;
-      }
-      const tag = BigInt(field.fieldNumber) << 3n | BigInt(field.wireType);
-      const header = [];
-      writeVarint(tag, header);
-      if (field.wireType === WIRE_TYPE_VARINT) {
-        writeVarint(field.varint ?? 0n, header);
-        const chunk = new Uint8Array(header);
-        chunks.push(chunk);
-        totalLength += chunk.length;
-      } else if (field.wireType === WIRE_TYPE_BYTES) {
-        const payload = field.bytes ?? new Uint8Array(0);
-        writeVarint(payload.length, header);
-        const headChunk = new Uint8Array(header);
-        chunks.push(headChunk, payload);
-        totalLength += headChunk.length + payload.length;
-      } else if (field.wireType === WIRE_TYPE_FIXED64) {
-        const payload = field.bytes ?? new Uint8Array(8);
-        if (payload.length !== 8) {
-          throw new Error(`fixed64 field ${field.fieldNumber} must be 8 bytes`);
-        }
-        const headChunk = new Uint8Array(header);
-        chunks.push(headChunk, payload);
-        totalLength += headChunk.length + 8;
-      } else if (field.wireType === WIRE_TYPE_FIXED32) {
-        const payload = field.bytes ?? new Uint8Array(4);
-        if (payload.length !== 4) {
-          throw new Error(`fixed32 field ${field.fieldNumber} must be 4 bytes`);
-        }
-        const headChunk = new Uint8Array(header);
-        chunks.push(headChunk, payload);
-        totalLength += headChunk.length + 4;
-      }
-    }
-    const out = new Uint8Array(totalLength);
-    let pos = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, pos);
-      pos += chunk.length;
-    }
-    return out;
-  }
-  function makeVarintField(fieldNumber, value) {
-    return {
-      fieldNumber,
-      wireType: WIRE_TYPE_VARINT,
-      varint: BigInt.asUintN(64, typeof value === "bigint" ? value : BigInt(value))
-    };
-  }
-  function makeBytesField(fieldNumber, bytes) {
-    return {
-      fieldNumber,
-      wireType: WIRE_TYPE_BYTES,
-      bytes
-    };
-  }
-  function makeMessageField(fieldNumber, nestedFields) {
-    return makeBytesField(fieldNumber, encodeFields(nestedFields));
-  }
-  function makeStringField(fieldNumber, value) {
-    return makeBytesField(fieldNumber, encodeUtf8(value));
-  }
-  function hasField(fields, fieldNumber) {
-    return fields.some((f) => f.fieldNumber === fieldNumber);
-  }
-  function hasNonEmptyMessageField(fields, fieldNumber) {
-    return fields.some(
-      (f) => f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES && Boolean(f.bytes && f.bytes.length > 0)
-    );
-  }
-  function getLastVarint(fields, fieldNumber) {
-    for (let i = fields.length - 1; i >= 0; i -= 1) {
-      const f = fields[i];
-      if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_VARINT) {
-        return f.varint;
-      }
-    }
-    return void 0;
-  }
-  function getLastBytes(fields, fieldNumber) {
-    for (let i = fields.length - 1; i >= 0; i -= 1) {
-      const f = fields[i];
-      if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES) {
-        return f.bytes;
-      }
-    }
-    return void 0;
-  }
-  function getLastString(fields, fieldNumber) {
-    const bytes = getLastBytes(fields, fieldNumber);
-    return bytes ? decodeUtf8(bytes) : void 0;
-  }
-  function getMergedMessageFields(fields, fieldNumber) {
-    const merged = [];
-    let instanceCount = 0;
-    for (const field of fields) {
-      if (field.fieldNumber === fieldNumber && field.wireType === WIRE_TYPE_BYTES && field.bytes) {
-        instanceCount += 1;
-        if (field.bytes.length > 0) {
-          merged.push(...decodeFields(field.bytes));
-        }
-      }
-    }
-    return { found: instanceCount > 0, fields: merged, instanceCount };
-  }
-  function removeFields(fields, fieldNumbers) {
-    const set = fieldNumbers instanceof Set ? fieldNumbers : new Set(fieldNumbers);
-    const next = [];
-    let removed = 0;
-    for (const field of fields) {
-      if (set.has(field.fieldNumber)) {
-        removed += 1;
-      } else {
-        next.push(field);
-      }
-    }
-    return { fields: next, removed };
-  }
-  function filterFields(fields, fieldNumber, keepPredicate) {
-    const next = [];
-    let removed = 0;
-    for (const field of fields) {
-      if (field.fieldNumber === fieldNumber) {
-        if (keepPredicate(field)) {
-          next.push(field);
-        } else {
-          removed += 1;
-        }
-      } else {
-        next.push(field);
-      }
-    }
-    return { fields: next, removed };
-  }
-  function mapNestedMessageFields(fields, fieldNumber, transformer) {
-    let changed = false;
-    const next = [];
-    for (const field of fields) {
-      if (field.fieldNumber === fieldNumber && field.wireType === WIRE_TYPE_BYTES && field.bytes) {
-        try {
-          const decoded = decodeFields(field.bytes);
-          const res = transformer(decoded);
-          if (res === null) {
-            changed = true;
-            continue;
-          }
-          if (res.changed) {
-            changed = true;
-            next.push(makeMessageField(fieldNumber, res.fields));
-          } else {
-            next.push(field);
-          }
-        } catch {
-          next.push(field);
-        }
-      } else {
-        next.push(field);
-      }
-    }
-    return { fields: next, changed };
-  }
-  function setOrReplaceField(fields, fieldNumber, replacement) {
-    let replaced = false;
-    const next = [];
-    for (const field of fields) {
-      if (field.fieldNumber === fieldNumber) {
-        if (!replaced) {
-          next.push(replacement);
-          replaced = true;
-        }
-      } else {
-        next.push(field);
-      }
-    }
-    if (!replaced) {
-      next.push(replacement);
-    }
-    return next;
   }
 
   // src/handlers/comment.ts
@@ -2405,7 +3034,9 @@
   var CACHE_STORE_KEY = "bsb:cache:v1";
   var MAX_CACHE_ENTRIES = 30;
   var CACHE_TTL_MS = 10 * 60 * 1e3;
+  var ERROR_COOLDOWN_MS = 30 * 1e3;
   var BSB_TIMEOUT_MS = 3e3;
+  var BSB_DM_RESPONSE_TIMEOUT_MS = 2e3;
   function normalizeBsbServer(raw) {
     if (typeof raw !== "string") {
       return DEFAULT_BSB_SERVER;
@@ -2528,8 +3159,17 @@
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
       const out = {};
       for (const [k, v] of Object.entries(parsed)) {
-        if (v && typeof v === "object" && Array.isArray(v.segments) && typeof v.ts === "number" && now - v.ts < CACHE_TTL_MS) {
-          out[k] = v;
+        if (!v || typeof v !== "object") continue;
+        const entry = v;
+        if (!Array.isArray(entry.segments) || typeof entry.ts !== "number") continue;
+        if (typeof entry.errUntil === "number") {
+          if (Number.isFinite(entry.errUntil) && now < entry.errUntil && entry.errUntil - now <= ERROR_COOLDOWN_MS + 5e3) {
+            out[k] = entry;
+          }
+          continue;
+        }
+        if (now - entry.ts < CACHE_TTL_MS) {
+          out[k] = entry;
         }
       }
       return out;
@@ -2561,8 +3201,10 @@
     const map = readCacheMap(now);
     const entry = map[key];
     if (!entry) return null;
-    entry.ts = now;
-    writeCacheMap(map);
+    if (entry.errUntil === void 0) {
+      entry.ts = now;
+      writeCacheMap(map);
+    }
     return entry.segments;
   }
   function writeCachedSegments(serverRaw, categories, bvid, cid, segments, now = Date.now()) {
@@ -2572,7 +3214,14 @@
     map[key] = { segments, ts: now };
     writeCacheMap(map);
   }
-  async function fetchSegmentsForVideo(config, bvid, cid, logger, now = Date.now()) {
+  function writeErrorCooldown(serverRaw, categories, bvid, cid, now) {
+    const server = normalizeBsbServer(serverRaw);
+    const key = makeCacheKey(server, categories, bvid, cid);
+    const map = readCacheMap(now);
+    map[key] = { segments: [], ts: now, errUntil: now + ERROR_COOLDOWN_MS };
+    writeCacheMap(map);
+  }
+  async function fetchSegmentsForVideo(config, bvid, cid, logger, now = Date.now(), timeoutMs = BSB_TIMEOUT_MS) {
     const cached = readCachedSegments(config.bsbServer, config.bsbCategories, bvid, cid, now);
     if (cached !== null) {
       logger.debug(`SponsorBlock cache hit for ${bvid} (cid=${cid}): ${cached.length} segments`);
@@ -2580,9 +3229,10 @@
     }
     const url = buildSkipSegmentsUrl(config.bsbServer, bvid, config.bsbCategories);
     logger.debug(`Fetching SponsorBlock segments: ${url}`);
-    const res = await httpGet(url, { Accept: "application/json" }, BSB_TIMEOUT_MS);
+    const res = await httpGet(url, { Accept: "application/json" }, timeoutMs);
     if (res.error) {
       logger.warn(`SponsorBlock fetch failed for ${bvid}:`, res.error);
+      writeErrorCooldown(config.bsbServer, config.bsbCategories, bvid, cid, now);
       return [];
     }
     if (res.status === 404) {
@@ -2592,6 +3242,9 @@
     }
     if (res.status !== 200) {
       logger.warn(`SponsorBlock unexpected HTTP ${res.status} for ${bvid}`);
+      if (res.status === 0 || res.status >= 500 || res.status === 429) {
+        writeErrorCooldown(config.bsbServer, config.bsbCategories, bvid, cid, now);
+      }
       return [];
     }
     const segments = parseAndMergeSegments(res.body, cid);
@@ -2833,28 +3486,256 @@
   var MAX_REMINDERS_PER_SEGMENT = 3;
   var AIRBORNE_DANMAKU_ATTR = 1048576;
   var AIRBORNE_DANMAKU_FONTSIZE = 36;
+  var AIRBORNE_DANMAKU_MID_HASH = "b5b00000";
   var FORWARD_DANMAKU_ID_BASE = 900000000000000000n;
   var RETURN_DANMAKU_ID_BASE = 910000000000000000n;
-  function collectExistingDanmakuIds(replyFields) {
-    const ids = /* @__PURE__ */ new Set();
-    for (const f of replyFields) {
-      if (f.fieldNumber !== 1 || f.wireType !== WIRE_TYPE_BYTES || !f.bytes || f.bytes.length === 0) {
-        continue;
+  function skipVarintFast(buf, offset, end) {
+    let pos = offset;
+    let count = 0;
+    while (pos < end) {
+      const byte = buf[pos];
+      pos += 1;
+      count += 1;
+      if ((byte & 128) === 0) {
+        return pos;
       }
-      try {
-        const elemFields = decodeFields(f.bytes);
-        const idNum = getLastVarint(elemFields, 1);
-        if (idNum !== void 0 && idNum > 0n) {
-          ids.add(idNum.toString());
-        }
-        const idStr = getLastString(elemFields, 12);
-        if (idStr) {
-          ids.add(idStr);
-        }
-      } catch {
+      if (count >= 10) {
+        throw new Error("Protobuf varint exceeds 10 bytes");
       }
     }
-    return ids;
+    throw new Error("Truncated protobuf varint");
+  }
+  function readSmallVarint(buf, offset, end) {
+    let result = 0;
+    let shift = 0;
+    let pos = offset;
+    while (pos < end) {
+      const byte = buf[pos];
+      pos += 1;
+      if (shift < 28) {
+        result |= (byte & 127) << shift;
+        if ((byte & 128) === 0) {
+          return { value: result >>> 0, nextOffset: pos };
+        }
+        shift += 7;
+      } else {
+        const full = readVarint(buf, offset);
+        return { value: Number(full.value), nextOffset: full.nextOffset };
+      }
+    }
+    throw new Error("Truncated protobuf varint");
+  }
+  function compileTargetIds(targetIds) {
+    const compiled = [];
+    for (const idStr of targetIds) {
+      try {
+        const idBigInt = BigInt(idStr);
+        const varintArr = [];
+        writeVarint(idBigInt, varintArr);
+        compiled.push({
+          idStr,
+          idBigInt,
+          strBytes: encodeUtf8(idStr),
+          varintBytes: new Uint8Array(varintArr)
+        });
+      } catch {
+        compiled.push({
+          idStr,
+          idBigInt: -1n,
+          strBytes: encodeUtf8(idStr),
+          varintBytes: new Uint8Array(0)
+        });
+      }
+    }
+    return compiled;
+  }
+  function sliceEqualsBytes(buf, start, end, target) {
+    if (end - start !== target.length) return false;
+    for (let i = 0; i < target.length; i += 1) {
+      if (buf[start + i] !== target[i]) return false;
+    }
+    return true;
+  }
+  function scanDanmakuElemSlice(buf, start, end, compiledTargets, foundIds, needOid) {
+    let offset = start;
+    let elemOid = null;
+    let lastIdVarintStart = -1;
+    let lastIdVarintEnd = -1;
+    let lastIdStrStart = -1;
+    let lastIdStrEnd = -1;
+    const checkIds = compiledTargets.length > 0;
+    while (offset < end) {
+      const tagRes = readSmallVarint(buf, offset, end);
+      offset = tagRes.nextOffset;
+      const wireType = tagRes.value & 7;
+      const fieldNumber = tagRes.value >>> 3;
+      if (fieldNumber <= 0) {
+        return elemOid;
+      }
+      if (wireType === WIRE_TYPE_VARINT) {
+        if (fieldNumber === 1 && checkIds) {
+          const vStart = offset;
+          offset = skipVarintFast(buf, offset, end);
+          lastIdVarintStart = vStart;
+          lastIdVarintEnd = offset;
+        } else if (fieldNumber === 26 && needOid) {
+          const oidRes = readVarint(buf, offset);
+          offset = oidRes.nextOffset;
+          if (offset > end) return elemOid;
+          if (oidRes.value > 0n) {
+            elemOid = oidRes.value.toString();
+          }
+        } else {
+          offset = skipVarintFast(buf, offset, end);
+        }
+      } else if (wireType === WIRE_TYPE_FIXED64) {
+        offset += 8;
+        if (offset > end) return elemOid;
+      } else if (wireType === WIRE_TYPE_BYTES) {
+        const lenRes = readSmallVarint(buf, offset, end);
+        offset = lenRes.nextOffset;
+        const len = lenRes.value;
+        if (len < 0 || offset + len > end) return elemOid;
+        if (fieldNumber === 12 && checkIds && len > 0 && len <= 32) {
+          lastIdStrStart = offset;
+          lastIdStrEnd = offset + len;
+        }
+        offset += len;
+      } else if (wireType === WIRE_TYPE_FIXED32) {
+        offset += 4;
+        if (offset > end) return elemOid;
+      } else {
+        return elemOid;
+      }
+    }
+    if (checkIds) {
+      if (lastIdVarintStart !== -1) {
+        for (const target of compiledTargets) {
+          if (target.varintBytes.length > 0 && sliceEqualsBytes(buf, lastIdVarintStart, lastIdVarintEnd, target.varintBytes)) {
+            foundIds.add(target.idStr);
+          }
+        }
+      }
+      if (lastIdStrStart !== -1) {
+        for (const target of compiledTargets) {
+          if (sliceEqualsBytes(buf, lastIdStrStart, lastIdStrEnd, target.strBytes)) {
+            foundIds.add(target.idStr);
+          }
+        }
+      }
+    }
+    return elemOid;
+  }
+  function scanDmSegMobileWire(payload, targetIds = /* @__PURE__ */ new Set(), findFirstOid = false) {
+    const existingTargetIds = /* @__PURE__ */ new Set();
+    const compiledTargets = compileTargetIds(targetIds);
+    let firstOid = null;
+    let lastElemEndOffset = -1;
+    let offset = 0;
+    try {
+      while (offset < payload.length) {
+        const tagRes = readSmallVarint(payload, offset, payload.length);
+        offset = tagRes.nextOffset;
+        const wireType = tagRes.value & 7;
+        const fieldNumber = tagRes.value >>> 3;
+        if (fieldNumber <= 0) {
+          return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+        }
+        if (wireType === WIRE_TYPE_VARINT) {
+          offset = skipVarintFast(payload, offset, payload.length);
+        } else if (wireType === WIRE_TYPE_FIXED64) {
+          if (offset + 8 > payload.length) {
+            return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+          }
+          offset += 8;
+        } else if (wireType === WIRE_TYPE_BYTES) {
+          const lenRes = readSmallVarint(payload, offset, payload.length);
+          offset = lenRes.nextOffset;
+          const len = lenRes.value;
+          if (!Number.isSafeInteger(len) || len < 0 || offset + len > payload.length) {
+            return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+          }
+          const elemStart = offset;
+          const elemEnd = offset + len;
+          offset = elemEnd;
+          if (fieldNumber === 1) {
+            lastElemEndOffset = elemEnd;
+            if (len > 0 && (compiledTargets.length > 0 || findFirstOid && firstOid === null)) {
+              try {
+                const oid = scanDanmakuElemSlice(
+                  payload,
+                  elemStart,
+                  elemEnd,
+                  compiledTargets,
+                  existingTargetIds,
+                  findFirstOid && firstOid === null
+                );
+                if (oid !== null && firstOid === null) {
+                  firstOid = oid;
+                }
+              } catch {
+              }
+            }
+          }
+        } else if (wireType === WIRE_TYPE_FIXED32) {
+          if (offset + 4 > payload.length) {
+            return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+          }
+          offset += 4;
+        } else {
+          return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+        }
+      }
+    } catch {
+      return { valid: false, insertOffset: payload.length, firstOid: null, existingTargetIds };
+    }
+    return {
+      valid: true,
+      insertOffset: lastElemEndOffset === -1 ? 0 : lastElemEndOffset,
+      firstOid,
+      existingTargetIds
+    };
+  }
+  function extractFirstDmSegOid(payload) {
+    if (payload.length === 0) return null;
+    let offset = 0;
+    try {
+      while (offset < payload.length) {
+        const tagRes = readSmallVarint(payload, offset, payload.length);
+        offset = tagRes.nextOffset;
+        const wireType = tagRes.value & 7;
+        const fieldNumber = tagRes.value >>> 3;
+        if (fieldNumber <= 0) return null;
+        if (wireType === WIRE_TYPE_VARINT) {
+          offset = skipVarintFast(payload, offset, payload.length);
+        } else if (wireType === WIRE_TYPE_FIXED64) {
+          if (offset + 8 > payload.length) return null;
+          offset += 8;
+        } else if (wireType === WIRE_TYPE_BYTES) {
+          const lenRes = readSmallVarint(payload, offset, payload.length);
+          offset = lenRes.nextOffset;
+          const len = lenRes.value;
+          if (!Number.isSafeInteger(len) || len < 0 || offset + len > payload.length) return null;
+          const elemStart = offset;
+          const elemEnd = offset + len;
+          offset = elemEnd;
+          if (fieldNumber === 1 && len > 0) {
+            const oid = scanDanmakuElemSlice(payload, elemStart, elemEnd, [], /* @__PURE__ */ new Set(), true);
+            if (oid !== null) {
+              return oid;
+            }
+          }
+        } else if (wireType === WIRE_TYPE_FIXED32) {
+          if (offset + 4 > payload.length) return null;
+          offset += 4;
+        } else {
+          return null;
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
   function injectDmSegMobile(payload, segments, segmentIndex, cid, nowSec = Math.floor(Date.now() / 1e3), options) {
     if (segments.length === 0) {
@@ -2864,8 +3745,9 @@
     const resolvedDuration = resolveMaxVideoDuration(segments, options?.videoDuration);
     const durationMs = resolvedDuration !== void 0 ? Math.floor(resolvedDuration * 1e3) : void 0;
     const idx = segmentIndex >= 1 ? Math.floor(segmentIndex) : 1;
-    const windowStartMs = (idx - 1) * SEGMENT_WINDOW_MS;
-    const windowEndMs = idx * SEGMENT_WINDOW_MS;
+    const hasExplicitWindow = typeof options?.windowStartMs === "number" && typeof options?.windowEndMs === "number" && Number.isFinite(options.windowStartMs) && Number.isFinite(options.windowEndMs) && options.windowStartMs >= 0 && options.windowEndMs > options.windowStartMs;
+    const windowStartMs = hasExplicitWindow ? Math.floor(options.windowStartMs) : (idx - 1) * SEGMENT_WINDOW_MS;
+    const windowEndMs = hasExplicitWindow ? Math.floor(options.windowEndMs) : idx * SEGMENT_WINDOW_MS;
     const planned = [];
     for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
       const seg = segments[segIdx];
@@ -2923,8 +3805,12 @@
     if (planned.length === 0) {
       return { payload, changed: false };
     }
-    const replyFields = decodeFields(payload);
-    const existingIds = collectExistingDanmakuIds(replyFields);
+    const plannedIdSet = new Set(planned.map((item) => item.id.toString()));
+    const scan = scanDmSegMobileWire(payload, plannedIdSet, false);
+    if (!scan.valid) {
+      return { payload, changed: false };
+    }
+    const existingIds = scan.existingTargetIds;
     let oidBigInt = 0n;
     try {
       oidBigInt = cid ? BigInt(cid) : 0n;
@@ -2948,7 +3834,7 @@
           // mode = 1 (normal scrolling danmaku, matching live Bilibili airborne)
           makeVarintField(4, AIRBORNE_DANMAKU_FONTSIZE),
           makeVarintField(5, meta.color),
-          makeStringField(6, "bsb00000"),
+          makeStringField(6, AIRBORNE_DANMAKU_MID_HASH),
           makeStringField(7, content),
           makeVarintField(8, nowSec),
           makeVarintField(9, 10),
@@ -2956,6 +3842,8 @@
           makeVarintField(11, 0),
           makeStringField(12, idStr),
           makeVarintField(13, AIRBORNE_DANMAKU_ATTR),
+          makeStringField(20, "0"),
+          makeStringField(21, "0"),
           makeVarintField(25, 1),
           makeVarintField(26, oidBigInt),
           makeVarintField(27, 1)
@@ -2965,8 +3853,18 @@
     if (appended.length === 0) {
       return { payload, changed: false };
     }
+    const appendedBytes = encodeFields(appended);
+    const insertOffset = scan.insertOffset;
+    const out = new Uint8Array(payload.length + appendedBytes.length);
+    if (insertOffset > 0) {
+      out.set(payload.subarray(0, insertOffset), 0);
+    }
+    out.set(appendedBytes, insertOffset);
+    if (insertOffset < payload.length) {
+      out.set(payload.subarray(insertOffset), insertOffset + appendedBytes.length);
+    }
     return {
-      payload: encodeFields([...replyFields, ...appended]),
+      payload: out,
       changed: true
     };
   }
@@ -3074,7 +3972,7 @@
       return { k: rec.k, consumed: true, ts: rec.ts };
     }
     if (typeof rec.aid === "string" && parsePositiveBigInt(rec.aid) !== null && typeof rec.bvid === "string" && BVID_REGEX.test(rec.bvid) && typeof rec.cid === "string" && parsePositiveBigInt(rec.cid) !== null && typeof rec.segmentIndex === "number" && Number.isInteger(rec.segmentIndex) && rec.segmentIndex >= 1) {
-      return {
+      const out = {
         k: rec.k,
         aid: rec.aid,
         bvid: rec.bvid,
@@ -3082,6 +3980,11 @@
         segmentIndex: rec.segmentIndex,
         ts: rec.ts
       };
+      if (typeof rec.windowStartMs === "number" && typeof rec.windowEndMs === "number" && Number.isInteger(rec.windowStartMs) && Number.isInteger(rec.windowEndMs) && rec.windowStartMs >= 0 && rec.windowEndMs > rec.windowStartMs) {
+        out.windowStartMs = rec.windowStartMs;
+        out.windowEndMs = rec.windowEndMs;
+      }
+      return out;
     }
     return null;
   }
@@ -3167,6 +4070,10 @@
       cid: active.cid,
       segmentIndex: active.segmentIndex
     };
+    if (active.windowStartMs !== void 0 && active.windowEndMs !== void 0) {
+      resolved.windowStartMs = active.windowStartMs;
+      resolved.windowEndMs = active.windowEndMs;
+    }
     entries[idx] = { k: compoundKey, consumed: true, ts: active.ts };
     const marked = writeOrDeleteSlot(slotKey, entries, rejectedUntil);
     if (!marked) {
@@ -3265,9 +4172,17 @@
       const oid = getLastVarint(fields, 2);
       const dmType = getLastVarint(fields, 3);
       const segIdx = getLastVarint(fields, 4) ?? 1n;
+      const ps = getLastVarint(fields, 6);
+      const pe = getLastVarint(fields, 7);
+      const pullMode = getLastVarint(fields, 8);
       if (dmType !== 1n || !pid || pid <= 0n || !oid || oid <= 0n) return null;
       const segmentIndex = segIdx >= 1n ? Number(segIdx) : 1;
-      return { aid: pid, cid: oid, segmentIndex };
+      const result = { aid: pid, cid: oid, segmentIndex };
+      if (pullMode === 1n && ps !== void 0 && pe !== void 0 && pe > ps && pe <= 86400000n) {
+        result.windowStartMs = Number(ps);
+        result.windowEndMs = Number(pe);
+      }
+      return result;
     } catch {
       return null;
     }
@@ -3317,21 +4232,8 @@
   }
   function dmSegPayloadMatchesCid(resPayload, expectedCid) {
     if (resPayload.length === 0) return true;
-    try {
-      const fields = decodeFields(resPayload);
-      for (const f of fields) {
-        if (f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES && f.bytes && f.bytes.length > 0) {
-          const elemFields = decodeFields(f.bytes);
-          const elemOid = getLastVarint(elemFields, 26);
-          if (elemOid !== void 0 && elemOid > 0n) {
-            return elemOid.toString() === expectedCid;
-          }
-        }
-      }
-    } catch {
-      return true;
-    }
-    return true;
+    const firstOid = extractFirstDmSegOid(resPayload);
+    return firstOid === null || firstOid === expectedCid;
   }
   async function handleSponsorBlockResponse(url, reqBody, resPayload, config, logger, reqHeaders, now = Date.now()) {
     if (!config.enableSponsorBlock) {
@@ -3358,7 +4260,8 @@
             aid: direct.aid.toString(),
             bvid: aidToBvid(direct.aid),
             cid: direct.cid.toString(),
-            segmentIndex: direct.segmentIndex
+            segmentIndex: direct.segmentIndex,
+            ...direct.windowStartMs !== void 0 && direct.windowEndMs !== void 0 ? { windowStartMs: direct.windowStartMs, windowEndMs: direct.windowEndMs } : {}
           };
         } catch {
           identity = null;
@@ -3401,7 +4304,14 @@
       );
       return { payload: resPayload, changed: false };
     }
-    const segments = await fetchSegmentsForVideo(config, identity.bvid, identity.cid, logger, now);
+    const segments = await fetchSegmentsForVideo(
+      config,
+      identity.bvid,
+      identity.cid,
+      logger,
+      now,
+      isDmSeg ? BSB_DM_RESPONSE_TIMEOUT_MS : BSB_TIMEOUT_MS
+    );
     if (segments.length === 0) {
       return { payload: resPayload, changed: false };
     }
@@ -3417,7 +4327,11 @@
         identity.segmentIndex,
         identity.cid,
         Math.floor(now / 1e3),
-        { returnJump: config.bsbReturnJump }
+        {
+          returnJump: config.bsbReturnJump,
+          windowStartMs: identity.windowStartMs,
+          windowEndMs: identity.windowEndMs
+        }
       );
     }
     if (result.changed && config.bsbNotify) {
@@ -3438,6 +4352,79 @@
   }
 
   // src/entries/bilibili.response.ts
+  function getHeaderCaseInsensitive2(headers, name) {
+    if (!headers) return void 0;
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target && typeof v === "string") {
+        return v.trim();
+      }
+    }
+    return void 0;
+  }
+  function unwrapHttpAndGrpcFrame(rawBody, status, responseHeaders) {
+    if (typeof status === "number" && status !== 200) {
+      return null;
+    }
+    if (!(rawBody instanceof Uint8Array) || rawBody.length < 5) {
+      return null;
+    }
+    const contentEncoding = (getHeaderCaseInsensitive2(responseHeaders, "content-encoding") ?? "").toLowerCase();
+    const hasHttpEncoding = contentEncoding.length > 0 && contentEncoding !== "identity";
+    let grpcBytes = rawBody;
+    if (hasHttpEncoding && rawBody[0] === 31 && rawBody[1] === 139) {
+      if (!contentEncoding.includes("gzip")) {
+        return null;
+      }
+      const decompressed = boundedGunzip(rawBody);
+      if (!decompressed) {
+        return null;
+      }
+      grpcBytes = decompressed;
+    } else if (hasHttpEncoding && rawBody[0] !== 0 && rawBody[0] !== 1) {
+      return null;
+    }
+    const frame = unwrapGrpcFrame(grpcBytes, status);
+    if (!frame) {
+      return null;
+    }
+    return {
+      frame,
+      hadHttpContentEncoding: hasHttpEncoding
+    };
+  }
+  function buildModifiedGrpcDone(outBody, responseHeaders, stripContentEncoding) {
+    if (!responseHeaders) {
+      return { body: outBody };
+    }
+    let hasContentLength = false;
+    let hasContentEncoding = false;
+    for (const key of Object.keys(responseHeaders)) {
+      const lower = key.toLowerCase();
+      if (lower === "content-length") hasContentLength = true;
+      if (lower === "content-encoding") hasContentEncoding = true;
+    }
+    if (!hasContentLength && !(stripContentEncoding && hasContentEncoding)) {
+      return { body: outBody };
+    }
+    const nextHeaders = {};
+    let contentLengthKey = "content-length";
+    for (const [k, v] of Object.entries(responseHeaders)) {
+      const lower = k.toLowerCase();
+      if (lower === "content-length") {
+        contentLengthKey = k;
+        continue;
+      }
+      if (stripContentEncoding && lower === "content-encoding") {
+        continue;
+      }
+      nextHeaders[k] = v;
+    }
+    if (hasContentLength) {
+      nextHeaders[contentLengthKey] = String(outBody.byteLength);
+    }
+    return { headers: nextHeaders, body: outBody };
+  }
   async function main() {
     const config = parseArguments(typeof $argument !== "undefined" ? $argument : void 0);
     const logger = createLogger(config.logLevel, "BiliResp");
@@ -3445,16 +4432,21 @@
       const url = typeof $request !== "undefined" && typeof $request.url === "string" ? $request.url : "";
       const status = typeof $response !== "undefined" ? $response.status : void 0;
       const rawBody = typeof $response !== "undefined" ? $response.body : void 0;
+      const responseHeaders = typeof $response !== "undefined" ? $response.headers : void 0;
       if (!url) {
         safeDone({});
         return;
       }
-      const frame = unwrapGrpcFrame(rawBody, status);
-      if (!frame) {
+      const unwrapped = unwrapHttpAndGrpcFrame(rawBody, status, responseHeaders);
+      if (!unwrapped) {
         logger.debug(`Pass-through non-gRPC/empty/non-200 response for ${url}`);
         safeDone({});
         return;
       }
+      const { frame, hadHttpContentEncoding } = unwrapped;
+      const doneModified = (outBody) => {
+        safeDone(buildModifiedGrpcDone(outBody, responseHeaders, hadHttpContentEncoding));
+      };
       if (url.includes("/bilibili.app.interface.v1.Teenagers/ModeStatus")) {
         if (!config.removeTeenagerPopup) {
           safeDone({});
@@ -3462,7 +4454,7 @@
         }
         const out = wrapGrpcFrame(buildTeenagerModeStatusPayload(), frame.compressedFlag, frame.trailing);
         logger.info("Cleared teenager mode popup (gRPC)");
-        safeDone({ body: out });
+        doneModified(out);
         return;
       }
       if (url.includes("/bilibili.app.splash.v1.Splash/List")) {
@@ -3472,7 +4464,7 @@
         }
         const out = wrapGrpcFrame(buildEmptySplashPayload(), frame.compressedFlag, frame.trailing);
         logger.info("Cleared splash ads (gRPC)");
-        safeDone({ body: out });
+        doneModified(out);
         return;
       }
       if (/\/bilibili\.app\.show\.(?:popular\.)?v1\.Popular\/Index(?:\?|$)/.test(url)) {
@@ -3483,7 +4475,7 @@
         const res = handlePopularGrpc(frame.payload);
         if (res.changed) {
           logger.info("Filtered popular feed ads (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3497,7 +4489,7 @@
         const res = handleDynamicGrpc(frame.payload);
         if (res.changed) {
           logger.info("Filtered dynamic feed ads (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3511,7 +4503,7 @@
         const out = buildEmptyGrpcFrame(frame.compressedFlag, frame.trailing);
         if (buildEmptyPlayerOverlayPayload().length === 0) {
           logger.info(`Cleared player pause/overlay ad (${url})`);
-          safeDone({ body: out });
+          doneModified(out);
           return;
         }
       }
@@ -3523,7 +4515,7 @@
         const res = handleViewUniteViewGrpc(frame.payload);
         if (res.changed) {
           logger.info("Cleaned viewunite ViewReply ads (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3537,7 +4529,7 @@
         const res = handleViewUniteAIRelateAsyncGrpc(frame.payload);
         if (res.changed) {
           logger.info("Cleaned viewunite AIRelateAsync ads (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3551,7 +4543,7 @@
         const res = handleViewUniteRelatesFeedGrpc(frame.payload);
         if (res.changed) {
           logger.info("Cleaned viewunite RelatesFeed ads (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3565,7 +4557,7 @@
         const res = handleLegacyViewGrpc(frame.payload);
         if (res.changed) {
           logger.info("Cleaned legacy view.v1 ViewReply ads (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3579,21 +4571,59 @@
         const res = handleLegacyRelatesFeedGrpc(frame.payload);
         if (res.changed) {
           logger.info("Cleaned legacy view.v1 RelatesFeed ads (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
         return;
       }
       if (url.includes("/bilibili.app.playerunite.v1.Player/PlayViewUnite")) {
-        if (!config.removePauseAd) {
+        let currentPayload = frame.payload;
+        let changed = false;
+        if (config.removePauseAd) {
+          const adRes = handlePlayViewUniteGrpc(currentPayload);
+          if (adRes.changed) {
+            currentPayload = adRes.payload;
+            changed = true;
+            logger.info("Removed PlayViewUnite prompt_bar (gRPC)");
+          }
+        }
+        if (config.enableCdnOptimize) {
+          const sampleUrl = findSampleUposUrlFromGrpc(currentPayload);
+          const preferredHosts = await resolvePreferredCdnHosts(config, logger, {
+            sampleUposUrl: sampleUrl
+          });
+          const cdnRes = optimizePlayViewGrpcPayload(currentPayload, { preferredHosts });
+          if (cdnRes.changed) {
+            currentPayload = cdnRes.payload;
+            changed = true;
+            logger.info(
+              `Optimized PlayViewUnite CDN streams${preferredHosts[0] ? ` (preferred=${preferredHosts[0]})` : ""}`
+            );
+          }
+        }
+        if (changed) {
+          doneModified(wrapGrpcFrame(currentPayload, frame.compressedFlag, frame.trailing));
+          return;
+        }
+        safeDone({});
+        return;
+      }
+      if (url.includes("/bilibili.app.playurl.v1.PlayURL/PlayView") || url.includes("/bilibili.pgc.gateway.player.v2.PlayURL/PlayView")) {
+        if (!config.enableCdnOptimize) {
           safeDone({});
           return;
         }
-        const res = handlePlayViewUniteGrpc(frame.payload);
-        if (res.changed) {
-          logger.info("Removed PlayViewUnite prompt_bar (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+        const sampleUrl = findSampleUposUrlFromGrpc(frame.payload);
+        const preferredHosts = await resolvePreferredCdnHosts(config, logger, {
+          sampleUposUrl: sampleUrl
+        });
+        const cdnRes = optimizePlayViewGrpcPayload(frame.payload, { preferredHosts });
+        if (cdnRes.changed) {
+          logger.info(
+            `Optimized PlayView CDN streams${preferredHosts[0] ? ` (preferred=${preferredHosts[0]})` : ""}`
+          );
+          doneModified(wrapGrpcFrame(cdnRes.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3607,7 +4637,7 @@
         const res = handleDmViewGrpc(frame.payload);
         if (res.changed) {
           logger.info("Cleaned DmView commercial overlays (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3621,7 +4651,7 @@
         const res = handleReplyMainListGrpc(frame.payload);
         if (res.changed) {
           logger.info("Cleaned Reply MainList commercial slots (gRPC)");
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});
@@ -3639,7 +4669,7 @@
         );
         if (res.changed) {
           logger.info(`Injected SponsorBlock data for ${url}`);
-          safeDone({ body: wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing) });
+          doneModified(wrapGrpcFrame(res.payload, frame.compressedFlag, frame.trailing));
           return;
         }
         safeDone({});

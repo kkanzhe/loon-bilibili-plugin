@@ -9,8 +9,9 @@
 3. **移除主页流与动态广告**：过滤首页推荐流（`/x/v2/feed/index`）、竖屏 Story（`/x/v2/feed/index/story`）、热门（`Popular/Index`）与动态（`DynAll` / `DynVideo`）中的商业广告与挂件，保留正常视频与番剧卡片。
 4. **移除视频暂停与播放页广告**：清空暂停广告（`PlayPause`）、播完页广告（`ViewEndPage`）、免流推广（`TFInfo`），清理新版 `viewunite` / 旧版 `view.v1`（含 iPad）播放页及关联推荐中的商业模块与卡片、播放器提示条（`PlayViewUnite`）以及弹幕商业活动浮层（`DmView`）。
 5. **移除评论区上方与置顶广告**：清理评论区上方横幅广告、混合商业卡片、商业置顶卡片（保留投票与 UP 主精选等正常卡片）以及商业带货/应用下载置顶评论（保留正常 UP 主置顶评论）。
-6. **集成空降助手（SponsorBlock）**：默认对接社区公共节点 `https://bsb.mugendaimewtype.com`，通过 `x-bili-trace-id` 单请求精确关联（独立分键存储并带冲突保护，不修改发往 B 站的请求头，兼容响应阶段无二进制 `$request.body` 场景），在 `ViewProgress` 注入连续进度条章节分段（兼容已有 UP 主分段并完整保留正常互动/引导数据；无 UP 分段时自动补齐从 `00:00` 开始的正片区间），在 `DmSegMobile` 注入可点击直达的滚动降落伞空降弹幕，并支持可选系统通知提醒（`bsbNotify`）。
-7. **反绕过规则内置**：插件 `[Rule]` 仅针对 B 站专属域名与路径内置 QUIC（UDP 443）及 HTTPDNS（`httpdns.bilivideo.com`、`/x/resource/ip`）拦截规则（不包含可能误伤其他 App 的全局共享 IP 段规则），在流量经过 Loon 规则引擎时协助客户端回退至可解密的域名级 TCP HTTP/2。
+6. **集成空降助手（SponsorBlock）**：默认对接社区公共节点 `https://bsb.mugendaimewtype.com`，通过 `x-bili-trace-id` 单请求精确关联（独立分键存储并带冲突保护，不修改发往 B 站的请求头，兼容响应阶段无二进制 `$request.body` 场景），在 `ViewProgress` 注入连续进度条章节分段（兼容已有 UP 主分段并完整保留正常互动/引导数据；无 UP 分段时自动补齐从 `00:00` 开始的正片区间），在 `DmSegMobile` 采用零分配流式线缆扫描与原位拼接注入可点击直达的滚动降落伞空降弹幕（兼容 6 分钟分段与跳转区间拉取 `pull_mode=1`，完整保留原始弹幕、未知字段与响应头一致性），并支持可选系统通知提醒（`bsbNotify`）。
+7. **B 站 CDN 自动测速优选**：拦截 `PlayViewUnite`、`PlayView`（UGC/PGC gRPC）及 JSON `playurl` 播放流接口，自动对主流官方 `upos` 镜像 CDN（阿里/腾讯/华为/百度等）执行并发低开销探测并缓存最优节点至本地 `$persistentStore`（支持自定义缓存时长与手动偏好覆盖），自动降权 `*.szbdyd.com`、`*.mcdn.bilivideo.*` 等 PCDN/MCDN 节点，严格校验 `/upgcxcode/` 签名兼容性（绝不盲目改写不兼容的 PCDN/MCDN URL），并保留原始/官方节点在 `backup_url` 兜底回退。
+8. **反绕过规则内置**：插件 `[Rule]` 仅针对 B 站专属域名与路径内置 QUIC（UDP 443）及 HTTPDNS（`httpdns.bilivideo.com`、`/x/resource/ip`）拦截规则（不包含可能误伤其他 App 的全局共享 IP 段规则），在流量经过 Loon 规则引擎时协助客户端回退至可解密的域名级 TCP HTTP/2。
 
 ---
 
@@ -105,6 +106,9 @@ node scripts/build.mjs --base-url https://your-domain.example/loon-bilibili
 | `bsbDanmakuHint` | 开关 | `true` | 在片段起始处（长片段每 6 秒最多 3 条）注入大号（`36`）高亮彩色可点击滚动空降弹幕 |
 | `bsbReturnJump` | 开关 | `false` | 片段结束点添加手动回看弹幕（默认关闭；防误跳手动回看，非自动跳过，需同时开启弹幕提示） |
 | `bsbNotify` | 开关 | `true` | 检测到空降片段时发送带分类色点的系统通知提示（同一视频 2 分钟内仅提示一次） |
+| `enableCdnOptimize` | 开关 | `true` | 启用 B 站 CDN 自动测速优选，优先使用低延迟官方 UPOS 镜像并保留原节点兜底 |
+| `cdnPreference` | 下拉选择 | `auto` | `auto` 自动并发测速优选；也可手动指定 `ali` / `cos` / `hw` / `bos` / `aliov` / `cosov` |
+| `cdnCacheTtl` | 下拉选择 | `30` | 自动测速结果本地缓存时长（分钟：`30` / `15` / `60` / `180`），失败时自动 2 分钟冷却降级 |
 | `logLevel` | 下拉选择 | `warn` | 日志输出级别（`warn` / `info` / `debug` / `error` / `off`） |
 
 ---

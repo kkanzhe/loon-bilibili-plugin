@@ -5,6 +5,336 @@
  */
 "use strict";
 (() => {
+  // src/proto/wire.ts
+  var globalCodecs = globalThis;
+  var cachedEncoder = typeof globalCodecs.TextEncoder === "function" ? new globalCodecs.TextEncoder() : null;
+  var cachedDecoder = typeof globalCodecs.TextDecoder === "function" ? new globalCodecs.TextDecoder() : null;
+
+  // src/cdn/optimizer.ts
+  var IPV4_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+  var UPOS_DOMESTIC_MIRROR_REGEX = /^upos-[a-z0-9-]+-mirror[a-z0-9-]*\.bilivideo\.com$/i;
+  var UPOS_OVERSEAS_MIRROR_REGEX = /^(?:upos-[a-z0-9-]+-mirror[a-z0-9-]*ov\.bilivideo\.com|upos-[a-z0-9-]+-mirror[a-z0-9-]*\.akamaized\.net)$/i;
+  var UPOS_BILIVIDEO_HOST_REGEX = /^upos-[a-z0-9-]+\.bilivideo\.com$/i;
+  var UPOS_AKAMAI_HOST_REGEX = /^upos-[a-z0-9-]+\.akamaized\.net$/i;
+  var BCACHE_HOST_REGEX = /^cn-[a-z0-9-]+\.bilivideo\.(?:com|cn)$/i;
+  var PCDN_HOST_REGEX = /(?:\.szbdyd\.com$|\.mcdn\.bilivideo\.(?:cn|com)$|\.xycdn\.com$|pcdn|mcdn)/i;
+  var INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache)(?:&|$)/i;
+  var BCACHE_OS_PARAM_REGEX = /(?:^|[?&])os=bcache(?:&|$)/i;
+  var PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn)(?:&|$)/i;
+  var TIER_WEIGHT = {
+    mirror_domestic: 0,
+    mirror_overseas: 1,
+    upos_other: 2,
+    bcache: 3,
+    other: 4,
+    pcdn: 5
+  };
+  function parseStreamUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    const match = /^(https?):\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?/i.exec(trimmed);
+    if (!match) return null;
+    const scheme = match[1].toLowerCase();
+    let authority = match[2];
+    if (authority.includes("@")) return null;
+    let host = authority;
+    let port = "";
+    if (authority.startsWith("[")) {
+      const closeIdx = authority.indexOf("]");
+      if (closeIdx === -1) return null;
+      host = authority.slice(0, closeIdx + 1).toLowerCase();
+      port = authority.slice(closeIdx + 1);
+    } else {
+      const colonIdx = authority.indexOf(":");
+      if (colonIdx !== -1) {
+        host = authority.slice(0, colonIdx).toLowerCase();
+        port = authority.slice(colonIdx);
+      } else {
+        host = authority.toLowerCase();
+      }
+    }
+    host = host.replace(/\.+$/, "");
+    if (!host) return null;
+    return {
+      scheme,
+      host,
+      port,
+      pathname: match[3] ?? "/",
+      search: match[4] ?? ""
+    };
+  }
+  function classifyCdnHost(host, search = "") {
+    const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+    if (!normalized) return "other";
+    if (IPV4_REGEX.test(normalized) || normalized.startsWith("[")) {
+      return "pcdn";
+    }
+    if (PCDN_HOST_REGEX.test(normalized) || PCDN_OS_PARAM_REGEX.test(search)) {
+      return "pcdn";
+    }
+    if (UPOS_OVERSEAS_MIRROR_REGEX.test(normalized)) {
+      return "mirror_overseas";
+    }
+    if (UPOS_DOMESTIC_MIRROR_REGEX.test(normalized)) {
+      return "mirror_domestic";
+    }
+    if (UPOS_BILIVIDEO_HOST_REGEX.test(normalized) || UPOS_AKAMAI_HOST_REGEX.test(normalized)) {
+      return "upos_other";
+    }
+    if (BCACHE_HOST_REGEX.test(normalized) || BCACHE_OS_PARAM_REGEX.test(search)) {
+      return "bcache";
+    }
+    return "other";
+  }
+  function classifyStreamUrl(rawUrl) {
+    const parsed = parseStreamUrl(rawUrl);
+    if (!parsed) return "other";
+    return classifyCdnHost(parsed.host, parsed.search);
+  }
+  function isHostSwappableUposUrl(rawUrl) {
+    const parsed = parseStreamUrl(rawUrl);
+    if (!parsed) return false;
+    if (parsed.port !== "") return false;
+    if (!UPOS_BILIVIDEO_HOST_REGEX.test(parsed.host)) return false;
+    if (PCDN_HOST_REGEX.test(parsed.host)) return false;
+    if (!parsed.pathname.startsWith("/upgcxcode/")) return false;
+    if (INCOMPATIBLE_OS_PARAM_REGEX.test(parsed.search)) return false;
+    return true;
+  }
+  function isValidTargetUposHost(host) {
+    const cleaned = host.trim().toLowerCase().replace(/\.+$/, "");
+    if (!cleaned || PCDN_HOST_REGEX.test(cleaned)) return false;
+    return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned) || UPOS_OVERSEAS_MIRROR_REGEX.test(cleaned);
+  }
+  function swapUposHost(rawUrl, targetHost) {
+    if (!isHostSwappableUposUrl(rawUrl)) return null;
+    const cleanedHost = targetHost.trim().toLowerCase().replace(/\.+$/, "");
+    if (!isValidTargetUposHost(cleanedHost)) return null;
+    const parsed = parseStreamUrl(rawUrl);
+    if (!parsed) return null;
+    return `https://${cleanedHost}${parsed.pathname}${parsed.search}`;
+  }
+  function optimizeUrlList(baseUrl, backupUrls, options = {}) {
+    const allowHostSwap = options.allowHostSwap !== false;
+    const rawInputs = [];
+    if (typeof baseUrl === "string" && baseUrl.trim().length > 0) {
+      rawInputs.push(baseUrl.trim());
+    }
+    for (const u of backupUrls) {
+      if (typeof u === "string" && u.trim().length > 0) {
+        rawInputs.push(u.trim());
+      }
+    }
+    if (rawInputs.length === 0) {
+      return { baseUrl, backupUrls: [...backupUrls], changed: false };
+    }
+    const dedupedOriginals = [];
+    const seenOrig = /* @__PURE__ */ new Set();
+    for (const u of rawInputs) {
+      if (!seenOrig.has(u)) {
+        seenOrig.add(u);
+        dedupedOriginals.push(u);
+      }
+    }
+    const preferredList = [];
+    const preferredRank = /* @__PURE__ */ new Map();
+    for (const rawHost of options.preferredHosts ?? []) {
+      const cleaned = rawHost.trim().toLowerCase().replace(/\.+$/, "");
+      if (isValidTargetUposHost(cleaned) && !preferredRank.has(cleaned)) {
+        preferredRank.set(cleaned, preferredList.length);
+        preferredList.push(cleaned);
+      }
+    }
+    let swappableTemplate = null;
+    for (const u of dedupedOriginals) {
+      if (isHostSwappableUposUrl(u)) {
+        if (!swappableTemplate || classifyStreamUrl(u) === "mirror_domestic") {
+          swappableTemplate = u;
+          if (classifyStreamUrl(u) === "mirror_domestic") break;
+        }
+      }
+    }
+    const indexedOriginals = dedupedOriginals.map((url, idx) => {
+      const parsed = parseStreamUrl(url);
+      const host = parsed?.host ?? "";
+      const tier = parsed ? classifyCdnHost(parsed.host, parsed.search) : "other";
+      const prefIdx = preferredRank.has(host) ? preferredRank.get(host) : Number.MAX_SAFE_INTEGER;
+      return { url, idx, host, tier, prefIdx };
+    });
+    indexedOriginals.sort((a, b) => {
+      if (a.prefIdx !== b.prefIdx) return a.prefIdx - b.prefIdx;
+      const tw = TIER_WEIGHT[a.tier] - TIER_WEIGHT[b.tier];
+      if (tw !== 0) return tw;
+      return a.idx - b.idx;
+    });
+    const finalUrls = [];
+    const finalSeen = /* @__PURE__ */ new Set();
+    const addUrl = (u) => {
+      if (!finalSeen.has(u)) {
+        finalSeen.add(u);
+        finalUrls.push(u);
+      }
+    };
+    if (allowHostSwap && swappableTemplate && preferredList.length > 0) {
+      const bestHost = preferredList[0];
+      const existingBest = indexedOriginals.find(
+        (item) => item.host === bestHost && isHostSwappableUposUrl(item.url)
+      );
+      if (existingBest) {
+        addUrl(existingBest.url);
+      } else {
+        const swapped = swapUposHost(swappableTemplate, bestHost);
+        if (swapped) {
+          addUrl(swapped);
+        }
+      }
+      if (preferredList.length > 1) {
+        const secondHost = preferredList[1];
+        const existingSecond = indexedOriginals.find(
+          (item) => item.host === secondHost && isHostSwappableUposUrl(item.url)
+        );
+        if (existingSecond) {
+          addUrl(existingSecond.url);
+        } else {
+          const swappedSecond = swapUposHost(swappableTemplate, secondHost);
+          if (swappedSecond) {
+            addUrl(swappedSecond);
+          }
+        }
+      }
+    }
+    for (const item of indexedOriginals) {
+      addUrl(item.url);
+    }
+    const nextBaseUrl = finalUrls[0];
+    const nextBackupUrls = finalUrls.slice(1);
+    const origChanged = nextBaseUrl !== baseUrl || nextBackupUrls.length !== backupUrls.length || nextBackupUrls.some((u, i) => u !== backupUrls[i]);
+    return {
+      baseUrl: nextBaseUrl,
+      backupUrls: nextBackupUrls,
+      changed: origChanged
+    };
+  }
+  function optimizeJsonMediaItem(item, options) {
+    const hasCamelBase = typeof item.baseUrl === "string";
+    const hasSnakeBase = typeof item.base_url === "string";
+    const hasUrl = typeof item.url === "string";
+    const baseUrl = hasCamelBase ? item.baseUrl : hasSnakeBase ? item.base_url : hasUrl ? item.url : "";
+    const camelBackups = Array.isArray(item.backupUrl) ? item.backupUrl.filter((u) => typeof u === "string") : null;
+    const snakeBackups = Array.isArray(item.backup_url) ? item.backup_url.filter((u) => typeof u === "string") : null;
+    const origBackups = camelBackups ?? snakeBackups ?? [];
+    if (!baseUrl && origBackups.length === 0) {
+      return false;
+    }
+    const res = optimizeUrlList(baseUrl, origBackups, options);
+    if (!res.changed) {
+      return false;
+    }
+    if (hasCamelBase) item.baseUrl = res.baseUrl;
+    if (hasSnakeBase) item.base_url = res.baseUrl;
+    if (hasUrl && !hasCamelBase && !hasSnakeBase) item.url = res.baseUrl;
+    if (camelBackups !== null) item.backupUrl = res.backupUrls;
+    if (snakeBackups !== null) item.backup_url = res.backupUrls;
+    if (camelBackups === null && snakeBackups === null && res.backupUrls.length > 0) {
+      if (hasCamelBase) item.backupUrl = res.backupUrls;
+      else item.backup_url = res.backupUrls;
+    }
+    return true;
+  }
+  function collectJsonMediaContainers(json) {
+    const containers = [];
+    const data = json.data;
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      containers.push(data);
+    }
+    const result = json.result;
+    if (result && typeof result === "object" && !Array.isArray(result)) {
+      const resObj = result;
+      containers.push(resObj);
+      const vi = resObj.video_info;
+      if (vi && typeof vi === "object" && !Array.isArray(vi)) {
+        containers.push(vi);
+      }
+    }
+    return containers;
+  }
+  function collectJsonStreamItems(json) {
+    const items = [];
+    for (const container of collectJsonMediaContainers(json)) {
+      const dash = container.dash;
+      if (dash && typeof dash === "object" && !Array.isArray(dash)) {
+        const dashObj = dash;
+        for (const key of ["video", "audio"]) {
+          const arr = dashObj[key];
+          if (Array.isArray(arr)) {
+            for (const el of arr) {
+              if (el && typeof el === "object" && !Array.isArray(el)) {
+                items.push(el);
+              }
+            }
+          }
+        }
+        const dolby = dashObj.dolby;
+        if (dolby && typeof dolby === "object" && !Array.isArray(dolby)) {
+          const dolbyAudio = dolby.audio;
+          if (Array.isArray(dolbyAudio)) {
+            for (const el of dolbyAudio) {
+              if (el && typeof el === "object" && !Array.isArray(el)) {
+                items.push(el);
+              }
+            }
+          }
+        }
+        const flac = dashObj.flac;
+        if (flac && typeof flac === "object" && !Array.isArray(flac)) {
+          const flacAudio = flac.audio;
+          if (flacAudio && typeof flacAudio === "object" && !Array.isArray(flacAudio)) {
+            items.push(flacAudio);
+          }
+        }
+      }
+      const durl = container.durl;
+      if (Array.isArray(durl)) {
+        for (const el of durl) {
+          if (el && typeof el === "object" && !Array.isArray(el)) {
+            items.push(el);
+          }
+        }
+      }
+    }
+    return items;
+  }
+  function findSampleUposUrlFromJson(json) {
+    for (const item of collectJsonStreamItems(json)) {
+      for (const key of ["baseUrl", "base_url", "url"]) {
+        const v = item[key];
+        if (typeof v === "string" && isHostSwappableUposUrl(v)) {
+          return v;
+        }
+      }
+      for (const key of ["backupUrl", "backup_url"]) {
+        const arr = item[key];
+        if (Array.isArray(arr)) {
+          for (const u of arr) {
+            if (typeof u === "string" && isHostSwappableUposUrl(u)) {
+              return u;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+  function optimizePlayUrlJson(json, options = {}) {
+    let changed = false;
+    for (const item of collectJsonStreamItems(json)) {
+      if (optimizeJsonMediaItem(item, options)) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   // src/sponsorblock/categories.ts
   var DEFAULT_BSB_CATEGORIES = [
     "sponsor",
@@ -29,6 +359,9 @@
     bsbDanmakuHint: true,
     bsbReturnJump: false,
     bsbNotify: true,
+    enableCdnOptimize: true,
+    cdnPreference: "auto",
+    cdnCacheTtlMinutes: 30,
     logLevel: "warn"
   };
   var KNOWN_KEYS = /* @__PURE__ */ new Set([
@@ -43,6 +376,9 @@
     "bsbDanmakuHint",
     "bsbReturnJump",
     "bsbNotify",
+    "enableCdnOptimize",
+    "cdnPreference",
+    "cdnCacheTtl",
     "logLevel"
   ]);
   var LOG_PRIORITY = {
@@ -89,6 +425,30 @@
     const s = parseString(value, fallback).toLowerCase();
     if (s === "off" || s === "error" || s === "warn" || s === "info" || s === "debug") {
       return s;
+    }
+    return fallback;
+  }
+  function parseCdnPreference(value, fallback) {
+    const s = parseString(value, fallback).toLowerCase();
+    if (s === "auto" || s === "ali" || s === "cos" || s === "hw" || s === "bos" || s === "aliov" || s === "cosov") {
+      return s;
+    }
+    return fallback;
+  }
+  function parseCdnCacheTtlMinutes(value, fallback) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      const rounded = Math.floor(value);
+      if (rounded >= 1 && rounded <= 1440) return rounded;
+      return fallback;
+    }
+    if (typeof value === "string") {
+      const cleaned = stripQuotes(value);
+      if (!cleaned || isTemplatePlaceholder(cleaned)) return fallback;
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed)) {
+        const rounded = Math.floor(parsed);
+        if (rounded >= 1 && rounded <= 1440) return rounded;
+      }
     }
     return fallback;
   }
@@ -202,6 +562,9 @@
       bsbDanmakuHint: parseBool(map.bsbDanmakuHint, DEFAULT_CONFIG.bsbDanmakuHint),
       bsbReturnJump: parseBool(map.bsbReturnJump, DEFAULT_CONFIG.bsbReturnJump),
       bsbNotify: parseBool(map.bsbNotify, DEFAULT_CONFIG.bsbNotify),
+      enableCdnOptimize: parseBool(map.enableCdnOptimize, DEFAULT_CONFIG.enableCdnOptimize),
+      cdnPreference: parseCdnPreference(map.cdnPreference, DEFAULT_CONFIG.cdnPreference),
+      cdnCacheTtlMinutes: parseCdnCacheTtlMinutes(map.cdnCacheTtl, DEFAULT_CONFIG.cdnCacheTtlMinutes),
       logLevel: parseLogLevel(map.logLevel, DEFAULT_CONFIG.logLevel)
     };
   }
@@ -224,16 +587,302 @@
       error: (m, d) => emit("error", m, d)
     };
   }
+  function isLoonRuntime() {
+    return typeof $loon !== "undefined";
+  }
+  function getHttpTimeoutValue(timeoutMs = 3e3) {
+    return isLoonRuntime() ? timeoutMs : Math.max(1, Math.ceil(timeoutMs / 1e3));
+  }
+  function httpGet(url, headers = {}, timeoutMs = 3e3) {
+    return new Promise((resolve) => {
+      if (typeof $httpClient === "undefined" || typeof $httpClient.get !== "function") {
+        resolve({ status: 0, headers: {}, body: "", error: "$httpClient is unavailable" });
+        return;
+      }
+      const opts = {
+        url,
+        headers,
+        timeout: getHttpTimeoutValue(timeoutMs)
+      };
+      const timers = globalThis;
+      let settled = false;
+      let timer;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0 && typeof timers.clearTimeout === "function") {
+          try {
+            timers.clearTimeout(timer);
+          } catch {
+          }
+        }
+        resolve(result);
+      };
+      if (typeof timers.setTimeout === "function" && timeoutMs > 0) {
+        try {
+          timer = timers.setTimeout(() => {
+            finish({
+              status: 0,
+              headers: {},
+              body: "",
+              error: `HTTP request timed out after ${timeoutMs}ms`
+            });
+          }, timeoutMs + 50);
+        } catch {
+          timer = void 0;
+        }
+      }
+      try {
+        $httpClient.get(opts, (error, response, data) => {
+          if (error) {
+            finish({
+              status: response?.status ?? response?.statusCode ?? 0,
+              headers: response?.headers ?? {},
+              body: typeof data === "string" ? data : "",
+              error: error instanceof Error ? error.message : String(error)
+            });
+            return;
+          }
+          finish({
+            status: response?.status ?? response?.statusCode ?? 0,
+            headers: response?.headers ?? {},
+            body: typeof data === "string" ? data : ""
+          });
+        });
+      } catch (err) {
+        finish({
+          status: 0,
+          headers: {},
+          body: "",
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    });
+  }
+  function storeRead(key) {
+    try {
+      if (typeof $persistentStore === "undefined" || typeof $persistentStore.read !== "function") {
+        return null;
+      }
+      const val = $persistentStore.read(key);
+      return typeof val === "string" ? val : null;
+    } catch {
+      return null;
+    }
+  }
+  function storeWrite(key, value) {
+    try {
+      if (typeof $persistentStore === "undefined" || typeof $persistentStore.write !== "function") {
+        return false;
+      }
+      return Boolean($persistentStore.write(value, key));
+    } catch {
+      return false;
+    }
+  }
+  function storeDelete(key) {
+    try {
+      if (typeof $persistentStore === "undefined" || typeof $persistentStore.write !== "function") {
+        return false;
+      }
+      return Boolean($persistentStore.write(null, key));
+    } catch {
+      return false;
+    }
+  }
   function safeDone(result) {
     if (typeof $done === "function") {
       $done(result ?? {});
     }
   }
 
-  // src/proto/wire.ts
-  var globalCodecs = globalThis;
-  var cachedEncoder = typeof globalCodecs.TextEncoder === "function" ? new globalCodecs.TextEncoder() : null;
-  var cachedDecoder = typeof globalCodecs.TextDecoder === "function" ? new globalCodecs.TextDecoder() : null;
+  // src/cdn/probe.ts
+  var CDN_CACHE_STORE_KEY = "bili:cdn:best:v1";
+  var CDN_PROBE_TIMEOUT_MS = 1200;
+  var CDN_FAIL_COOLDOWN_MS = 2 * 60 * 1e3;
+  var MAX_RANKED_HOSTS = 4;
+  var DEFAULT_AUTO_CDN_CANDIDATES = [
+    "upos-sz-mirrorali.bilivideo.com",
+    "upos-sz-mirroralib.bilivideo.com",
+    "upos-sz-mirrorcos.bilivideo.com",
+    "upos-sz-mirrorcosb.bilivideo.com",
+    "upos-sz-mirrorhw.bilivideo.com",
+    "upos-sz-mirrorhwb.bilivideo.com",
+    "upos-sz-mirror08c.bilivideo.com",
+    "upos-sz-mirrorbos.bilivideo.com"
+  ];
+  var CDN_PREFERENCE_HOSTS = {
+    ali: ["upos-sz-mirrorali.bilivideo.com", "upos-sz-mirroralib.bilivideo.com"],
+    cos: ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorcosb.bilivideo.com"],
+    hw: [
+      "upos-sz-mirrorhw.bilivideo.com",
+      "upos-sz-mirrorhwb.bilivideo.com",
+      "upos-sz-mirror08c.bilivideo.com"
+    ],
+    bos: ["upos-sz-mirrorbos.bilivideo.com", "upos-sz-mirrorbd.bilivideo.com"],
+    aliov: ["upos-sz-mirroraliov.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"],
+    cosov: ["upos-sz-mirrorcosov.bilivideo.com", "upos-sz-mirrorcos.bilivideo.com"]
+  };
+  function readCdnCache(ttlMs, now = Date.now()) {
+    const raw = storeRead(CDN_CACHE_STORE_KEY);
+    if (!raw) {
+      return { hit: false, inCooldown: false, record: null };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        storeDelete(CDN_CACHE_STORE_KEY);
+        return { hit: false, inCooldown: false, record: null };
+      }
+      const rec = parsed;
+      if (typeof rec.cooldownUntil === "number" && Number.isFinite(rec.cooldownUntil) && rec.cooldownUntil > now && rec.cooldownUntil - now <= CDN_FAIL_COOLDOWN_MS + 5e3) {
+        return {
+          hit: false,
+          inCooldown: true,
+          record: {
+            bestHost: "",
+            rankedHosts: [],
+            latencies: {},
+            ts: typeof rec.ts === "number" ? rec.ts : now,
+            cooldownUntil: rec.cooldownUntil
+          }
+        };
+      }
+      if (typeof rec.bestHost === "string" && isValidTargetUposHost(rec.bestHost) && Array.isArray(rec.rankedHosts) && typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts <= now + 5e3 && now - rec.ts < ttlMs) {
+        const rankedHosts = rec.rankedHosts.filter(
+          (h) => typeof h === "string" && isValidTargetUposHost(h)
+        );
+        if (rankedHosts.length > 0) {
+          const latencies = {};
+          if (rec.latencies && typeof rec.latencies === "object" && !Array.isArray(rec.latencies)) {
+            for (const [k, v] of Object.entries(rec.latencies)) {
+              if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+                latencies[k] = v;
+              }
+            }
+          }
+          return {
+            hit: true,
+            inCooldown: false,
+            record: {
+              bestHost: rankedHosts[0],
+              rankedHosts,
+              latencies,
+              ts: rec.ts
+            }
+          };
+        }
+      }
+    } catch {
+      storeDelete(CDN_CACHE_STORE_KEY);
+    }
+    return { hit: false, inCooldown: false, record: null };
+  }
+  function writeCdnCache(record) {
+    return storeWrite(CDN_CACHE_STORE_KEY, JSON.stringify(record));
+  }
+  function writeCdnFailureCooldown(now) {
+    writeCdnCache({
+      bestHost: "",
+      rankedHosts: [],
+      latencies: {},
+      ts: now,
+      cooldownUntil: now + CDN_FAIL_COOLDOWN_MS
+    });
+  }
+  function isReachableRootProbeStatus(status) {
+    return status >= 200 && status < 500 || status === 959;
+  }
+  function isPlayableRangeProbeStatus(status) {
+    return status === 200 || status === 206;
+  }
+  async function probeSingleHost(host, sampleUposUrl, timeoutMs) {
+    const swappedUrl = sampleUposUrl ? swapUposHost(sampleUposUrl, host) : null;
+    const probeUrl = swappedUrl ?? `https://${host}/`;
+    const headers = swappedUrl ? {
+      Referer: "https://www.bilibili.com",
+      Range: "bytes=0-0"
+    } : {
+      Referer: "https://www.bilibili.com"
+    };
+    const startedAt = Date.now();
+    const res = await httpGet(probeUrl, headers, timeoutMs);
+    if (res.error) {
+      return null;
+    }
+    const ok = swappedUrl ? isPlayableRangeProbeStatus(res.status) : isReachableRootProbeStatus(res.status);
+    if (!ok) {
+      return null;
+    }
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    return { host, latencyMs };
+  }
+  async function resolvePreferredCdnHosts(config, logger, options = {}) {
+    if (!config.enableCdnOptimize) {
+      return [];
+    }
+    if (config.cdnPreference !== "auto") {
+      const manual = CDN_PREFERENCE_HOSTS[config.cdnPreference];
+      return manual ? [...manual] : [];
+    }
+    const now = options.now ?? Date.now();
+    const ttlMs = Math.max(6e4, config.cdnCacheTtlMinutes * 60 * 1e3);
+    const cached = readCdnCache(ttlMs, now);
+    if (cached.hit && cached.record) {
+      logger.debug(
+        `CDN cache hit: best=${cached.record.bestHost} (${cached.record.latencies[cached.record.bestHost] ?? "?"}ms)`
+      );
+      return [...cached.record.rankedHosts];
+    }
+    if (cached.inCooldown) {
+      logger.debug("CDN auto-probe in failure cooldown; using static tier ordering");
+      return [];
+    }
+    const sampleUrl = options.sampleUposUrl && isHostSwappableUposUrl(options.sampleUposUrl) ? options.sampleUposUrl : null;
+    const rawCandidates = options.candidates ?? DEFAULT_AUTO_CDN_CANDIDATES;
+    const candidates = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const h of rawCandidates) {
+      const cleaned = h.trim().toLowerCase().replace(/\.+$/, "");
+      if (isValidTargetUposHost(cleaned) && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        candidates.push(cleaned);
+      }
+    }
+    if (candidates.length === 0) {
+      return [];
+    }
+    const timeoutMs = options.timeoutMs ?? CDN_PROBE_TIMEOUT_MS;
+    const probeResults = await Promise.all(
+      candidates.map((host) => probeSingleHost(host, sampleUrl, timeoutMs))
+    );
+    const reachable = probeResults.filter(
+      (item) => item !== null
+    );
+    if (reachable.length === 0) {
+      logger.warn("CDN auto-probe found no reachable mirror nodes; entering 2m cooldown");
+      writeCdnFailureCooldown(now);
+      return [];
+    }
+    reachable.sort((a, b) => a.latencyMs - b.latencyMs);
+    const top = reachable.slice(0, MAX_RANKED_HOSTS);
+    const rankedHosts = top.map((r) => r.host);
+    const latencies = {};
+    for (const r of top) {
+      latencies[r.host] = r.latencyMs;
+    }
+    const record = {
+      bestHost: rankedHosts[0],
+      rankedHosts,
+      latencies,
+      ts: now
+    };
+    writeCdnCache(record);
+    logger.info(
+      `CDN auto-selected ${record.bestHost} (${latencies[record.bestHost]}ms; ${reachable.length}/${candidates.length} reachable)`
+    );
+    return rankedHosts;
+  }
 
   // src/handlers/comment.ts
   var COMMERCIAL_URL_PATTERN = /(?:b23\.tv\/(?:cm|mall)|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
@@ -482,7 +1131,7 @@
   }
 
   // src/entries/bilibili.json.ts
-  function main() {
+  async function main() {
     const config = parseArguments(typeof $argument !== "undefined" ? $argument : void 0);
     const logger = createLogger(config.logLevel, "BiliJson");
     try {
@@ -535,6 +1184,19 @@
           changed = handleReplyJson(json);
           if (changed) logger.info("Cleaned comment top ads (JSON)");
         }
+      } else if (/\/(?:x\/player\/(?:wbi\/)?playurl|pgc\/player\/(?:web|api)\/playurl)(?:\?|$)/.test(url)) {
+        if (config.enableCdnOptimize) {
+          const sampleUrl = findSampleUposUrlFromJson(json);
+          const preferredHosts = await resolvePreferredCdnHosts(config, logger, {
+            sampleUposUrl: sampleUrl
+          });
+          changed = optimizePlayUrlJson(json, { preferredHosts });
+          if (changed) {
+            logger.info(
+              `Optimized JSON playurl CDN streams${preferredHosts[0] ? ` (preferred=${preferredHosts[0]})` : ""}`
+            );
+          }
+        }
       }
       if (changed) {
         safeDone({ body: JSON.stringify(json) });
@@ -545,5 +1207,11 @@
     }
     safeDone({});
   }
-  main();
+  main().catch((err) => {
+    try {
+      console.log(`[BiliJson][ERROR] Unhandled failure: ${String(err)}`);
+    } catch {
+    }
+    safeDone({});
+  });
 })();

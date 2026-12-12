@@ -1,10 +1,12 @@
+import { findSampleUposUrlFromJson, optimizePlayUrlJson } from '../cdn/optimizer.js';
+import { resolvePreferredCdnHosts } from '../cdn/probe.js';
 import { createLogger, parseArguments, safeDone } from '../loon/runtime.js';
 import { handleReplyJson } from '../handlers/comment.js';
 import { handleFeedIndexJson, handleFeedStoryJson } from '../handlers/feed.js';
 import { handleSplashJson } from '../handlers/splash.js';
 import { handleTeenagerJson } from '../handlers/teenager.js';
 
-function main(): void {
+async function main(): Promise<void> {
   const config = parseArguments(typeof $argument !== 'undefined' ? $argument : undefined);
   const logger = createLogger(config.logLevel, 'BiliJson');
 
@@ -62,6 +64,21 @@ function main(): void {
         changed = handleReplyJson(json);
         if (changed) logger.info('Cleaned comment top ads (JSON)');
       }
+    } else if (
+      /\/(?:x\/player\/(?:wbi\/)?playurl|pgc\/player\/(?:web|api)\/playurl)(?:\?|$)/.test(url)
+    ) {
+      if (config.enableCdnOptimize) {
+        const sampleUrl = findSampleUposUrlFromJson(json);
+        const preferredHosts = await resolvePreferredCdnHosts(config, logger, {
+          sampleUposUrl: sampleUrl,
+        });
+        changed = optimizePlayUrlJson(json, { preferredHosts });
+        if (changed) {
+          logger.info(
+            `Optimized JSON playurl CDN streams${preferredHosts[0] ? ` (preferred=${preferredHosts[0]})` : ''}`
+          );
+        }
+      }
     }
 
     if (changed) {
@@ -75,4 +92,11 @@ function main(): void {
   safeDone({});
 }
 
-main();
+main().catch((err) => {
+  try {
+    console.log(`[BiliJson][ERROR] Unhandled failure: ${String(err)}`);
+  } catch {
+    // ignore
+  }
+  safeDone({});
+});

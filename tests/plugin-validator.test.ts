@@ -26,13 +26,30 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
         'bsbCategories = select, "sponsor,selfpromo,intro,outro,interaction,preview", "sponsor,selfpromo", "sponsor"'
       );
       expect(content).toContain('bsbReturnJump = switch, false,');
+      expect(content).toContain('enableCdnOptimize = switch, true,');
+      expect(content).toContain(
+        'cdnPreference = select, "auto", "ali", "cos", "hw", "bos", "aliov", "cosov"'
+      );
+      expect(content).toContain('cdnCacheTtl = select, "30", "15", "60", "180"');
       if (filePath.endsWith('.lpx')) {
         expect(content).toContain(
           'argument={enableSponsorBlock,bsbServer,bsbCategories,bsbDanmakuHint,bsbReturnJump,bsbNotify,logLevel}'
         );
+        expect(content).toContain(
+          'argument={removePauseAd,enableCdnOptimize,cdnPreference,cdnCacheTtl,logLevel}'
+        );
+        expect(content).toContain(
+          'argument={enableCdnOptimize,cdnPreference,cdnCacheTtl,logLevel}'
+        );
       } else {
         expect(content).toContain(
           'argument=[enableSponsorBlock={enableSponsorBlock}&bsbServer={bsbServer}&bsbCategories={bsbCategories}&bsbDanmakuHint={bsbDanmakuHint}&bsbReturnJump={bsbReturnJump}&bsbNotify={bsbNotify}&logLevel={logLevel}]'
+        );
+        expect(content).toContain(
+          'argument=[removePauseAd={removePauseAd}&enableCdnOptimize={enableCdnOptimize}&cdnPreference={cdnPreference}&cdnCacheTtl={cdnCacheTtl}&logLevel={logLevel}]'
+        );
+        expect(content).toContain(
+          'argument=[enableCdnOptimize={enableCdnOptimize}&cdnPreference={cdnPreference}&cdnCacheTtl={cdnCacheTtl}&logLevel={logLevel}]'
         );
       }
     }
