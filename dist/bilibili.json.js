@@ -215,29 +215,65 @@
       changed: origChanged
     };
   }
+  function stringArraysEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
   function optimizeJsonMediaItem(item, options) {
     const hasCamelBase = typeof item.baseUrl === "string";
     const hasSnakeBase = typeof item.base_url === "string";
     const hasUrl = typeof item.url === "string";
-    const baseUrl = hasCamelBase ? item.baseUrl : hasSnakeBase ? item.base_url : hasUrl ? item.url : "";
-    const camelBackups = Array.isArray(item.backupUrl) ? item.backupUrl.filter((u) => typeof u === "string") : null;
-    const snakeBackups = Array.isArray(item.backup_url) ? item.backup_url.filter((u) => typeof u === "string") : null;
-    const origBackups = camelBackups ?? snakeBackups ?? [];
-    if (!baseUrl && origBackups.length === 0) {
+    const rawPrimaryUrls = [];
+    if (hasCamelBase && item.baseUrl.trim().length > 0) {
+      rawPrimaryUrls.push(item.baseUrl.trim());
+    }
+    if (hasSnakeBase && item.base_url.trim().length > 0) {
+      rawPrimaryUrls.push(item.base_url.trim());
+    }
+    if (hasUrl && item.url.trim().length > 0) {
+      rawPrimaryUrls.push(item.url.trim());
+    }
+    const camelBackups = Array.isArray(item.backupUrl) ? item.backupUrl.filter((u) => typeof u === "string" && u.trim().length > 0) : null;
+    const snakeBackups = Array.isArray(item.backup_url) ? item.backup_url.filter((u) => typeof u === "string" && u.trim().length > 0) : null;
+    const primaryBaseUrl = rawPrimaryUrls[0] ?? "";
+    const mergedBackups = [];
+    const seenBackups = /* @__PURE__ */ new Set();
+    const pushBackup = (u) => {
+      const trimmed = u.trim();
+      if (trimmed && !seenBackups.has(trimmed)) {
+        seenBackups.add(trimmed);
+        mergedBackups.push(trimmed);
+      }
+    };
+    for (let i = 1; i < rawPrimaryUrls.length; i += 1) {
+      pushBackup(rawPrimaryUrls[i]);
+    }
+    if (camelBackups !== null) {
+      for (const u of camelBackups) pushBackup(u);
+    }
+    if (snakeBackups !== null) {
+      for (const u of snakeBackups) pushBackup(u);
+    }
+    if (!primaryBaseUrl && mergedBackups.length === 0) {
       return false;
     }
-    const res = optimizeUrlList(baseUrl, origBackups, options);
-    if (!res.changed) {
+    const res = optimizeUrlList(primaryBaseUrl, mergedBackups, options);
+    const needsBaseWrite = hasCamelBase && item.baseUrl !== res.baseUrl || hasSnakeBase && item.base_url !== res.baseUrl || hasUrl && item.url !== res.baseUrl;
+    const needsBackupWrite = camelBackups !== null && !stringArraysEqual(camelBackups, res.backupUrls) || snakeBackups !== null && !stringArraysEqual(snakeBackups, res.backupUrls) || camelBackups === null && snakeBackups === null && res.backupUrls.length > 0;
+    if (!res.changed && !needsBaseWrite && !needsBackupWrite) {
       return false;
     }
     if (hasCamelBase) item.baseUrl = res.baseUrl;
     if (hasSnakeBase) item.base_url = res.baseUrl;
-    if (hasUrl && !hasCamelBase && !hasSnakeBase) item.url = res.baseUrl;
-    if (camelBackups !== null) item.backupUrl = res.backupUrls;
-    if (snakeBackups !== null) item.backup_url = res.backupUrls;
+    if (hasUrl) item.url = res.baseUrl;
+    if (camelBackups !== null) item.backupUrl = [...res.backupUrls];
+    if (snakeBackups !== null) item.backup_url = [...res.backupUrls];
     if (camelBackups === null && snakeBackups === null && res.backupUrls.length > 0) {
-      if (hasCamelBase) item.backupUrl = res.backupUrls;
-      else item.backup_url = res.backupUrls;
+      if (hasCamelBase) item.backupUrl = [...res.backupUrls];
+      else item.backup_url = [...res.backupUrls];
     }
     return true;
   }

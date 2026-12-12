@@ -2,6 +2,7 @@ import {
   decodeFields,
   encodeFields,
   getLastString,
+  makeMessageField,
   makeStringField,
   mapNestedMessageFields,
   WIRE_TYPE_BYTES,
@@ -306,6 +307,69 @@ export function optimizeUrlList(
   };
 }
 
+/**
+ * Merges all `wireType === WIRE_TYPE_BYTES` occurrences of a singular embedded message field
+ * in wire order (Protobuf `Message::MergeFrom` semantics), preserving any same-field-number
+ * fields with non-bytes wire types untouched.
+ * Returns `null` if no bytes occurrences exist or if any occurrence fails protobuf decoding.
+ */
+function getMergedSingularMessageFields(
+  fields: readonly ProtoField[],
+  fieldNumber: number
+): ProtoField[] | null {
+  const merged: ProtoField[] = [];
+  let count = 0;
+  for (const f of fields) {
+    if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+      count += 1;
+      if (f.bytes.length > 0) {
+        try {
+          merged.push(...decodeFields(f.bytes));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return count > 0 ? merged : null;
+}
+
+/**
+ * Transforms a singular embedded message field by first merging all `wireType === WIRE_TYPE_BYTES`
+ * wire occurrences in wire order, running `transformer` once on the merged field list, and
+ * replacing only the `wireType === WIRE_TYPE_BYTES` occurrences with the single transformed message
+ * (leaving all non-bytes fields with the same fieldNumber untouched byte-for-byte).
+ */
+function mapSingularMessageField(
+  fields: readonly ProtoField[],
+  fieldNumber: number,
+  transformer: (merged: ProtoField[]) => { fields: ProtoField[]; changed: boolean }
+): { fields: ProtoField[]; changed: boolean } {
+  const merged = getMergedSingularMessageFields(fields, fieldNumber);
+  if (merged === null) {
+    return { fields: fields as ProtoField[], changed: false };
+  }
+
+  const res = transformer(merged);
+  if (!res.changed) {
+    return { fields: fields as ProtoField[], changed: false };
+  }
+
+  const next: ProtoField[] = [];
+  let replaced = false;
+  for (const f of fields) {
+    if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
+      if (!replaced) {
+        next.push(makeMessageField(fieldNumber, res.fields));
+        replaced = true;
+      }
+    } else {
+      next.push(f);
+    }
+  }
+  return { fields: next, changed: true };
+}
+
 function optimizeProtoUrlPair(
   fields: ProtoField[],
   baseFieldNum: number,
@@ -330,18 +394,18 @@ function optimizeProtoUrlPair(
     return { fields, changed: false };
   }
 
-  // Rebuild field list preserving all unrelated and unknown fields in order
+  // Rebuild field list preserving all unrelated, unknown, and non-bytes (wireType !== 2) fields in order
   const next: ProtoField[] = [];
   let insertedBase = false;
   let insertedBackups = false;
 
   for (const f of fields) {
-    if (f.fieldNumber === baseFieldNum) {
+    if (f.fieldNumber === baseFieldNum && f.wireType === WIRE_TYPE_BYTES) {
       if (!insertedBase) {
         next.push(makeStringField(baseFieldNum, res.baseUrl));
         insertedBase = true;
       }
-    } else if (f.fieldNumber === backupFieldNum) {
+    } else if (f.fieldNumber === backupFieldNum && f.wireType === WIRE_TYPE_BYTES) {
       if (!insertedBackups) {
         for (const bu of res.backupUrls) {
           next.push(makeStringField(backupFieldNum, bu));
@@ -396,26 +460,27 @@ function optimizeVodOrVideoInfoFields(
   let fields = vodFields;
   let changed = false;
 
-  // Field 5: repeated Stream stream_list
+  // Field 5: repeated Stream stream_list (each Stream entry processed independently;
+  // singular oneof branches inside a Stream are merged before optimizing)
   const streamRes = mapNestedMessageFields(fields, 5, (streamFields) => {
     let cur = streamFields;
     let sc = false;
-    // Field 2: DashVideo dash_video
-    const dv = mapNestedMessageFields(cur, 2, (f) => optimizeDashVideoFields(f, options));
+    // Field 2: singular DashVideo dash_video
+    const dv = mapSingularMessageField(cur, 2, (f) => optimizeDashVideoFields(f, options));
     if (dv.changed) {
       cur = dv.fields;
       sc = true;
     }
-    // Field 3: SegmentVideo segment_video -> Field 1: repeated ResponseUrl segment
-    const sv = mapNestedMessageFields(cur, 3, (segVidFields) =>
+    // Field 3: singular SegmentVideo segment_video -> Field 1: repeated ResponseUrl segment
+    const sv = mapSingularMessageField(cur, 3, (segVidFields) =>
       mapNestedMessageFields(segVidFields, 1, (f) => optimizeResponseUrlFields(f, options))
     );
     if (sv.changed) {
       cur = sv.fields;
       sc = true;
     }
-    // Field 4: MultiDashVideo multi_dash_video -> Field 1: repeated DashVideo dash_videos
-    const mdv = mapNestedMessageFields(cur, 4, (multiFields) =>
+    // Field 4: singular MultiDashVideo multi_dash_video -> Field 1: repeated DashVideo dash_videos
+    const mdv = mapSingularMessageField(cur, 4, (multiFields) =>
       mapNestedMessageFields(multiFields, 1, (f) => optimizeDashVideoFields(f, options))
     );
     if (mdv.changed) {
@@ -436,8 +501,8 @@ function optimizeVodOrVideoInfoFields(
     changed = true;
   }
 
-  // Field 7: DolbyItem dolby -> Field 2: repeated DashItem audio
-  const dolbyRes = mapNestedMessageFields(fields, 7, (dolbyFields) =>
+  // Field 7: singular DolbyItem dolby -> Field 2: repeated DashItem audio
+  const dolbyRes = mapSingularMessageField(fields, 7, (dolbyFields) =>
     mapNestedMessageFields(dolbyFields, 2, (f) => optimizeDashItemFields(f, options))
   );
   if (dolbyRes.changed) {
@@ -445,9 +510,9 @@ function optimizeVodOrVideoInfoFields(
     changed = true;
   }
 
-  // Field 9: LossLessItem loss_less_item -> Field 2: DashItem audio
-  const flacRes = mapNestedMessageFields(fields, 9, (flacFields) =>
-    mapNestedMessageFields(flacFields, 2, (f) => optimizeDashItemFields(f, options))
+  // Field 9: singular LossLessItem loss_less_item -> Field 2: singular DashItem audio
+  const flacRes = mapSingularMessageField(fields, 9, (flacFields) =>
+    mapSingularMessageField(flacFields, 2, (f) => optimizeDashItemFields(f, options))
   );
   if (flacRes.changed) {
     fields = flacRes.fields;
@@ -459,7 +524,7 @@ function optimizeVodOrVideoInfoFields(
 
 /**
  * Optimizes stream CDN URLs inside gRPC `PlayViewUniteReply`, `app.playurl.v1.PlayViewReply`,
- * and `pgc.gateway.player.v2.PlayViewReply` (all share Root Field 1 = VodInfo / VideoInfo).
+ * and `pgc.gateway.player.v2.PlayViewReply` (all share singular Root Field 1 = VodInfo / VideoInfo).
  */
 export function optimizePlayViewGrpcPayload(
   payload: Uint8Array,
@@ -468,8 +533,8 @@ export function optimizePlayViewGrpcPayload(
   if (payload.length === 0) return { payload, changed: false };
   try {
     const rootFields = decodeFields(payload);
-    // Root field 1: vod_info (PlayViewUniteReply) / video_info (PlayViewReply)
-    const res = mapNestedMessageFields(rootFields, 1, (vodFields) =>
+    // Singular Root field 1: vod_info (PlayViewUniteReply) / video_info (PlayViewReply)
+    const res = mapSingularMessageField(rootFields, 1, (vodFields) =>
       optimizeVodOrVideoInfoFields(vodFields, options)
     );
     if (!res.changed) {
@@ -497,33 +562,82 @@ function findSwappableUrlInProtoFields(
   return null;
 }
 
+function collectRepeatedMessageFields(
+  fields: readonly ProtoField[],
+  fieldNumber: number
+): ProtoField[][] {
+  const list: ProtoField[][] = [];
+  for (const f of fields) {
+    if (f.fieldNumber === fieldNumber && f.wireType === WIRE_TYPE_BYTES && f.bytes && f.bytes.length > 0) {
+      try {
+        list.push(decodeFields(f.bytes));
+      } catch {
+        // Ignore malformed individual entry
+      }
+    }
+  }
+  return list;
+}
+
 /**
  * Extracts a single real swappable UPOS `/upgcxcode/` URL from a PlayView/PlayViewUnite gRPC reply
  * so the auto-probe can verify real HTTP 206 playability + RTT across candidate mirrors.
+ * Traverses the full media hierarchy (DashAudio, Dolby, LossLess, DashVideo, SegmentVideo.ResponseUrl,
+ * MultiDashVideo) with singular message merging aligned with `optimizePlayViewGrpcPayload`.
  */
 export function findSampleUposUrlFromGrpc(payload: Uint8Array): string | null {
   if (payload.length === 0) return null;
   try {
     const root = decodeFields(payload);
-    for (const f1 of root) {
-      if (f1.fieldNumber !== 1 || f1.wireType !== WIRE_TYPE_BYTES || !f1.bytes) continue;
-      const vod = decodeFields(f1.bytes);
-      // Prefer dash_audio (small media file) or stream_list dash_video
-      for (const f of vod) {
-        if (f.fieldNumber === 6 && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
-          const found = findSwappableUrlInProtoFields(decodeFields(f.bytes), 2, 3);
+    const vod = getMergedSingularMessageFields(root, 1);
+    if (!vod) return null;
+
+    // 1. Prefer dash_audio (field 6, repeated DashItem)
+    for (const audioFields of collectRepeatedMessageFields(vod, 6)) {
+      const found = findSwappableUrlInProtoFields(audioFields, 2, 3);
+      if (found) return found;
+    }
+
+    // 2. Dolby audio (field 7 singular DolbyItem -> field 2 repeated DashItem)
+    const dolbyFields = getMergedSingularMessageFields(vod, 7);
+    if (dolbyFields) {
+      for (const dolbyAudio of collectRepeatedMessageFields(dolbyFields, 2)) {
+        const found = findSwappableUrlInProtoFields(dolbyAudio, 2, 3);
+        if (found) return found;
+      }
+    }
+
+    // 3. LossLess / Hi-Res audio (field 9 singular LossLessItem -> field 2 singular DashItem)
+    const flacFields = getMergedSingularMessageFields(vod, 9);
+    if (flacFields) {
+      const flacAudio = getMergedSingularMessageFields(flacFields, 2);
+      if (flacAudio) {
+        const found = findSwappableUrlInProtoFields(flacAudio, 2, 3);
+        if (found) return found;
+      }
+    }
+
+    // 4. stream_list (field 5 repeated Stream -> singular DashVideo / SegmentVideo / MultiDashVideo)
+    for (const streamFields of collectRepeatedMessageFields(vod, 5)) {
+      const dashVideo = getMergedSingularMessageFields(streamFields, 2);
+      if (dashVideo) {
+        const found = findSwappableUrlInProtoFields(dashVideo, 1, 2);
+        if (found) return found;
+      }
+
+      const segmentVideo = getMergedSingularMessageFields(streamFields, 3);
+      if (segmentVideo) {
+        for (const respUrlFields of collectRepeatedMessageFields(segmentVideo, 1)) {
+          const found = findSwappableUrlInProtoFields(respUrlFields, 4, 5);
           if (found) return found;
         }
       }
-      for (const f of vod) {
-        if (f.fieldNumber === 5 && f.wireType === WIRE_TYPE_BYTES && f.bytes) {
-          const stream = decodeFields(f.bytes);
-          for (const sf of stream) {
-            if (sf.fieldNumber === 2 && sf.wireType === WIRE_TYPE_BYTES && sf.bytes) {
-              const found = findSwappableUrlInProtoFields(decodeFields(sf.bytes), 1, 2);
-              if (found) return found;
-            }
-          }
+
+      const multiDashVideo = getMergedSingularMessageFields(streamFields, 4);
+      if (multiDashVideo) {
+        for (const subDashVideo of collectRepeatedMessageFields(multiDashVideo, 1)) {
+          const found = findSwappableUrlInProtoFields(subDashVideo, 1, 2);
+          if (found) return found;
         }
       }
     }
@@ -531,6 +645,14 @@ export function findSampleUposUrlFromGrpc(payload: Uint8Array): string | null {
     return null;
   }
   return null;
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function optimizeJsonMediaItem(
@@ -541,40 +663,76 @@ function optimizeJsonMediaItem(
   const hasSnakeBase = typeof item.base_url === 'string';
   const hasUrl = typeof item.url === 'string';
 
-  const baseUrl = hasCamelBase
-    ? (item.baseUrl as string)
-    : hasSnakeBase
-      ? (item.base_url as string)
-      : hasUrl
-        ? (item.url as string)
-        : '';
+  // Collect ALL non-empty primary URL aliases in stable order so distinct alias values are never dropped
+  const rawPrimaryUrls: string[] = [];
+  if (hasCamelBase && (item.baseUrl as string).trim().length > 0) {
+    rawPrimaryUrls.push((item.baseUrl as string).trim());
+  }
+  if (hasSnakeBase && (item.base_url as string).trim().length > 0) {
+    rawPrimaryUrls.push((item.base_url as string).trim());
+  }
+  if (hasUrl && (item.url as string).trim().length > 0) {
+    rawPrimaryUrls.push((item.url as string).trim());
+  }
 
   const camelBackups = Array.isArray(item.backupUrl)
-    ? item.backupUrl.filter((u): u is string => typeof u === 'string')
+    ? item.backupUrl.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
     : null;
   const snakeBackups = Array.isArray(item.backup_url)
-    ? item.backup_url.filter((u): u is string => typeof u === 'string')
+    ? item.backup_url.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
     : null;
 
-  const origBackups = camelBackups ?? snakeBackups ?? [];
-  if (!baseUrl && origBackups.length === 0) {
+  const primaryBaseUrl = rawPrimaryUrls[0] ?? '';
+
+  // Merge extra distinct primary URLs + BOTH backupUrl and backup_url in stable order without losing any URL
+  const mergedBackups: string[] = [];
+  const seenBackups = new Set<string>();
+  const pushBackup = (u: string): void => {
+    const trimmed = u.trim();
+    if (trimmed && !seenBackups.has(trimmed)) {
+      seenBackups.add(trimmed);
+      mergedBackups.push(trimmed);
+    }
+  };
+  for (let i = 1; i < rawPrimaryUrls.length; i += 1) {
+    pushBackup(rawPrimaryUrls[i]!);
+  }
+  if (camelBackups !== null) {
+    for (const u of camelBackups) pushBackup(u);
+  }
+  if (snakeBackups !== null) {
+    for (const u of snakeBackups) pushBackup(u);
+  }
+
+  if (!primaryBaseUrl && mergedBackups.length === 0) {
     return false;
   }
 
-  const res = optimizeUrlList(baseUrl, origBackups, options);
-  if (!res.changed) {
+  const res = optimizeUrlList(primaryBaseUrl, mergedBackups, options);
+
+  const needsBaseWrite =
+    (hasCamelBase && item.baseUrl !== res.baseUrl) ||
+    (hasSnakeBase && item.base_url !== res.baseUrl) ||
+    (hasUrl && item.url !== res.baseUrl);
+
+  const needsBackupWrite =
+    (camelBackups !== null && !stringArraysEqual(camelBackups, res.backupUrls)) ||
+    (snakeBackups !== null && !stringArraysEqual(snakeBackups, res.backupUrls)) ||
+    (camelBackups === null && snakeBackups === null && res.backupUrls.length > 0);
+
+  if (!res.changed && !needsBaseWrite && !needsBackupWrite) {
     return false;
   }
 
   if (hasCamelBase) item.baseUrl = res.baseUrl;
   if (hasSnakeBase) item.base_url = res.baseUrl;
-  if (hasUrl && !hasCamelBase && !hasSnakeBase) item.url = res.baseUrl;
+  if (hasUrl) item.url = res.baseUrl;
 
-  if (camelBackups !== null) item.backupUrl = res.backupUrls;
-  if (snakeBackups !== null) item.backup_url = res.backupUrls;
+  if (camelBackups !== null) item.backupUrl = [...res.backupUrls];
+  if (snakeBackups !== null) item.backup_url = [...res.backupUrls];
   if (camelBackups === null && snakeBackups === null && res.backupUrls.length > 0) {
-    if (hasCamelBase) item.backupUrl = res.backupUrls;
-    else item.backup_url = res.backupUrls;
+    if (hasCamelBase) item.backupUrl = [...res.backupUrls];
+    else item.backup_url = [...res.backupUrls];
   }
 
   return true;
