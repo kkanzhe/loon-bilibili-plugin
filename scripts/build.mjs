@@ -12,7 +12,63 @@ const PLUGIN_DIR = path.join(ROOT_DIR, 'plugin');
 export const DEFAULT_PUBLIC_BASE_URL =
   'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist';
 
-function parseCliArgs(argv) {
+function hasUnsafeUrlPath(rawPath) {
+  if (/\\|%5c|%2f/i.test(rawPath)) return true;
+  let current = rawPath;
+  for (let round = 0; round < 6; round += 1) {
+    for (const seg of current.split('/')) {
+      const base = seg.split(';', 1)[0];
+      if (seg === '.' || seg === '..' || base === '.' || base === '..') {
+        return true;
+      }
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return true;
+    }
+    if (decoded === current) break;
+    current = decoded;
+  }
+  return false;
+}
+
+export function normalizeAndValidateHttpsBaseUrl(rawValue) {
+  if (typeof rawValue !== 'string') {
+    throw new Error('Missing --base-url value.');
+  }
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    throw new Error('Empty --base-url value.');
+  }
+  if (/[\s\\]/.test(trimmed)) {
+    throw new Error(`Invalid --base-url value (whitespace or backslash forbidden): ${rawValue}`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid --base-url URL: ${rawValue}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Invalid --base-url protocol (HTTPS required): ${rawValue}`);
+  }
+  if (parsed.username || parsed.password || trimmed.includes('@')) {
+    throw new Error(`Invalid --base-url value (credentials/userinfo forbidden): ${rawValue}`);
+  }
+  if (parsed.search || parsed.hash || trimmed.includes('?') || trimmed.includes('#')) {
+    throw new Error(`Invalid --base-url value (query string and fragment forbidden): ${rawValue}`);
+  }
+  const rawPathMatch = /^https:\/\/[^/?#]+(\/.*)?$/i.exec(trimmed);
+  const rawPath = rawPathMatch?.[1] ?? '';
+  if (rawPath && hasUnsafeUrlPath(rawPath)) {
+    throw new Error(`Invalid --base-url path (traversal segment forbidden): ${rawValue}`);
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+export function parseCliArgs(argv) {
   let baseUrl = DEFAULT_PUBLIC_BASE_URL;
   let explicitBaseUrl = false;
   let localMode = false;
@@ -21,7 +77,10 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === '--local') {
       localMode = true;
-    } else if (arg === '--base-url' && i + 1 < argv.length) {
+    } else if (arg === '--base-url') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('Missing value for --base-url.');
+      }
       baseUrl = argv[i + 1];
       explicitBaseUrl = true;
       i += 1;
@@ -38,13 +97,7 @@ function parseCliArgs(argv) {
     return { baseUrl: '' };
   }
 
-  if (baseUrl) {
-    baseUrl = baseUrl.trim().replace(/\/+$/, '');
-    if (!/^https?:\/\/[^/\s?#]+/i.test(baseUrl)) {
-      throw new Error(`Invalid --base-url value: ${baseUrl}`);
-    }
-  }
-  return { baseUrl };
+  return { baseUrl: normalizeAndValidateHttpsBaseUrl(baseUrl) };
 }
 
 const BANNER = `/*
@@ -361,7 +414,9 @@ async function main() {
   );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

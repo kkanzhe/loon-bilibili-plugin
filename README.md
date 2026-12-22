@@ -4,7 +4,7 @@
 
 ## 功能一览
 
-1. **移除开屏广告**：拦截 HTTP JSON（`/x/v2/splash/*`）与 gRPC（`Splash/List`）开屏请求，并将拉取间隔拉长至一年。
+1. **移除开屏广告**：拦截 HTTP JSON（`/x/v2/splash/*`，清空开屏列表并将拉取间隔 `min_interval` / `pull_interval` 拉长至 31536000 秒即一年）与 gRPC（`Splash/List`，返回空 `SplashReply` 消息）开屏请求。
 2. **移除青少年模式弹窗**：覆盖 gRPC（`Teenagers/ModeStatus`）与 HTTP JSON（`/x/v2/account/mode/status`、`/x/v2/account/teenagers/status`）。
 3. **移除主页流、动态与番剧/影视频道推广广告**：过滤首页推荐流（`/x/v2/feed/index`）、竖屏 Story（`/x/v2/feed/index/story`）、热门（`Popular/Index`）、动态（`DynAll` / `DynVideo`）、番剧/影视频道页付费提示横幅与活动推广 Banner（`/pgc/page/channel`、iPad `/ogv/page/v2/bangumi` & `/ogv/page/v2/cinema`、`TIP`/`TIP_V2`）、PGC 活动弹窗与 VIP 广告素材，保留正常视频与番剧卡片。
 4. **移除视频暂停与播放页广告**：清空暂停广告（`PlayPause`）、播完页广告（`ViewEndPage`）、免流推广（`TFInfo`），清理新版 `viewunite`（含 `AIRelateAsync` `AsyncModule` 与 `UGC_HEADLINE` 推广标签）/ 旧版 `view.v1`（含 iPad）播放页及关联推荐中的商业模块与卡片、番剧详情页纯会员促销文案（`/pgc/view/v2/app/season` `data.payment` 内促销字段，保留正常购片与用券引导）、播放器提示条（`PlayViewUnite`）以及弹幕商业活动浮层（`DmView`）。
@@ -69,19 +69,25 @@ Loon 属于网络层代理插件（非越狱 Tweak / 非 LSPosed Hook），**不
 
 ## 导入方式
 
-### GitHub 公开订阅与 Loon 一键安装（推荐）
+### GitHub 公开订阅与 Loon 导入方式（推荐）
 
-本仓库已在 GitHub 公开托管完整构建产物（`dist/` 下的 `.lpx`、`.plugin` 与 3 份 `.js` 脚本，均引用本仓库自有路径，无任何第三方外链）：
+本仓库直接托管完整构建产物（`dist/` 下的 `.lpx`、`.plugin` 与 3 份 `.js` 脚本，均指向本仓库自有 HTTPS Raw 路径，无任何第三方外链）：
 
 - **现代 `.lpx` 插件（推荐，Loon >= 3.5.1(992)）**
-  - **订阅链接**：`https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili-purify.lpx`
-  - **Loon 一键安装**：[点击在 Loon 中安装 `.lpx`](loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.lpx)
+  - **直接订阅 URL（在 Loon 中点击「插件 -> + -> 粘贴链接」导入）**：
+    ```text
+    https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili-purify.lpx
+    ```
+  - **Loon 一键安装协议链接**（GitHub 网页端 Markdown 会屏蔽 `loon://` 自定义协议点击跳转，请点击代码块右上角复制后在 Safari 地址栏或 iOS 快捷指令中打开唤起 Loon）：
     ```text
     loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.lpx
     ```
 - **通用 `.plugin` 插件（兼容旧版 Loon）**
-  - **订阅链接**：`https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili-purify.plugin`
-  - **Loon 一键安装**：[点击在 Loon 中安装 `.plugin`](loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.plugin)
+  - **直接订阅 URL（在 Loon 中粘贴导入）**：
+    ```text
+    https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili-purify.plugin
+    ```
+  - **Loon 一键安装协议链接**（复制后在 Safari 地址栏打开）：
     ```text
     loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.plugin
     ```

@@ -366,11 +366,16 @@ describe('Feed ad handlers (JSON & gRPC)', () => {
       dialog: { title: '购买正片' },
     });
 
-    // P2-5: left hostname boundary for cm.bilibili.com
+    // P2-5 & P2-1: left AND right hostname boundaries for cm.bilibili.com and other commercial hosts
     expect(hasCommercialUrl('https://cm.bilibili.com/ad-showcase-h5/#/goods-select')).toBe(true);
     expect(hasCommercialUrl('https://sub.cm.bilibili.com/promo')).toBe(true);
+    expect(hasCommercialUrl('https://cm.bilibili.com')).toBe(true);
     expect(hasCommercialUrl('https://notcm.bilibili.com/video/BV123')).toBe(false);
     expect(hasCommercialUrl('https://foo-cm.bilibili.com/page')).toBe(false);
+    expect(hasCommercialUrl('https://cm.bilibili.com.example.invalid/')).toBe(false);
+    expect(hasCommercialUrl('https://cm.bilibili.com-fake.invalid/')).toBe(false);
+    expect(hasCommercialUrl('https://mall.bilibili.com.example.invalid/')).toBe(false);
+    expect(hasCommercialUrl('https://u.jd.com.example.invalid/')).toBe(false);
   });
 
   it('filters Popular/Index and Dynamic gRPC ads while keeping normal cards', () => {
@@ -854,8 +859,22 @@ describe('Player & Comment ad handlers', () => {
     const genuineReply = makeMessageField(14, [
       makeMessageField(12, [makeStringField(1, '感谢大家三连支持！参考资料见置顶文档')]),
     ]);
+    const spoofHostNonCommercialReply = makeMessageField(14, [
+      makeMessageField(12, [
+        makeStringField(1, '技术讨论示例 https://cm.bilibili.com.example.invalid/ 非广告'),
+        makeMessageField(5, [
+          makeStringField(1, 'https://cm.bilibili.com.example.invalid/'),
+          makeMessageField(2, [makeStringField(1, '示例文档')]),
+        ]),
+      ]),
+    ]);
     const adUrlReply = makeMessageField(14, [
       makeMessageField(12, [makeStringField(1, '好物推荐 https://b23.tv/cm-xyz 限时优惠')]),
+    ]);
+    const realCmBiliReply = makeMessageField(14, [
+      makeMessageField(12, [
+        makeStringField(1, '推广 https://cm.bilibili.com/ad-showcase-h5/#/goods-select'),
+      ]),
     ]);
     const appInstallReply = makeMessageField(14, [
       makeMessageField(12, [
@@ -874,7 +893,9 @@ describe('Player & Comment ad handlers', () => {
       opCard,
       voteCard,
       genuineReply,
+      spoofHostNonCommercialReply,
       adUrlReply,
+      realCmBiliReply,
       appInstallReply,
     ]);
 
@@ -887,11 +908,14 @@ describe('Player & Comment ad handlers', () => {
     expect(remainingTopCards).toHaveLength(1);
     expect(getLastVarint(decodeFields(remainingTopCards[0]!.bytes!), 1)).toBe(6n);
     const remainingTopReplies = out.filter((f) => f.fieldNumber === 14);
-    expect(remainingTopReplies).toHaveLength(1);
-    const keptContent = decodeFields(getLastBytes(decodeFields(remainingTopReplies[0]!.bytes!), 12)!);
-    expect(getLastString(keptContent, 1)).toContain('感谢大家三连支持');
+    expect(remainingTopReplies).toHaveLength(2);
+    const keptMessages = remainingTopReplies.map((r) =>
+      getLastString(decodeFields(getLastBytes(decodeFields(r.bytes!), 12)!), 1)
+    );
+    expect(keptMessages[0]).toContain('感谢大家三连支持');
+    expect(keptMessages[1]).toContain('https://cm.bilibili.com.example.invalid/');
 
-    // JSON
+    // JSON: preserve https://cm.bilibili.com.example.invalid/ while dropping real commercial URLs
     const replyJson: Record<string, unknown> = {
       code: 0,
       data: {
@@ -901,7 +925,16 @@ describe('Player & Comment ad handlers', () => {
         notice: { link: 'https://mall.bilibili.com/promo' },
         top_replies: [
           { content: { message: 'UP 主补充说明' } },
+          {
+            content: {
+              message: '域名边界说明 https://cm.bilibili.com.example.invalid/',
+              jump_url: {
+                'https://cm.bilibili.com.example.invalid/': { title: '文档' },
+              },
+            },
+          },
           { content: { message: '领券 https://u.jd.com/abc' } },
+          { content: { message: '推广 https://cm.bilibili.com/ad-showcase-h5/#/goods-select' } },
         ],
         top: {
           upper: {
@@ -919,7 +952,17 @@ describe('Player & Comment ad handlers', () => {
     expect(d.cm_info).toBeUndefined();
     expect(d.notice).toBeUndefined();
     expect(d.subject_top_cards).toEqual([{ type: 6, title: 'Vote' }]);
-    expect(d.top_replies).toEqual([{ content: { message: 'UP 主补充说明' } }]);
+    expect(d.top_replies).toEqual([
+      { content: { message: 'UP 主补充说明' } },
+      {
+        content: {
+          message: '域名边界说明 https://cm.bilibili.com.example.invalid/',
+          jump_url: {
+            'https://cm.bilibili.com.example.invalid/': { title: '文档' },
+          },
+        },
+      },
+    ]);
     expect((d.top as Record<string, unknown>).upper).toBeNull();
   });
 });

@@ -2553,7 +2553,7 @@
   }
 
   // src/handlers/comment.ts
-  var COMMERCIAL_URL_PATTERN = /(?:(?:^|[^a-z0-9-])(?:b23\.tv\/(?:cm|mall)|(?:cm|gaoneng|mall)\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com)|ad_cb=)/i;
+  var COMMERCIAL_URL_PATTERN = /(?:(?:^|[^a-z0-9.-])b23\.tv\/(?:cm|mall)(?:$|[^a-z0-9_])|(?:^|[^a-z0-9-])(?:(?:cm|gaoneng|mall)\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com)(?:$|[^a-z0-9.-])|ad_cb=)/i;
   var DROP_SUBJECT_TOP_CARD_TYPES = /* @__PURE__ */ new Set([3n, 5n]);
   function hasCommercialUrl(text) {
     return typeof text === "string" && COMMERCIAL_URL_PATTERN.test(text);
