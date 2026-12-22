@@ -230,9 +230,15 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/%2E./other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/%2e%2e/other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/%252e%252e/other/a.js',
+      // 6-layer and 7-layer encoded double-dot traversal (fixed-point convergence check)
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/%25252525252e%25252525252e/other/a.js',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/%2525252525252e%2525252525252e/other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir;/../../other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/..;foo/other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist%2fbilibili.json.js',
+      // Double-encoded path separators %252f and %255c
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist%252fbilibili.json.js',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist%255cbilibili.json.js',
       'http://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili.json.js',
       'https://evil.example/https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili.json.js',
       'https://raw.githubusercontent.com.evil.example/kkanzhe/loon-bilibili-plugin/dist/bilibili.json.js',
@@ -246,6 +252,10 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
     expect(hasUnsafePathTraversal('/a/.%2e/b')).toBe(true);
     expect(hasUnsafePathTraversal('/a/%2E./b')).toBe(true);
     expect(hasUnsafePathTraversal('/a/%252e%252e/b')).toBe(true);
+    expect(hasUnsafePathTraversal('/a/%25252525252e%25252525252e/b')).toBe(true);
+    expect(hasUnsafePathTraversal('/a/%2525252525252e%2525252525252e/b')).toBe(true);
+    expect(hasUnsafePathTraversal('/a/b%252fc')).toBe(true);
+    expect(hasUnsafePathTraversal('/a/b%255cc')).toBe(true);
     expect(hasUnsafePathTraversal('/a/dir;/../../b')).toBe(true);
 
     for (const badUrl of forbiddenCases) {
@@ -285,7 +295,7 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
     });
     expect(unknownDomainErrs.some((e: string) => e.includes('unexpected script-path') && e.includes('https://example.invalid/x.js'))).toBe(true);
 
-    // 4) Reject duplicate script-path parameter on the same [Script] rule
+    // 4) Reject duplicate script-path parameter (exact case AND mixed-case `Script-Path=`) and duplicate `tag=`
     const withDuplicateScriptPath = validLpx.replace(
       `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js,`,
       `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js, script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js,`
@@ -294,6 +304,54 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
       checkLocalPaths: false,
     });
     expect(dupErrs.some((e: string) => e.includes('duplicate script-path'))).toBe(true);
+
+    const withUpperDuplicateScriptPath = validLpx.replace(
+      `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js,`,
+      `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js, Script-Path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js,`
+    );
+    const upperDupErrs = await validatePluginContent(withUpperDuplicateScriptPath, 'dist/bilibili-purify.lpx', {
+      checkLocalPaths: false,
+    });
+    expect(upperDupErrs.some((e: string) => e.includes('duplicate script-path') && e.includes('Script-Path'))).toBe(
+      true
+    );
+
+    const withDuplicateTag = validLpx.replace(
+      'tag=Bilibili-gRPC-Splash,',
+      'tag=Bilibili-gRPC-Teenager,'
+    );
+    const dupTagErrs = await validatePluginContent(withDuplicateTag, 'dist/bilibili-purify.lpx', {
+      checkLocalPaths: false,
+    });
+    expect(dupTagErrs.some((e: string) => e.includes('duplicate [Script] tag'))).toBe(true);
+
+    // 4b) Reject mismatched rule type <-> script binding (http-request bound to response.js, http-response bound to request.js)
+    const reqBoundToResp = validLpx.replace(
+      `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js,`,
+      `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.response.js,`
+    );
+    const reqBindErrs = await validatePluginContent(reqBoundToResp, 'dist/bilibili-purify.lpx', {
+      checkLocalPaths: false,
+    });
+    expect(reqBindErrs.some((e: string) => e.includes('unexpected script-path'))).toBe(true);
+
+    const respTypeSwappedToReq = validLpx.replace(
+      'http-response ^https:\\/\\/(?:grpc\\.(?:biliapi\\.net|bilibili\\.com)|app\\.(?:bilibili\\.com|biliapi\\.net|biliapi\\.com))\\/bilibili\\.app\\.splash\\.v1\\.Splash\\/List',
+      'http-request ^https:\\/\\/(?:grpc\\.(?:biliapi\\.net|bilibili\\.com)|app\\.(?:bilibili\\.com|biliapi\\.net|biliapi\\.com))\\/bilibili\\.app\\.splash\\.v1\\.Splash\\/List'
+    );
+    const respTypeErrs = await validatePluginContent(respTypeSwappedToReq, 'dist/bilibili-purify.lpx', {
+      checkLocalPaths: false,
+    });
+    expect(respTypeErrs.some((e: string) => e.includes('mismatches tag'))).toBe(true);
+
+    const jsonBoundToReq = validLpx.replace(
+      `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Teenager`,
+      `script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Teenager`
+    );
+    const jsonBindErrs = await validatePluginContent(jsonBoundToReq, 'dist/bilibili-purify.lpx', {
+      checkLocalPaths: false,
+    });
+    expect(jsonBindErrs.some((e: string) => e.includes('unexpected script-path'))).toBe(true);
 
     // 5) Reject semicolon path traversal and mixed-encoding traversal on a [Script] rule
     const withSemicolonTraversal = validLpx.replace(
@@ -333,56 +391,99 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
     });
     expect(spoofErrs.some((e: string) => e.includes('external GitHub raw script URL'))).toBe(true);
 
-    // 7) Verify --local mode and explicit self-hosted --base-url validation modes
+    // 7) Verify --local mode enforces strict per-directory relative paths (dist/ => bare name; plugin/ => dist/...)
     const localPluginLpx = generatePluginContent('lpx', 'dist');
-    const localErrors = await validatePluginContent(
+    const localPluginErrors = await validatePluginContent(
       localPluginLpx,
       path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'),
       { localMode: true, checkLocalPaths: true, rootDir: ROOT_DIR }
     );
-    expect(localErrors).toEqual([]);
+    expect(localPluginErrors).toEqual([]);
+
+    const localDistLpx = generatePluginContent('lpx', '');
+    const localDistErrors = await validatePluginContent(
+      localDistLpx,
+      path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'),
+      { localMode: true, checkLocalPaths: true, rootDir: ROOT_DIR }
+    );
+    expect(localDistErrors).toEqual([]);
+
+    // dist/ plugin misusing `dist/bilibili.request.js` MUST be rejected in --local mode!
+    const badDistLocalLpx = localDistLpx.replace('script-path=bilibili.request.js,', 'script-path=dist/bilibili.request.js,');
+    const badDistLocalErrs = await validatePluginContent(
+      badDistLocalLpx,
+      path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'),
+      { localMode: true, checkLocalPaths: true, rootDir: ROOT_DIR }
+    );
+    expect(badDistLocalErrs.some((e: string) => e.includes('dist/bilibili.request.js') && e.includes('dist/ plugin'))).toBe(
+      true
+    );
+
+    // plugin/ plugin misusing bare `bilibili.request.js` MUST be rejected in --local mode!
+    const badPluginLocalLpx = localPluginLpx.replace('script-path=dist/bilibili.request.js,', 'script-path=bilibili.request.js,');
+    const badPluginLocalErrs = await validatePluginContent(
+      badPluginLocalLpx,
+      path.join(ROOT_DIR, 'plugin/bilibili-purify.lpx'),
+      { localMode: true, checkLocalPaths: true, rootDir: ROOT_DIR }
+    );
+    expect(badPluginLocalErrs.some((e: string) => e.includes('plugin/ plugin'))).toBe(true);
     expect(parseValidatorCliArgs(['--local'])).toEqual({ localMode: true, expectedBaseUrl: '' });
 
-    const selfHostedBase = 'https://cdn.example.test/loon-bili';
-    const selfHostedLpx = generatePluginContent('lpx', selfHostedBase);
-    const selfHostedErrors = await validatePluginContent(
-      selfHostedLpx,
-      path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'),
-      { expectedBaseUrl: selfHostedBase, checkLocalPaths: false }
-    );
-    expect(selfHostedErrors).toEqual([]);
-    expect(parseValidatorCliArgs(['--base-url', `${selfHostedBase}/`])).toEqual({
-      localMode: false,
-      expectedBaseUrl: selfHostedBase,
-    });
+    // 8) Verify build + validate 100% consistency for uppercase hostname & default :443 port base URLs
+    for (const rawBase of ['https://HOST.invalid/sub', 'https://host.invalid:443/sub/']) {
+      const builtArgs = parseCliArgs(['--base-url', rawBase]);
+      const valArgs = parseValidatorCliArgs(['--base-url', rawBase]);
+      expect(builtArgs.baseUrl).toBe('https://host.invalid/sub');
+      expect(valArgs.expectedBaseUrl).toBe('https://host.invalid/sub');
+
+      const builtLpx = generatePluginContent('lpx', builtArgs.baseUrl);
+      expect(builtLpx).toContain('script-path=https://host.invalid/sub/bilibili.request.js');
+      const errs = await validatePluginContent(
+        builtLpx,
+        path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'),
+        { expectedBaseUrl: rawBase, checkLocalPaths: false }
+      );
+      expect(errs).toEqual([]);
+    }
   });
 
-  it('strictly validates build.mjs --base-url CLI arguments (P2-3)', () => {
+  it('strictly validates build.mjs and validate-plugin.mjs --base-url CLI arguments (P2-3 & fixed-point policy)', () => {
     expect(parseCliArgs([])).toEqual({ baseUrl: EXPECTED_PUBLIC_BASE_URL });
     expect(parseCliArgs(['--local'])).toEqual({ baseUrl: '' });
     expect(parseCliArgs(['--base-url', 'https://cdn.example.test/bili/'])).toEqual({
       baseUrl: 'https://cdn.example.test/bili',
     });
-    expect(normalizeAndValidateHttpsBaseUrl('https://cdn.example.test/bili///')).toBe(
-      'https://cdn.example.test/bili'
+    expect(normalizeAndValidateHttpsBaseUrl('https://HOST.invalid:443/sub///')).toBe(
+      'https://host.invalid/sub'
     );
 
-    // Reject missing/empty --base-url, non-HTTPS, query, fragment, userinfo, and traversal
+    // Reject missing/empty --base-url, triple-slash https:///, non-HTTPS, query, fragment, userinfo,
+    // 6/7-layer encoded dot traversal, and %252f/%255c double-encoded separators
     const badArgvs = [
       ['--base-url'],
       ['--base-url', '--local'],
       ['--base-url='],
       ['--base-url=   '],
+      ['--base-url', 'https:///'],
+      ['--base-url', 'https:///foo/bar'],
       ['--base-url', 'http://cdn.example.test/bili'],
       ['--base-url', 'ftp://cdn.example.test/bili'],
       ['--base-url', 'https://cdn.example.test/bili?token=1'],
       ['--base-url', 'https://cdn.example.test/bili#frag'],
       ['--base-url', 'https://user:pass@cdn.example.test/bili'],
       ['--base-url', 'https://cdn.example.test/bili/../other'],
+      ['--base-url', 'https://cdn.example.test/bili/%25252525252e%25252525252e/other'],
+      ['--base-url', 'https://cdn.example.test/bili/%2525252525252e%2525252525252e/other'],
+      ['--base-url', 'https://cdn.example.test/bili%252fother'],
+      ['--base-url', 'https://cdn.example.test/bili%255cother'],
       ['--local', '--base-url', 'https://cdn.example.test/bili'],
     ];
     for (const argv of badArgvs) {
       expect(() => parseCliArgs(argv), `Expected parseCliArgs(${JSON.stringify(argv)}) to throw`).toThrow();
+      expect(
+        () => parseValidatorCliArgs(argv),
+        `Expected parseValidatorCliArgs(${JSON.stringify(argv)}) to throw`
+      ).toThrow();
     }
   });
 });

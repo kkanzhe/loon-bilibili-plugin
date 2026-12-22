@@ -1,10 +1,23 @@
 import { access, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PUBLIC_BASE_URL,
+  hasUnsafePathTraversal,
+  isAllowedOwnGithubRawUrl,
+  normalizeStrictHttpsBaseUrl,
+  parseStrictHttpsUrl,
+} from './url-policy.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
+
+export {
+  hasUnsafePathTraversal,
+  isAllowedOwnGithubRawUrl,
+  normalizeStrictHttpsBaseUrl,
+};
 
 const REQUIRED_ARGUMENTS = [
   'removeSplashAd',
@@ -47,25 +60,23 @@ const VALID_PROTOCOLS = new Set(['HTTP', 'HTTPS', 'TCP', 'QUIC', 'STUN', 'UDP'])
 const IPV4_CIDR_REGEX =
   /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:3[0-2]|[12]?\d)$/;
 
-const ALLOWED_OWN_REPO_PATH_PREFIX = '/kkanzhe/loon-bilibili-plugin/';
-export const EXPECTED_PUBLIC_SCRIPT_BASE_URL =
-  'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist';
+export const EXPECTED_PUBLIC_SCRIPT_BASE_URL = DEFAULT_PUBLIC_BASE_URL;
 const EXPECTED_SCRIPT_RULE_COUNT = 14;
 const EXPECTED_SCRIPT_BY_TAG = new Map([
-  ['Bilibili-SponsorBlock-Prefetch', 'bilibili.request.js'],
-  ['Bilibili-gRPC-Teenager', 'bilibili.response.js'],
-  ['Bilibili-gRPC-Splash', 'bilibili.response.js'],
-  ['Bilibili-gRPC-Feed', 'bilibili.response.js'],
-  ['Bilibili-gRPC-Player', 'bilibili.response.js'],
-  ['Bilibili-gRPC-Comment', 'bilibili.response.js'],
-  ['Bilibili-gRPC-SponsorBlock', 'bilibili.response.js'],
-  ['Bilibili-JSON-Teenager', 'bilibili.json.js'],
-  ['Bilibili-JSON-Splash', 'bilibili.json.js'],
-  ['Bilibili-JSON-Feed', 'bilibili.json.js'],
-  ['Bilibili-JSON-PGC-Promo', 'bilibili.json.js'],
-  ['Bilibili-JSON-PGC-Season', 'bilibili.json.js'],
-  ['Bilibili-JSON-Comment', 'bilibili.json.js'],
-  ['Bilibili-JSON-PlayURL-CDN', 'bilibili.json.js'],
+  ['Bilibili-SponsorBlock-Prefetch', { file: 'bilibili.request.js', type: 'http-request', binary: true }],
+  ['Bilibili-gRPC-Teenager', { file: 'bilibili.response.js', type: 'http-response', binary: true }],
+  ['Bilibili-gRPC-Splash', { file: 'bilibili.response.js', type: 'http-response', binary: true }],
+  ['Bilibili-gRPC-Feed', { file: 'bilibili.response.js', type: 'http-response', binary: true }],
+  ['Bilibili-gRPC-Player', { file: 'bilibili.response.js', type: 'http-response', binary: true }],
+  ['Bilibili-gRPC-Comment', { file: 'bilibili.response.js', type: 'http-response', binary: true }],
+  ['Bilibili-gRPC-SponsorBlock', { file: 'bilibili.response.js', type: 'http-response', binary: true }],
+  ['Bilibili-JSON-Teenager', { file: 'bilibili.json.js', type: 'http-response', binary: false }],
+  ['Bilibili-JSON-Splash', { file: 'bilibili.json.js', type: 'http-response', binary: false }],
+  ['Bilibili-JSON-Feed', { file: 'bilibili.json.js', type: 'http-response', binary: false }],
+  ['Bilibili-JSON-PGC-Promo', { file: 'bilibili.json.js', type: 'http-response', binary: false }],
+  ['Bilibili-JSON-PGC-Season', { file: 'bilibili.json.js', type: 'http-response', binary: false }],
+  ['Bilibili-JSON-Comment', { file: 'bilibili.json.js', type: 'http-response', binary: false }],
+  ['Bilibili-JSON-PlayURL-CDN', { file: 'bilibili.json.js', type: 'http-response', binary: false }],
 ]);
 
 const FORBIDDEN_PATTERNS = [
@@ -74,85 +85,6 @@ const FORBIDDEN_PATTERNS = [
   { label: 'GitHub Gist URL', regex: /gist\.github(?:usercontent)?\.com/i },
   { label: 'unrequested account/myinfo tampering', regex: /account\/myinfo/i },
 ];
-
-export function hasUnsafePathTraversal(rawPath) {
-  if (typeof rawPath !== 'string') return true;
-  if (/\\|%5c|%2f/i.test(rawPath)) return true;
-  let current = rawPath;
-  for (let round = 0; round < 6; round += 1) {
-    for (const seg of current.split('/')) {
-      const base = seg.split(';', 1)[0];
-      if (seg === '.' || seg === '..' || base === '.' || base === '..') {
-        return true;
-      }
-    }
-    let decoded;
-    try {
-      decoded = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (decoded === current) break;
-    current = decoded;
-  }
-  return false;
-}
-
-export function normalizeStrictHttpsBaseUrl(rawValue) {
-  if (typeof rawValue !== 'string') return null;
-  const trimmed = rawValue.trim();
-  if (!trimmed || /[\s\\]/.test(trimmed)) return null;
-  if (trimmed.includes('@') || trimmed.includes('?') || trimmed.includes('#')) return null;
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
-    return null;
-  }
-  const rawPathMatch = /^https:\/\/[^/?#]+(\/.*)?$/i.exec(trimmed);
-  const rawPath = rawPathMatch?.[1] ?? '';
-  if (rawPath && hasUnsafePathTraversal(rawPath)) return null;
-  if (hasUnsafePathTraversal(parsed.pathname)) return null;
-  return trimmed.replace(/\/+$/, '');
-}
-
-export function isAllowedOwnGithubRawUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') return false;
-  const trimmed = rawUrl.trim();
-  if (!trimmed || /[\s\\@#?]/.test(trimmed)) return false;
-
-  const rawMatch = /^https:\/\/([^/?#]+)(\/.*)$/i.exec(trimmed);
-  if (!rawMatch) return false;
-  const rawAuthority = rawMatch[1];
-  const rawPath = rawMatch[2];
-  if (!rawAuthority || rawAuthority.includes('@') || rawAuthority.includes(':')) return false;
-  if (hasUnsafePathTraversal(rawPath)) return false;
-
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.hostname.toLowerCase() !== 'raw.githubusercontent.com' ||
-    parsed.port !== '' ||
-    parsed.username !== '' ||
-    parsed.password !== '' ||
-    parsed.search !== '' ||
-    parsed.hash !== ''
-  ) {
-    return false;
-  }
-  if (hasUnsafePathTraversal(parsed.pathname)) return false;
-  if (!parsed.pathname.startsWith(ALLOWED_OWN_REPO_PATH_PREFIX)) return false;
-  const rest = parsed.pathname.slice(ALLOWED_OWN_REPO_PATH_PREFIX.length);
-  return rest.length > 0;
-}
 
 export function findForbiddenReferencesInContent(content, relPath) {
   const errors = [];
@@ -825,7 +757,11 @@ export async function validatePluginContent(content, filePath, options = {}) {
   // 5. Parse [Script]
   const usedArgs = new Set();
   const targetedScriptHosts = new Set();
+  const seenTags = new Set();
   const scriptLines = sections.get('Script') ?? [];
+  const normalizedRelDir = path.dirname(relPath.replace(/\\/g, '/'));
+  const relDirBase = normalizedRelDir === '.' ? '' : path.basename(normalizedRelDir).toLowerCase();
+
   if (scriptLines.length === 0) {
     errors.push(`${relPath}: [Script] section is empty`);
   } else if (enforceRuleCount && scriptLines.length !== EXPECTED_SCRIPT_RULE_COUNT) {
@@ -877,6 +813,7 @@ export async function validatePluginContent(content, filePath, options = {}) {
     let binaryBodyMode = false;
     let tagVal = '';
     let hasArgumentParam = false;
+    const seenParamKeys = new Set();
 
     for (const param of parts) {
       const eqIdx = param.indexOf('=');
@@ -884,14 +821,21 @@ export async function validatePluginContent(content, filePath, options = {}) {
         errors.push(`${ctxPrefix}: malformed [Script] parameter '${param}'`);
         continue;
       }
-      const key = param.slice(0, eqIdx).trim();
+      const rawKey = param.slice(0, eqIdx).trim();
+      const key = rawKey.toLowerCase();
       const val = param.slice(eqIdx + 1).trim();
+
+      if (seenParamKeys.has(key)) {
+        if (key === 'script-path') {
+          errors.push(`${ctxPrefix}: duplicate script-path parameter '${rawKey}' on [Script] rule`);
+        } else {
+          errors.push(`${ctxPrefix}: duplicate [Script] parameter '${rawKey}'`);
+        }
+      }
+      seenParamKeys.add(key);
 
       if (key === 'script-path') {
         scriptPathCount += 1;
-        if (scriptPathCount > 1) {
-          errors.push(`${ctxPrefix}: duplicate script-path parameter on [Script] rule`);
-        }
         scriptPathVal = val;
       } else if (key === 'binary-body-mode') {
         binaryBodyMode = val.toLowerCase() === 'true';
@@ -902,18 +846,35 @@ export async function validatePluginContent(content, filePath, options = {}) {
         errors.push(...validateClassicScriptArgument(val, declaredArgs, usedArgs, ctxPrefix));
       } else if (val.includes('${')) {
         errors.push(
-          `${ctxPrefix}: invalid-plugin-variable: '\${...}' is not valid in parameter '${key}' of http-request/http-response`
+          `${ctxPrefix}: invalid-plugin-variable: '\${...}' is not valid in parameter '${rawKey}' of http-request/http-response`
         );
       }
     }
 
-    const expectedScriptFile =
-      (tagVal && EXPECTED_SCRIPT_BY_TAG.get(tagVal)) ||
-      (ruleType === 'http-request'
+    if (!tagVal) {
+      errors.push(`${ctxPrefix}: missing tag= on [Script] rule`);
+    } else if (seenTags.has(tagVal)) {
+      errors.push(`${ctxPrefix}: duplicate [Script] tag '${tagVal}'`);
+    } else {
+      seenTags.add(tagVal);
+    }
+
+    const typeExpectedScriptFile =
+      ruleType === 'http-request'
         ? 'bilibili.request.js'
         : binaryBodyMode
           ? 'bilibili.response.js'
-          : 'bilibili.json.js');
+          : 'bilibili.json.js';
+
+    const tagSpec = tagVal ? EXPECTED_SCRIPT_BY_TAG.get(tagVal) : undefined;
+    if (tagSpec) {
+      if (tagSpec.type !== ruleType || tagSpec.binary !== binaryBodyMode) {
+        errors.push(
+          `${ctxPrefix}: [Script] rule type/binary-body-mode (${ruleType}, binary=${binaryBodyMode}) mismatches tag '${tagVal}' (expected ${tagSpec.type}, binary=${tagSpec.binary})`
+        );
+      }
+    }
+    const expectedScriptFile = tagSpec ? tagSpec.file : typeExpectedScriptFile;
 
     if (scriptPathCount === 0 || !scriptPathVal) {
       errors.push(`${ctxPrefix}: missing script-path`);
@@ -922,51 +883,46 @@ export async function validatePluginContent(content, filePath, options = {}) {
         errors.push(`${ctxPrefix}: local mode forbids remote script-path '${scriptPathVal}'`);
       } else if (hasUnsafePathTraversal(scriptPathVal)) {
         errors.push(`${ctxPrefix}: unsafe path traversal in local script-path '${scriptPathVal}'`);
-      } else if (
-        scriptPathVal !== expectedScriptFile &&
-        scriptPathVal !== `dist/${expectedScriptFile}`
-      ) {
-        errors.push(
-          `${ctxPrefix}: unexpected local script-path '${scriptPathVal}' (expected '${expectedScriptFile}' or 'dist/${expectedScriptFile}')`
-        );
-      } else if (checkLocalPaths) {
-        const relToPlugin = path.resolve(path.dirname(filePath), scriptPathVal);
-        const relToRoot = path.resolve(rootDir, scriptPathVal);
-        if (!(await fileExists(relToPlugin)) && !(await fileExists(relToRoot))) {
-          errors.push(`${ctxPrefix}: local script-path '${scriptPathVal}' does not exist`);
+      } else {
+        const expectedLocalPath =
+          relDirBase === 'dist'
+            ? expectedScriptFile
+            : relDirBase === 'plugin'
+              ? `dist/${expectedScriptFile}`
+              : null;
+
+        if (expectedLocalPath !== null) {
+          if (scriptPathVal !== expectedLocalPath) {
+            errors.push(
+              `${ctxPrefix}: unexpected local script-path '${scriptPathVal}' for ${relDirBase}/ plugin (expected '${expectedLocalPath}')`
+            );
+          }
+        } else if (
+          scriptPathVal !== expectedScriptFile &&
+          scriptPathVal !== `dist/${expectedScriptFile}`
+        ) {
+          errors.push(
+            `${ctxPrefix}: unexpected local script-path '${scriptPathVal}' (expected '${expectedScriptFile}' or 'dist/${expectedScriptFile}')`
+          );
+        }
+
+        if (checkLocalPaths) {
+          const relToPlugin = path.resolve(path.dirname(filePath), scriptPathVal);
+          const relToRoot = path.resolve(rootDir, scriptPathVal);
+          if (!(await fileExists(relToPlugin)) && !(await fileExists(relToRoot))) {
+            errors.push(`${ctxPrefix}: local script-path '${scriptPathVal}' does not exist`);
+          }
         }
       }
     } else if (normalizedExpectedBaseUrl) {
       const expectedFullUrl = `${normalizedExpectedBaseUrl}/${expectedScriptFile}`;
-      if (/[\s\\@#?]/.test(scriptPathVal)) {
-        errors.push(`${ctxPrefix}: invalid characters in remote script-path '${scriptPathVal}'`);
-      } else {
-        const rawPathMatch = /^https:\/\/([^/?#]+)(\/.*)$/i.exec(scriptPathVal);
-        let parsedUrl = null;
-        try {
-          parsedUrl = new URL(scriptPathVal);
-        } catch {
-          parsedUrl = null;
-        }
-        if (
-          !rawPathMatch ||
-          !parsedUrl ||
-          parsedUrl.protocol !== 'https:' ||
-          parsedUrl.username ||
-          parsedUrl.password ||
-          parsedUrl.search ||
-          parsedUrl.hash ||
-          hasUnsafePathTraversal(rawPathMatch[2]) ||
-          hasUnsafePathTraversal(parsedUrl.pathname)
-        ) {
-          errors.push(
-            `${ctxPrefix}: invalid or unsafe remote script-path '${scriptPathVal}'`
-          );
-        } else if (scriptPathVal !== expectedFullUrl || parsedUrl.href !== expectedFullUrl) {
-          errors.push(
-            `${ctxPrefix}: unexpected script-path '${scriptPathVal}' (expected '${expectedFullUrl}')`
-          );
-        }
+      const parsedScript = parseStrictHttpsUrl(scriptPathVal, { stripTrailingSlash: false });
+      if (!parsedScript) {
+        errors.push(`${ctxPrefix}: invalid or unsafe remote script-path '${scriptPathVal}'`);
+      } else if (parsedScript.normalized !== expectedFullUrl || scriptPathVal !== expectedFullUrl) {
+        errors.push(
+          `${ctxPrefix}: unexpected script-path '${scriptPathVal}' (expected '${expectedFullUrl}')`
+        );
       }
     }
 

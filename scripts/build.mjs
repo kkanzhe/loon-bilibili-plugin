@@ -2,6 +2,10 @@ import { build } from 'esbuild';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PUBLIC_BASE_URL,
+  normalizeAndValidateHttpsBaseUrl,
+} from './url-policy.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -9,64 +13,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const PLUGIN_DIR = path.join(ROOT_DIR, 'plugin');
 
-export const DEFAULT_PUBLIC_BASE_URL =
-  'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist';
-
-function hasUnsafeUrlPath(rawPath) {
-  if (/\\|%5c|%2f/i.test(rawPath)) return true;
-  let current = rawPath;
-  for (let round = 0; round < 6; round += 1) {
-    for (const seg of current.split('/')) {
-      const base = seg.split(';', 1)[0];
-      if (seg === '.' || seg === '..' || base === '.' || base === '..') {
-        return true;
-      }
-    }
-    let decoded;
-    try {
-      decoded = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (decoded === current) break;
-    current = decoded;
-  }
-  return false;
-}
-
-export function normalizeAndValidateHttpsBaseUrl(rawValue) {
-  if (typeof rawValue !== 'string') {
-    throw new Error('Missing --base-url value.');
-  }
-  const trimmed = rawValue.trim();
-  if (!trimmed) {
-    throw new Error('Empty --base-url value.');
-  }
-  if (/[\s\\]/.test(trimmed)) {
-    throw new Error(`Invalid --base-url value (whitespace or backslash forbidden): ${rawValue}`);
-  }
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`Invalid --base-url URL: ${rawValue}`);
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Invalid --base-url protocol (HTTPS required): ${rawValue}`);
-  }
-  if (parsed.username || parsed.password || trimmed.includes('@')) {
-    throw new Error(`Invalid --base-url value (credentials/userinfo forbidden): ${rawValue}`);
-  }
-  if (parsed.search || parsed.hash || trimmed.includes('?') || trimmed.includes('#')) {
-    throw new Error(`Invalid --base-url value (query string and fragment forbidden): ${rawValue}`);
-  }
-  const rawPathMatch = /^https:\/\/[^/?#]+(\/.*)?$/i.exec(trimmed);
-  const rawPath = rawPathMatch?.[1] ?? '';
-  if (rawPath && hasUnsafeUrlPath(rawPath)) {
-    throw new Error(`Invalid --base-url path (traversal segment forbidden): ${rawValue}`);
-  }
-  return trimmed.replace(/\/+$/, '');
-}
+export { DEFAULT_PUBLIC_BASE_URL, normalizeAndValidateHttpsBaseUrl };
 
 export function parseCliArgs(argv) {
   let baseUrl = DEFAULT_PUBLIC_BASE_URL;
@@ -292,6 +239,10 @@ const SCRIPT_DEFINITIONS = [
 
 function resolveScriptPath(scriptFile, scriptPrefix) {
   if (!scriptPrefix) return scriptFile;
+  if (/^https?:\/\//i.test(scriptPrefix)) {
+    const normalizedPrefix = normalizeAndValidateHttpsBaseUrl(scriptPrefix);
+    return `${normalizedPrefix}/${scriptFile}`;
+  }
   return `${scriptPrefix.replace(/\/+$/, '')}/${scriptFile}`;
 }
 
