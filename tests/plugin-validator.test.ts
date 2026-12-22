@@ -218,10 +218,22 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
   it('allows ONLY this repository own GitHub raw URL and strictly rejects third-party raw/gist/jsdelivr/bsbsb/myinfo URLs', async () => {
     const ownUrl = `${EXPECTED_PUBLIC_BASE_URL}/bilibili.response.js`;
     expect(isAllowedOwnGithubRawUrl(ownUrl)).toBe(true);
+    // Positive cases: trailing comma in Loon [Script] rule and Markdown link wrapped in (...)
     expect(findForbiddenReferencesInContent(`script-path=${ownUrl}, timeout=10`, 'test.lpx')).toEqual([]);
+    expect(findForbiddenReferencesInContent(`[链接](${ownUrl})`, 'README.md')).toEqual([]);
+
+    // Ensure README.md itself passes forbidden reference scanning cleanly, while poisoned loon://import links are rejected
+    const readmeContent = readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
+    expect(findForbiddenReferencesInContent(readmeContent, 'README.md')).toEqual([]);
+    expect(
+      findForbiddenReferencesInContent(
+        'loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fother%2Frepo%2Fmain%2Fa.lpx',
+        'README.md'
+      ).length
+    ).toBeGreaterThan(0);
 
     // Strictly reject third-party raw.githubusercontent.com, prefix-spoofing, mixed/double-encoded traversal,
-    // semicolon path traversal, non-HTTPS, embedded URLs, Gist, jsDelivr, bsbsb.top, and account/myinfo
+    // mid-path `,` / `)` / `;` path-traversal & malformed escapes, non-HTTPS, embedded URLs, Gist, jsDelivr, bsbsb.top, and account/myinfo
     const forbiddenCases = [
       'https://raw.githubusercontent.com/otheruser/otherrepo/main/bilibili.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin-evil/main/bilibili.js',
@@ -233,6 +245,12 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
       // 6-layer and 7-layer encoded double-dot traversal (fixed-point convergence check)
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/%25252525252e%25252525252e/other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/%2525252525252e%2525252525252e/other/a.js',
+      // Mid-path comma & closing-paren bypass attempts (must NOT truncate mid-path)
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir,sub/../../../other/repo/main/a.js',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir)sub/../../../other/repo/main/a.js',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir,sub/%25252525252e%25252525252e/x',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir)sub/%252f/x',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir,sub/%zz/x',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir;/../../other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/..;foo/other/a.js',
       'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist%2fbilibili.json.js',
@@ -429,15 +447,20 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
     expect(badPluginLocalErrs.some((e: string) => e.includes('plugin/ plugin'))).toBe(true);
     expect(parseValidatorCliArgs(['--local'])).toEqual({ localMode: true, expectedBaseUrl: '' });
 
-    // 8) Verify build + validate 100% consistency for uppercase hostname & default :443 port base URLs
-    for (const rawBase of ['https://HOST.invalid/sub', 'https://host.invalid:443/sub/']) {
+    // 8) Verify build + validate 100% consistency for uppercase hostname, default :443 port, and %2C encoded comma base URLs
+    const validSelfHostedPairs = [
+      { rawBase: 'https://HOST.invalid/sub', expected: 'https://host.invalid/sub' },
+      { rawBase: 'https://host.invalid:443/sub/', expected: 'https://host.invalid/sub' },
+      { rawBase: 'https://host.invalid/sub%2Cpart', expected: 'https://host.invalid/sub%2Cpart' },
+    ];
+    for (const { rawBase, expected } of validSelfHostedPairs) {
       const builtArgs = parseCliArgs(['--base-url', rawBase]);
       const valArgs = parseValidatorCliArgs(['--base-url', rawBase]);
-      expect(builtArgs.baseUrl).toBe('https://host.invalid/sub');
-      expect(valArgs.expectedBaseUrl).toBe('https://host.invalid/sub');
+      expect(builtArgs.baseUrl).toBe(expected);
+      expect(valArgs.expectedBaseUrl).toBe(expected);
 
       const builtLpx = generatePluginContent('lpx', builtArgs.baseUrl);
-      expect(builtLpx).toContain('script-path=https://host.invalid/sub/bilibili.request.js');
+      expect(builtLpx).toContain(`script-path=${expected}/bilibili.request.js`);
       const errs = await validatePluginContent(
         builtLpx,
         path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'),
@@ -456,9 +479,16 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
     expect(normalizeAndValidateHttpsBaseUrl('https://HOST.invalid:443/sub///')).toBe(
       'https://host.invalid/sub'
     );
+    expect(normalizeAndValidateHttpsBaseUrl('https://host.invalid/sub%2Cpart')).toBe(
+      'https://host.invalid/sub%2Cpart'
+    );
 
-    // Reject missing/empty --base-url, triple-slash https:///, non-HTTPS, query, fragment, userinfo,
-    // 6/7-layer encoded dot traversal, and %252f/%255c double-encoded separators
+    // Reject bare comma with explicit %2C hint in both build and validate CLI parsers
+    expect(() => parseCliArgs(['--base-url', 'https://host.invalid/sub,part'])).toThrow(/%2C/);
+    expect(() => parseValidatorCliArgs(['--base-url', 'https://host.invalid/sub,part'])).toThrow(/%2C/);
+
+    // Reject missing/empty --base-url, triple-slash https:///, bare comma, quotes, control chars,
+    // non-HTTPS, query, fragment, userinfo, 6/7-layer encoded dot traversal, and %252f/%255c double-encoded separators
     const badArgvs = [
       ['--base-url'],
       ['--base-url', '--local'],
@@ -466,6 +496,10 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
       ['--base-url=   '],
       ['--base-url', 'https:///'],
       ['--base-url', 'https:///foo/bar'],
+      ['--base-url', 'https://host.invalid/sub,part'],
+      ['--base-url', 'https://host.invalid/sub"part'],
+      ['--base-url', "https://host.invalid/sub'part"],
+      ['--base-url', 'https://host.invalid/sub\tpart'],
       ['--base-url', 'http://cdn.example.test/bili'],
       ['--base-url', 'ftp://cdn.example.test/bili'],
       ['--base-url', 'https://cdn.example.test/bili?token=1'],

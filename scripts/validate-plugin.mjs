@@ -86,6 +86,31 @@ const FORBIDDEN_PATTERNS = [
   { label: 'unrequested account/myinfo tampering', regex: /account\/myinfo/i },
 ];
 
+function stripTrailingSyntaxDelimiters(token) {
+  let out = token;
+  while (out.length > 0) {
+    const last = out[out.length - 1];
+    if (last === ',' || last === '.') {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (last === ')') {
+      let openCount = 0;
+      let closeCount = 0;
+      for (let i = 0; i < out.length; i += 1) {
+        if (out[i] === '(') openCount += 1;
+        else if (out[i] === ')') closeCount += 1;
+      }
+      if (closeCount > openCount) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return out;
+}
+
 export function findForbiddenReferencesInContent(content, relPath) {
   const errors = [];
   for (const rule of FORBIDDEN_PATTERNS) {
@@ -95,7 +120,11 @@ export function findForbiddenReferencesInContent(content, relPath) {
   }
 
   // Strictly forbid every raw.githubusercontent.com occurrence EXCEPT this repository's own HTTPS path.
-  // Never truncate URL tokens at ';' so semicolon path-traversal tricks (e.g. dir;/../../) are fully inspected.
+  // Extract the full URL token stopping ONLY on whitespace, quotes, or angle brackets (never mid-path `,`, `;`, or `)`),
+  // then strip only trailing syntax delimiters (`,` / `.` and unmatched trailing `)`).
+  // Also allow `loon://import?plugin=<percent-encoded own raw URL>` ONLY when its decoded plugin URL passes `isAllowedOwnGithubRawUrl`.
+  const LOON_IMPORT_PREFIX = 'loon://import?plugin=';
+  const LOON_ENCODED_HTTPS_PREFIX = `${LOON_IMPORT_PREFIX}https%3a%2f%2f`;
   const rawHostRegex = /raw\.githubusercontent\.com/gi;
   let match;
   while ((match = rawHostRegex.exec(content)) !== null) {
@@ -106,22 +135,53 @@ export function findForbiddenReferencesInContent(content, relPath) {
     const charBeforeScheme = prefixStart > 0 ? content[prefixStart - 1] : '';
     const hasCleanSchemeBoundary = !charBeforeScheme || !/[a-z0-9+.\-/]/i.test(charBeforeScheme);
 
-    if (!hasHttpsScheme || !hasCleanSchemeBoundary) {
-      errors.push(`${relPath}: contains forbidden external GitHub raw script URL`);
-      break;
+    if (hasHttpsScheme && hasCleanSchemeBoundary) {
+      let end = hostStart + match[0].length;
+      while (end < content.length && !/[\s"'`<>]/.test(content[end])) {
+        end += 1;
+      }
+      const rawToken = content.slice(prefixStart, end);
+      const candidateUrl = stripTrailingSyntaxDelimiters(rawToken);
+      if (!isAllowedOwnGithubRawUrl(candidateUrl)) {
+        errors.push(
+          `${relPath}: contains forbidden external GitHub raw script URL '${candidateUrl}'`
+        );
+        break;
+      }
+      continue;
     }
 
-    let end = hostStart + match[0].length;
-    while (end < content.length && !/[\s"'`,)\]}>]/.test(content[end])) {
-      end += 1;
+    const loonStart = hostStart - LOON_ENCODED_HTTPS_PREFIX.length;
+    const hasLoonImportPrefix =
+      loonStart >= 0 &&
+      content.slice(loonStart, hostStart).toLowerCase() === LOON_ENCODED_HTTPS_PREFIX;
+    const charBeforeLoon = loonStart > 0 ? content[loonStart - 1] : '';
+    const hasCleanLoonBoundary = !charBeforeLoon || !/[a-z0-9+.\-/]/i.test(charBeforeLoon);
+
+    if (hasLoonImportPrefix && hasCleanLoonBoundary) {
+      const encodedParamStart = loonStart + LOON_IMPORT_PREFIX.length;
+      let end = hostStart + match[0].length;
+      while (end < content.length && !/[\s"'`<>&#]/.test(content[end])) {
+        end += 1;
+      }
+      const rawEncodedToken = stripTrailingSyntaxDelimiters(content.slice(encodedParamStart, end));
+      let decodedPluginUrl = '';
+      try {
+        decodedPluginUrl = decodeURIComponent(rawEncodedToken);
+      } catch {
+        decodedPluginUrl = '';
+      }
+      if (!isAllowedOwnGithubRawUrl(decodedPluginUrl)) {
+        errors.push(
+          `${relPath}: contains forbidden external GitHub raw script URL '${decodedPluginUrl || rawEncodedToken}'`
+        );
+        break;
+      }
+      continue;
     }
-    const candidateUrl = content.slice(prefixStart, end);
-    if (!isAllowedOwnGithubRawUrl(candidateUrl)) {
-      errors.push(
-        `${relPath}: contains forbidden external GitHub raw script URL '${candidateUrl}'`
-      );
-      break;
-    }
+
+    errors.push(`${relPath}: contains forbidden external GitHub raw script URL`);
+    break;
   }
 
   return errors;
@@ -977,6 +1037,11 @@ export function parseValidatorCliArgs(argv) {
     return { localMode: true, expectedBaseUrl: '' };
   }
 
+  if (expectedBaseUrl.includes(',')) {
+    throw new Error(
+      `Invalid --base-url value (bare comma ',' is forbidden; percent-encode as %2C): ${expectedBaseUrl}`
+    );
+  }
   const normalized = normalizeStrictHttpsBaseUrl(expectedBaseUrl);
   if (!normalized) {
     throw new Error(`Invalid --base-url value (strict HTTPS base URL required): ${expectedBaseUrl}`);

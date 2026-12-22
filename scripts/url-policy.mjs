@@ -70,9 +70,12 @@ export function hasUnsafePathTraversal(rawPath) {
   return false;
 }
 
+const FORBIDDEN_RAW_URL_CHARS = /[\u0000-\u001f\u007f\s"'`\\,]/;
+
 /**
  * Parses and strictly validates an HTTPS URL without credentials, query, fragment,
- * empty triple-slash authority (`https:///`), or encoded/raw path traversal.
+ * empty triple-slash authority (`https:///`), bare commas, quotes, control chars,
+ * or encoded/raw path traversal.
  * Returns canonical `{ parsed, normalized }` where `normalized` uses lowercased origin
  * (with default `:443` stripped) and normalized pathname.
  */
@@ -81,7 +84,7 @@ export function parseStrictHttpsUrl(rawValue, options = {}) {
   if (typeof rawValue !== 'string') return null;
 
   const trimmed = rawValue.trim();
-  if (!trimmed || /[\s\\]/.test(trimmed)) return null;
+  if (!trimmed || FORBIDDEN_RAW_URL_CHARS.test(trimmed)) return null;
   if (trimmed.includes('@') || trimmed.includes('?') || trimmed.includes('#')) return null;
 
   // Reject empty/triple-slash authority (`https:///foo`) BEFORE WHATWG URL parsing coerces it.
@@ -145,6 +148,16 @@ export function normalizeAndValidateHttpsBaseUrl(rawValue) {
   const trimmed = rawValue.trim();
   if (!trimmed) {
     throw new Error('Empty --base-url value.');
+  }
+  if (trimmed.includes(',')) {
+    throw new Error(
+      `Invalid --base-url value (bare comma ',' is forbidden; percent-encode as %2C): ${rawValue}`
+    );
+  }
+  if (/[\u0000-\u001f\u007f\s"'`]/.test(trimmed)) {
+    throw new Error(
+      `Invalid --base-url value (whitespace, quotes, or control characters forbidden): ${rawValue}`
+    );
   }
   const normalized = normalizeStrictHttpsBaseUrl(trimmed);
   if (!normalized) {
