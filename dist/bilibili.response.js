@@ -360,10 +360,54 @@
   var UPOS_BILIVIDEO_HOST_REGEX = /^upos-[a-z0-9-]+\.bilivideo\.com$/i;
   var UPOS_AKAMAI_HOST_REGEX = /^upos-[a-z0-9-]+\.akamaized\.net$/i;
   var BCACHE_HOST_REGEX = /^cn-[a-z0-9-]+\.bilivideo\.(?:com|cn)$/i;
-  var PCDN_HOST_REGEX = /(?:\.szbdyd\.com$|\.mcdn\.bilivideo\.(?:cn|com)$|\.xycdn\.com$|pcdn|mcdn)/i;
-  var INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache)(?:&|$)/i;
+  var PCDN_HOST_SUFFIXES = [
+    "szbdyd.com",
+    "mcdn.bilivideo.cn",
+    "mcdn.bilivideo.com",
+    "mcdn.bilivideo.net",
+    "xycdn.com",
+    "nexusedgeio.com",
+    "ahdohpiechei.com",
+    "mountaintoys.cn",
+    "bvmlt.top",
+    "yirujs.com"
+  ];
+  var EXACT_PCDN_HOSTS = /* @__PURE__ */ new Set([
+    // Mirror-named node whose TLS cert / edge behavior belongs to PCDN
+    "upos-sz-mirror14b.bilivideo.com"
+  ]);
+  var REDIRECT_TO_P2P_UPOS_HOSTS = /* @__PURE__ */ new Set([
+    // Live-verified UPOS mirrors returning HTTP 302 redirects to P2P CDN (yirujs.com)
+    "upos-sz-mirrorhw.bilivideo.com",
+    "upos-sz-mirrorhwo1.bilivideo.com"
+  ]);
+  var PCDN_KEYWORD_REGEX = /(?:pcdn|mcdn|302ppio|302kodo)/i;
+  var INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache|302ppio|302kodo)(?:&|$)/i;
   var BCACHE_OS_PARAM_REGEX = /(?:^|[?&])os=bcache(?:&|$)/i;
-  var PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn)(?:&|$)/i;
+  var PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|302ppio|302kodo)(?:&|$)/i;
+  function hostMatchesDomainSuffix(host, suffix) {
+    return host === suffix || host.endsWith(`.${suffix}`);
+  }
+  function isPcdnHost(host) {
+    const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+    if (!normalized) return false;
+    if (EXACT_PCDN_HOSTS.has(normalized)) return true;
+    if (PCDN_KEYWORD_REGEX.test(normalized)) return true;
+    for (const suffix of PCDN_HOST_SUFFIXES) {
+      if (hostMatchesDomainSuffix(normalized, suffix)) {
+        return true;
+      }
+    }
+    const firstLabel = normalized.split(".", 1)[0] ?? "";
+    if (firstLabel.includes("302")) {
+      return true;
+    }
+    return false;
+  }
+  function isRedirectToP2pUposHost(host) {
+    const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+    return REDIRECT_TO_P2P_UPOS_HOSTS.has(normalized);
+  }
   var TIER_WEIGHT = {
     mirror_domestic: 0,
     mirror_overseas: 1,
@@ -412,7 +456,7 @@
     if (IPV4_REGEX.test(normalized) || normalized.startsWith("[")) {
       return "pcdn";
     }
-    if (PCDN_HOST_REGEX.test(normalized) || PCDN_OS_PARAM_REGEX.test(search)) {
+    if (isPcdnHost(normalized) || isRedirectToP2pUposHost(normalized) || PCDN_OS_PARAM_REGEX.test(search)) {
       return "pcdn";
     }
     if (UPOS_OVERSEAS_MIRROR_REGEX.test(normalized)) {
@@ -439,15 +483,17 @@
     if (!parsed) return false;
     if (parsed.port !== "") return false;
     if (!UPOS_BILIVIDEO_HOST_REGEX.test(parsed.host)) return false;
-    if (PCDN_HOST_REGEX.test(parsed.host)) return false;
+    if (isPcdnHost(parsed.host)) return false;
     if (!parsed.pathname.startsWith("/upgcxcode/")) return false;
     if (INCOMPATIBLE_OS_PARAM_REGEX.test(parsed.search)) return false;
     return true;
   }
   function isValidTargetUposHost(host) {
     const cleaned = host.trim().toLowerCase().replace(/\.+$/, "");
-    if (!cleaned || PCDN_HOST_REGEX.test(cleaned)) return false;
-    return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned) || UPOS_OVERSEAS_MIRROR_REGEX.test(cleaned);
+    if (!cleaned) return false;
+    if (isPcdnHost(cleaned) || isRedirectToP2pUposHost(cleaned)) return false;
+    if (hostMatchesDomainSuffix(cleaned, "akamaized.net")) return false;
+    return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned);
   }
   function swapUposHost(rawUrl, targetHost) {
     if (!isHostSwappableUposUrl(rawUrl)) return null;
@@ -1308,18 +1354,22 @@
     "upos-sz-mirroralib.bilivideo.com",
     "upos-sz-mirrorcos.bilivideo.com",
     "upos-sz-mirrorcosb.bilivideo.com",
-    "upos-sz-mirrorhw.bilivideo.com",
     "upos-sz-mirrorhwb.bilivideo.com",
     "upos-sz-mirror08c.bilivideo.com",
+    "upos-sz-mirror08h.bilivideo.com",
     "upos-sz-mirrorbos.bilivideo.com"
   ];
   var CDN_PREFERENCE_HOSTS = {
     ali: ["upos-sz-mirrorali.bilivideo.com", "upos-sz-mirroralib.bilivideo.com"],
-    cos: ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorcosb.bilivideo.com"],
+    cos: [
+      "upos-sz-mirrorcos.bilivideo.com",
+      "upos-sz-mirrorcosb.bilivideo.com",
+      "upos-sz-mirrorcoso1.bilivideo.com"
+    ],
     hw: [
-      "upos-sz-mirrorhw.bilivideo.com",
       "upos-sz-mirrorhwb.bilivideo.com",
-      "upos-sz-mirror08c.bilivideo.com"
+      "upos-sz-mirror08c.bilivideo.com",
+      "upos-sz-mirror08h.bilivideo.com"
     ],
     bos: ["upos-sz-mirrorbos.bilivideo.com", "upos-sz-mirrorbd.bilivideo.com"],
     aliov: ["upos-sz-mirroraliov.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"],
@@ -1392,8 +1442,17 @@
       cooldownUntil: now + CDN_FAIL_COOLDOWN_MS
     });
   }
+  function hasRedirectLocationHeader(headers) {
+    if (!headers) return false;
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === "location" && typeof v === "string" && v.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
   function isReachableRootProbeStatus(status) {
-    return status >= 200 && status < 500 || status === 959;
+    return status >= 200 && status < 300 || status >= 400 && status < 500 || status === 959;
   }
   function isPlayableRangeProbeStatus(status) {
     return status === 200 || status === 206;
@@ -1410,6 +1469,9 @@
     const startedAt = Date.now();
     const res = await httpGet(probeUrl, headers, timeoutMs);
     if (res.error) {
+      return null;
+    }
+    if (res.status >= 300 && res.status < 400 || hasRedirectLocationHeader(res.headers)) {
       return null;
     }
     const ok = swappedUrl ? isPlayableRangeProbeStatus(res.status) : isReachableRootProbeStatus(res.status);
@@ -2465,7 +2527,7 @@
   }
 
   // src/handlers/comment.ts
-  var COMMERCIAL_URL_PATTERN = /(?:b23\.tv\/(?:cm|mall)|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
+  var COMMERCIAL_URL_PATTERN = /(?:b23\.tv\/(?:cm|mall)|cm\.bilibili\.com|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
   var DROP_SUBJECT_TOP_CARD_TYPES = /* @__PURE__ */ new Set([3n, 5n]);
   function hasCommercialUrl(text) {
     return typeof text === "string" && COMMERCIAL_URL_PATTERN.test(text);
@@ -2611,6 +2673,7 @@
   }
 
   // src/handlers/player.ts
+  var VIEWUNITE_MODULE_UGC_HEADLINE = 3n;
   var VIEWUNITE_DROP_MODULE_TYPES = /* @__PURE__ */ new Set([18n, 29n, 37n, 55n, 63n]);
   var VIEWUNITE_MODULE_RELATED_RECOMMEND = 28n;
   var VIEWUNITE_DROP_RELATE_CARD_TYPES = /* @__PURE__ */ new Set([4n, 5n, 6n, 11n]);
@@ -2649,6 +2712,12 @@
     const moduleType = getLastVarint(moduleFields, 1);
     if (moduleType !== void 0 && VIEWUNITE_DROP_MODULE_TYPES.has(moduleType)) {
       return null;
+    }
+    if (moduleType === VIEWUNITE_MODULE_UGC_HEADLINE) {
+      return mapNestedMessageFields(moduleFields, 5, (headlineFields) => {
+        const removed = removeFields(headlineFields, [1]);
+        return { fields: removed.fields, changed: removed.removed > 0 };
+      });
     }
     if (moduleType === VIEWUNITE_MODULE_RELATED_RECOMMEND) {
       const relatesRes = mapNestedMessageFields(moduleFields, 22, (relatesFields) => {
@@ -2700,8 +2769,14 @@
       changed = true;
     }
     const listRes = mapNestedMessageFields(fields, 2, (itemFields) => {
+      const hasNestedAsyncModules = itemFields.some(
+        (f) => f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES && f.bytes !== void 0
+      );
+      if (hasNestedAsyncModules) {
+        return mapNestedMessageFields(itemFields, 1, transformViewUniteModule);
+      }
       const typeVal = getLastVarint(itemFields, 1);
-      if (typeVal !== void 0 && (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) || typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND)) {
+      if (typeVal !== void 0 && (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) || typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND || typeVal === VIEWUNITE_MODULE_UGC_HEADLINE)) {
         return transformViewUniteModule(itemFields);
       }
       if (shouldDropRelateCard(itemFields)) {

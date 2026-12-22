@@ -13,8 +13,10 @@ import {
   type ProtoField,
 } from '../proto/wire.js';
 
-// ViewUnite ModuleType values to drop:
+// ViewUnite ModuleType values:
+// 3: UGC_HEADLINE (strip promotional label in field 5 -> field 1)
 // 18: ACTIVITY, 29: PAY_BAR, 37: SPECIALTAG, 55: MERCHANDISE, 63: VIDEO_MENTIONS
+const VIEWUNITE_MODULE_UGC_HEADLINE = 3n;
 const VIEWUNITE_DROP_MODULE_TYPES = new Set<bigint>([18n, 29n, 37n, 55n, 63n]);
 const VIEWUNITE_MODULE_RELATED_RECOMMEND = 28n;
 
@@ -68,6 +70,13 @@ function transformViewUniteModule(
   const moduleType = getLastVarint(moduleFields, 1);
   if (moduleType !== undefined && VIEWUNITE_DROP_MODULE_TYPES.has(moduleType)) {
     return null;
+  }
+  if (moduleType === VIEWUNITE_MODULE_UGC_HEADLINE) {
+    // field 5: head_line -> remove subfield 1 (promotional label)
+    return mapNestedMessageFields(moduleFields, 5, (headlineFields) => {
+      const removed = removeFields(headlineFields, [1]);
+      return { fields: removed.fields, changed: removed.removed > 0 };
+    });
   }
   if (moduleType === VIEWUNITE_MODULE_RELATED_RECOMMEND) {
     // field 22: relates -> field 1: cards (repeated RelateCard)
@@ -133,12 +142,22 @@ export function handleViewUniteAIRelateAsyncGrpc(
     changed = true;
   }
 
-  // Filter RelateCards or Modules in field 2 (relates/modules)
+  // Filter field 2: real wire schema is `AsyncModule { repeated Module modules = 1; }`;
+  // also retain backward-compatible handling when field 2 directly holds a Module or RelateCard.
   const listRes = mapNestedMessageFields(fields, 2, (itemFields) => {
+    const hasNestedAsyncModules = itemFields.some(
+      (f) => f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES && f.bytes !== undefined
+    );
+    if (hasNestedAsyncModules) {
+      return mapNestedMessageFields(itemFields, 1, transformViewUniteModule);
+    }
+
     const typeVal = getLastVarint(itemFields, 1);
     if (
       typeVal !== undefined &&
-      (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) || typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND)
+      (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) ||
+        typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND ||
+        typeVal === VIEWUNITE_MODULE_UGC_HEADLINE)
     ) {
       return transformViewUniteModule(itemFields);
     }
@@ -635,4 +654,20 @@ export function handleDmViewGrpc(payload: Uint8Array): { payload: Uint8Array; ch
   }
 
   return changed ? { payload: encodeFields(fields), changed: true } : { payload, changed: false };
+}
+
+/**
+ * Removes VIP/payment promotional strip (`data.payment`) on `/pgc/view/v2/app/season`.
+ */
+export function handlePgcSeasonJson(json: Record<string, unknown>): boolean {
+  const data = json.data;
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    return false;
+  }
+  const rec = data as Record<string, unknown>;
+  if (!('payment' in rec) || rec.payment === undefined) {
+    return false;
+  }
+  delete rec.payment;
+  return true;
 }

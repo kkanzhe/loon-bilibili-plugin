@@ -12,7 +12,7 @@ import {
 } from '../proto/wire.js';
 
 const COMMERCIAL_URL_PATTERN =
-  /(?:b23\.tv\/(?:cm|mall)|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
+  /(?:b23\.tv\/(?:cm|mall)|cm\.bilibili\.com|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
 
 // SubjectTopCard.Type: 3 = CM, 5 = OPERATION
 const DROP_SUBJECT_TOP_CARD_TYPES = new Set<bigint>([3n, 5n]);

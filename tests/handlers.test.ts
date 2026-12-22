@@ -13,17 +13,21 @@ import {
   makeVarintField,
   WIRE_TYPE_VARINT,
 } from '../src/proto/wire.js';
-import { handleReplyJson, handleReplyMainListGrpc } from '../src/handlers/comment.js';
+import { handleReplyJson, handleReplyMainListGrpc, hasCommercialUrl } from '../src/handlers/comment.js';
 import {
+  handleCommercialMaterialEmptyJson,
   handleDynamicGrpc,
   handleFeedIndexJson,
   handleFeedStoryJson,
+  handlePgcActivityMaterialJson,
+  handlePgcChannelJson,
   handlePopularGrpc,
 } from '../src/handlers/feed.js';
 import {
   handleDmViewGrpc,
   handleLegacyRelatesFeedGrpc,
   handleLegacyViewGrpc,
+  handlePgcSeasonJson,
   handlePlayViewUniteGrpc,
   handleViewUniteAIRelateAsyncGrpc,
   handleViewUniteRelatesFeedGrpc,
@@ -265,6 +269,59 @@ describe('Feed ad handlers (JSON & gRPC)', () => {
     expect(items[0]?.course_info).toBeUndefined();
   });
 
+  it('cleans PGC/OGV channel TIP/TIP_V2 & era promo banners, activity popups, and VIP ad materials (JSON)', () => {
+    const ogvChannel: Record<string, unknown> = {
+      code: 0,
+      data: {
+        modules: [
+          { type: 'TIP', title: 'iPhone VIP tip' },
+          { type: 'TIP_V2', title: 'iPad OGV paid tip banner' },
+          {
+            type: 'BANNER',
+            module_data: {
+              items: [
+                { title: 'Normal anime banner', url: 'https://www.bilibili.com/bangumi/play/ss123' },
+                { title: 'Promo era activity', url: 'https://www.bilibili.com/blackboard/era/promo-123.html' },
+              ],
+            },
+          },
+          { type: 'FEED', items: [{ title: 'Season 1' }] },
+        ],
+      },
+    };
+    expect(handlePgcChannelJson(ogvChannel)).toBe(true);
+    const outMods = (ogvChannel.data as Record<string, unknown>).modules as Array<Record<string, unknown>>;
+    expect(outMods.map((m) => m.type)).toEqual(['BANNER', 'FEED']);
+    const bannerItems = (outMods[0]!.module_data as Record<string, unknown>).items as Array<
+      Record<string, unknown>
+    >;
+    expect(bannerItems.map((i) => i.title)).toEqual(['Normal anime banner']);
+    expect(handlePgcChannelJson(ogvChannel)).toBe(false);
+
+    const activityPopup: Record<string, unknown> = {
+      code: 0,
+      data: { closeType: 'open', container: [{ id: 1 }], showTime: '2026-12-22' },
+    };
+    expect(handlePgcActivityMaterialJson(activityPopup)).toBe(true);
+    expect(activityPopup.data).toEqual({ closeType: 'close_win', container: [], showTime: '' });
+    expect(handlePgcActivityMaterialJson(activityPopup)).toBe(false);
+
+    const vipAds: Record<string, unknown> = { code: 0, message: '0', data: { materials: [{ id: 9 }] } };
+    expect(handleCommercialMaterialEmptyJson(vipAds)).toBe(true);
+    expect(vipAds).toEqual({ code: -404, message: '-404', data: null });
+    expect(handleCommercialMaterialEmptyJson(vipAds)).toBe(false);
+
+    const pgcSeason: Record<string, unknown> = {
+      code: 0,
+      data: { season_id: 12345, title: 'Test Anime', payment: { tip: 'VIP promo' } },
+    };
+    expect(handlePgcSeasonJson(pgcSeason)).toBe(true);
+    expect(pgcSeason.data).toEqual({ season_id: 12345, title: 'Test Anime' });
+    expect(handlePgcSeasonJson(pgcSeason)).toBe(false);
+
+    expect(hasCommercialUrl('https://cm.bilibili.com/ad-showcase-h5/#/goods-select')).toBe(true);
+  });
+
   it('filters Popular/Index and Dynamic gRPC ads while keeping normal cards', () => {
     const normalCard = makeMessageField(1, [
       makeMessageField(1, [makeMessageField(1, [makeStringField(2, 'Normal Popular')])]),
@@ -306,6 +363,13 @@ describe('Player & Comment ad handlers', () => {
       makeVarintField(1, 28),
       makeMessageField(22, [goodCard, gameCard, cmStockCard, uniqueIdCard]),
     ]);
+    const headlineModule = makeMessageField(2, [
+      makeVarintField(1, 3), // UGC_HEADLINE
+      makeMessageField(5, [
+        makeBytesField(1, new Uint8Array([0x0a, 0x03])), // promotional label -> remove
+        makeStringField(2, 'Clean video title'), // preserve
+      ]),
+    ]);
     const activityModule = makeMessageField(2, [makeVarintField(1, 18)]);
     const payBarModule = makeMessageField(2, [makeVarintField(1, 29)]);
 
@@ -313,7 +377,7 @@ describe('Player & Comment ad handlers', () => {
       makeMessageField(3, [makeVarintField(1, 1), makeBytesField(7, new Uint8Array([1]))]),
       makeMessageField(5, [
         makeMessageField(1, [
-          makeMessageField(2, [relatedModule, activityModule, payBarModule]),
+          makeMessageField(2, [headlineModule, relatedModule, activityModule, payBarModule]),
         ]),
       ]),
       makeBytesField(7, new Uint8Array([0xaa])), // cm
@@ -328,11 +392,14 @@ describe('Player & Comment ad handlers', () => {
     const intro = decodeFields(
       getLastBytes(decodeFields(getLastBytes(decodeFields(getLastBytes(root, 5)!), 1)!), 2)!
     );
-    expect(intro).toHaveLength(1);
-    const relates = decodeFields(getLastBytes(decodeFields(intro[0]!.bytes!), 22)!);
+    expect(intro).toHaveLength(2);
+    const outHeadline = decodeFields(getLastBytes(decodeFields(intro[0]!.bytes!), 5)!);
+    expect(hasField(outHeadline, 1)).toBe(false);
+    expect(getLastString(outHeadline, 2)).toBe('Clean video title');
+    const relates = decodeFields(getLastBytes(decodeFields(intro[1]!.bytes!), 22)!);
     expect(relates).toHaveLength(1);
 
-    // AIRelateAsync
+    // AIRelateAsync (legacy flat shape + real AsyncModule { repeated Module modules = 1 } shape)
     const aiPayload = encodeFields([
       makeBytesField(1, new Uint8Array([1])), // cm
       makeMessageField(2, [makeVarintField(1, 1)]), // good RelateCard
@@ -343,6 +410,29 @@ describe('Player & Comment ad handlers', () => {
     const aiFields = decodeFields(aiRes.payload);
     expect(hasField(aiFields, 1)).toBe(false);
     expect(aiFields.filter((f) => f.fieldNumber === 2)).toHaveLength(1);
+
+    const asyncModulePayload = encodeFields([
+      makeBytesField(1, new Uint8Array([2])), // cm
+      makeMessageField(2, [
+        // AsyncModule.modules (field 1 repeated Module)
+        makeMessageField(1, [makeVarintField(1, 55)]), // MERCHANDISE -> drop
+        makeMessageField(1, [
+          makeVarintField(1, 28), // RELATED_RECOMMEND
+          makeMessageField(22, [goodCard, gameCard, cmStockCard]),
+        ]),
+        makeVarintField(99, 777), // unknown AsyncModule field -> preserve
+      ]),
+    ]);
+    const aiAsyncRes = handleViewUniteAIRelateAsyncGrpc(asyncModulePayload);
+    expect(aiAsyncRes.changed).toBe(true);
+    const aiAsyncRoot = decodeFields(aiAsyncRes.payload);
+    expect(hasField(aiAsyncRoot, 1)).toBe(false);
+    const outAsyncMod = decodeFields(getLastBytes(aiAsyncRoot, 2)!);
+    const remainingMods = outAsyncMod.filter((f) => f.fieldNumber === 1);
+    expect(remainingMods).toHaveLength(1);
+    expect(getLastVarint(outAsyncMod, 99)).toBe(777n);
+    const asyncRelates = decodeFields(getLastBytes(decodeFields(remainingMods[0]!.bytes!), 22)!);
+    expect(asyncRelates).toHaveLength(1);
 
     // RelatesFeed: including split multi-instance cm_stock (field 11: google.protobuf.Any)
     const cmStockNonEmptyThenEmpty = makeMessageField(1, [

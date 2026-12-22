@@ -29,6 +29,7 @@ DOMAIN, ad.bilibili.com, REJECT
 DOMAIN, cm.bilibili.com, REJECT
 DOMAIN, httpdns.bilivideo.com, REJECT
 URL-REGEX, ^https?:\/\/(?:app\.(?:bilibili\.com|biliapi\.net|biliapi\.com)|api\.(?:bilibili\.com|biliapi\.net))\/x\/resource\/ip(?:\?.*)?$, REJECT
+AND,((DOMAIN-SUFFIX,chat.bilibili.com),(OR,((DOMAIN-KEYWORD,stun),(DOMAIN-KEYWORD,tracker),(DOMAIN-KEYWORD,p2p)))),REJECT
 AND,((DOMAIN-SUFFIX,biliapi.net),(PROTOCOL,QUIC)),REJECT
 AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT
 AND,((DOMAIN-SUFFIX,bilibili.com),(PROTOCOL,QUIC)),REJECT
@@ -47,6 +48,8 @@ http-response ^https:\/\/(?:grpc\.(?:biliapi\.net|bilibili\.com)|app\.(?:bilibil
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/account\/(?:mode\/status|teenagers\/status)(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Teenager, argument={removeTeenagerPopup,logLevel}
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/splash\/(?:list|show|brand\/list|event\/list2)(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Splash, argument={removeSplashAd,logLevel}
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/feed\/index(?:\/story)?(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Feed, argument={removeFeedAd,logLevel}
+http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/(?:pgc\/(?:page\/channel|activity\/deliver\/material\/receive)|ogv\/page\/v2\/(?:bangumi|cinema)|x\/(?:vip\/ads\/materials|resource\/top\/activity))(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-PGC-Promo, argument={removeFeedAd,logLevel}
+http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/pgc\/view\/v2\/app\/season(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-PGC-Season, argument={removePauseAd,logLevel}
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/x\/v2\/reply(?:\/main)?(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-Comment, argument={removeCommentAd,logLevel}
 http-response ^https:\/\/(?:app|api)\.(?:bilibili\.com|biliapi\.net)\/(?:x\/player\/(?:wbi\/)?playurl|pgc\/player\/(?:web|api)\/playurl)(?:\?.*)?$ script-path=dist/bilibili.json.js, requires-body=true, timeout=10, tag=Bilibili-JSON-PlayURL-CDN, argument={enableCdnOptimize,cdnPreference,cdnCacheTtl,logLevel}
 

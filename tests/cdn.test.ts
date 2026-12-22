@@ -5,6 +5,9 @@ import {
   findSampleUposUrlFromGrpc,
   findSampleUposUrlFromJson,
   isHostSwappableUposUrl,
+  isPcdnHost,
+  isRedirectToP2pUposHost,
+  isValidTargetUposHost,
   optimizePlayUrlJson,
   optimizePlayViewGrpcPayload,
   optimizeUrlList,
@@ -15,6 +18,7 @@ import {
   CDN_CACHE_STORE_KEY,
   CDN_FAIL_COOLDOWN_MS,
   CDN_PREFERENCE_HOSTS,
+  DEFAULT_AUTO_CDN_CANDIDATES,
   readCdnCache,
   resolvePreferredCdnHosts,
 } from '../src/cdn/probe.js';
@@ -37,7 +41,7 @@ import {
 } from '../src/proto/wire.js';
 
 const SAMPLE_UPOS_HW =
-  'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig123&uparams=e,os';
+  'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig123&uparams=e,os';
 const SAMPLE_UPOS_COS =
   'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=cosbv&upsig=sig456&uparams=e,os';
 const SAMPLE_MCDN =
@@ -52,16 +56,44 @@ describe('Bilibili CDN host classification & signature-safe URL optimization', (
   it('classifies domestic/overseas UPOS mirrors, bcache, and PCDN/MCDN accurately', () => {
     expect(classifyCdnHost('upos-sz-mirrorali.bilivideo.com')).toBe('mirror_domestic');
     expect(classifyCdnHost('upos-sz-mirrorcos.bilivideo.com')).toBe('mirror_domestic');
-    expect(classifyCdnHost('upos-sz-mirrorhw.bilivideo.com')).toBe('mirror_domestic');
+    expect(classifyCdnHost('upos-sz-mirrorhwb.bilivideo.com')).toBe('mirror_domestic');
     expect(classifyCdnHost('upos-sz-mirror08c.bilivideo.com')).toBe('mirror_domestic');
+    expect(classifyCdnHost('upos-sz-mirror08h.bilivideo.com')).toBe('mirror_domestic');
     expect(classifyCdnHost('upos-sz-mirrorbos.bilivideo.com')).toBe('mirror_domestic');
     expect(classifyCdnHost('upos-sz-mirroraliov.bilivideo.com')).toBe('mirror_overseas');
     expect(classifyCdnHost('upos-hz-mirrorakam.akamaized.net')).toBe('mirror_overseas');
     expect(classifyCdnHost('cn-gdgz-cu-01-01.bilivideo.com')).toBe('bcache');
     expect(classifyCdnHost('xy111.mcdn.bilivideo.cn')).toBe('pcdn');
+    expect(classifyCdnHost('xy222.mcdn.bilivideo.net')).toBe('pcdn');
     expect(classifyCdnHost('node.szbdyd.com')).toBe('pcdn');
     expect(classifyCdnHost('edge-pcdn.example.com')).toBe('pcdn');
     expect(classifyCdnHost('183.60.10.22')).toBe('pcdn');
+    // Upstream-synced P2P / PCDN domains, 302 subdomains, mirror14b, and 302-to-P2P mirrorhw/hwo1
+    expect(classifyCdnHost('upos-sz-302ppio.bilivideo.com')).toBe('pcdn');
+    expect(classifyCdnHost('upos-sz-302kodo.bilivideo.com')).toBe('pcdn');
+    expect(classifyCdnHost('upos-hz-302edge.bilivideo.com')).toBe('pcdn');
+    expect(classifyCdnHost('node1.nexusedgeio.com')).toBe('pcdn');
+    expect(classifyCdnHost('node2.ahdohpiechei.com')).toBe('pcdn');
+    expect(classifyCdnHost('cdn.mountaintoys.cn')).toBe('pcdn');
+    expect(classifyCdnHost('edge.bvmlt.top')).toBe('pcdn');
+    expect(classifyCdnHost('zz12.yirujs.com')).toBe('pcdn');
+    expect(classifyCdnHost('yirujs.com')).toBe('pcdn');
+    expect(classifyCdnHost('upos-sz-mirror14b.bilivideo.com')).toBe('pcdn');
+    expect(classifyCdnHost('upos-sz-mirrorhw.bilivideo.com')).toBe('pcdn');
+    expect(classifyCdnHost('upos-sz-mirrorhwo1.bilivideo.com')).toBe('pcdn');
+    expect(isPcdnHost('notyirujs.com')).toBe(false);
+    expect(isRedirectToP2pUposHost('upos-sz-mirrorhw.bilivideo.com')).toBe(true);
+    expect(isRedirectToP2pUposHost('upos-sz-mirrorhwo1.bilivideo.com')).toBe(true);
+    expect(
+      classifyStreamUrl(
+        'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/a/b.m4s?os=302ppio&upsig=s1'
+      )
+    ).toBe('pcdn');
+    expect(
+      classifyStreamUrl(
+        'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/a/b.m4s?os=302kodo&upsig=s1'
+      )
+    ).toBe('pcdn');
     expect(classifyStreamUrl(SAMPLE_MCDN)).toBe('pcdn');
     expect(classifyStreamUrl(SAMPLE_PCDN_SZBDYD)).toBe('pcdn');
     expect(classifyStreamUrl(SAMPLE_PCDN_IP)).toBe('pcdn');
@@ -83,6 +115,47 @@ describe('Bilibili CDN host classification & signature-safe URL optimization', (
     expect(
       isHostSwappableUposUrl('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/a/b.m4s?os=mcdn')
     ).toBe(false);
+    expect(
+      isHostSwappableUposUrl('https://upos-sz-mirrorali.bilivideo.com/upgcxcode/a/b.m4s?os=302ppio')
+    ).toBe(false);
+    expect(
+      isHostSwappableUposUrl('https://upos-sz-mirror14b.bilivideo.com/upgcxcode/a/b.m4s?os=upos')
+    ).toBe(false);
+    expect(
+      isHostSwappableUposUrl('https://upos-sz-302ppio.bilivideo.com/upgcxcode/a/b.m4s?os=upos')
+    ).toBe(false);
+    // Akamai hosts must NEVER be used as cross-signature swap targets (HTTP 403), nor 302-to-P2P or PCDN hosts
+    expect(isValidTargetUposHost('upos-hz-mirrorakam.akamaized.net')).toBe(false);
+    expect(isValidTargetUposHost('upos-sz-mirrorhw.bilivideo.com')).toBe(false);
+    expect(isValidTargetUposHost('upos-sz-mirrorhwo1.bilivideo.com')).toBe(false);
+    expect(isValidTargetUposHost('upos-sz-mirror14b.bilivideo.com')).toBe(false);
+    expect(isValidTargetUposHost('upos-sz-302ppio.bilivideo.com')).toBe(false);
+    expect(isValidTargetUposHost('upos-sz-mirroraliov.bilivideo.com')).toBe(true);
+    expect(isValidTargetUposHost('upos-sz-mirrorcosov.bilivideo.com')).toBe(true);
+    expect(isValidTargetUposHost('upos-sz-mirrorhwb.bilivideo.com')).toBe(true);
+    expect(swapUposHost(SAMPLE_UPOS_HW, 'upos-hz-mirrorakam.akamaized.net')).toBeNull();
+    expect(swapUposHost(SAMPLE_UPOS_HW, 'upos-sz-mirrorhw.bilivideo.com')).toBeNull();
+    expect(swapUposHost(SAMPLE_UPOS_HW, 'upos-sz-mirror14b.bilivideo.com')).toBeNull();
+
+    // A stream originally served on mirrorhw (302-to-P2P) can still be rescued onto a clean UPOS mirror!
+    const mirrorHwSource =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig123&uparams=e,os';
+    expect(isHostSwappableUposUrl(mirrorHwSource)).toBe(true);
+    expect(swapUposHost(mirrorHwSource, 'upos-sz-mirrorhwb.bilivideo.com')).toBe(SAMPLE_UPOS_HW);
+
+    // Default auto candidates and manual preferences exclude mirrorhw / mirrorhwo1 / mirror14b / Akamai
+    expect(DEFAULT_AUTO_CDN_CANDIDATES).not.toContain('upos-sz-mirrorhw.bilivideo.com');
+    expect(DEFAULT_AUTO_CDN_CANDIDATES).not.toContain('upos-sz-mirrorhwo1.bilivideo.com');
+    for (const h of DEFAULT_AUTO_CDN_CANDIDATES) {
+      expect(isValidTargetUposHost(h)).toBe(true);
+    }
+    for (const hosts of Object.values(CDN_PREFERENCE_HOSTS)) {
+      expect(hosts).not.toContain('upos-sz-mirrorhw.bilivideo.com');
+      expect(hosts).not.toContain('upos-sz-mirrorhwo1.bilivideo.com');
+      for (const h of hosts) {
+        expect(isValidTargetUposHost(h)).toBe(true);
+      }
+    }
 
     const swapped = swapUposHost(SAMPLE_UPOS_HW, 'upos-sz-mirrorali.bilivideo.com');
     expect(swapped).toBe(
@@ -510,13 +583,13 @@ describe('Bilibili CDN host classification & signature-safe URL optimization', (
     const uposA =
       'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/10/10/100/streamA.m4s?e=a&os=alibv&upsig=sigA';
     const uposB =
-      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
+      'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
     const uposCosB =
       'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
     const uposS1 =
       'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/30/30/300/seg1.m4s?e=s1&os=alibv&upsig=sigS1';
     const uposS2 =
-      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2';
+      'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2';
 
     // Reference Protobuf oneof decoder for Stream (2=dash_video, 3=segment_video, 4=multi_dash_video)
     const decodeFinalStreamOneof = (streamBytes: Uint8Array) => {
@@ -819,7 +892,7 @@ describe('Bilibili CDN auto-probe, persistent cache, TTL, cooldown & manual over
       const delays: Record<string, { status: number; delayMs: number }> = {
         'upos-sz-mirrorali.bilivideo.com': { status: 206, delayMs: 45 },
         'upos-sz-mirrorcos.bilivideo.com': { status: 206, delayMs: 12 }, // fastest!
-        'upos-sz-mirrorhw.bilivideo.com': { status: 403, delayMs: 5 }, // fast but 403 -> rejected!
+        'upos-sz-mirrorhwb.bilivideo.com': { status: 403, delayMs: 5 }, // fast but 403 -> rejected!
         'upos-sz-mirrorbos.bilivideo.com': { status: 502, delayMs: 5 }, // 502 -> rejected!
       };
       const probedUrls: string[] = [];
@@ -919,7 +992,52 @@ describe('Bilibili CDN auto-probe, persistent cache, TTL, cooldown & manual over
       expect(recovered).toEqual(['upos-sz-mirrorali.bilivideo.com']);
       expect(probedUrls).toEqual(['https://upos-sz-mirrorali.bilivideo.com/']);
 
-      // 6) Argument parsing for new CDN options
+      // 6) Rejects HTTP 302 and Location-redirecting edges during root & range probes, and invalidates stale mirrorhw cache
+      backing[CDN_CACHE_STORE_KEY] = JSON.stringify({
+        bestHost: 'upos-sz-mirrorhw.bilivideo.com',
+        rankedHosts: ['upos-sz-mirrorhw.bilivideo.com'],
+        latencies: { 'upos-sz-mirrorhw.bilivideo.com': 20 },
+        ts: tExpired + CDN_FAIL_COOLDOWN_MS + 2000,
+      });
+      expect(readCdnCache(30 * 60 * 1000, tExpired + CDN_FAIL_COOLDOWN_MS + 2500).hit).toBe(false);
+
+      probedUrls.length = 0;
+      globalThis.$httpClient = {
+        get: (opts, cb) => {
+          const url = typeof opts === 'string' ? opts : opts.url;
+          probedUrls.push(url);
+          const host = parseStreamUrl(url)?.host ?? '';
+          if (host === 'upos-sz-mirror08c.bilivideo.com') {
+            // Simulate a 302 redirect to PCDN -> MUST be rejected even on root probe!
+            cb(null, { status: 302, headers: { Location: 'https://zz12.yirujs.com/' } }, '');
+            return;
+          }
+          if (host === 'upos-sz-mirror08h.bilivideo.com') {
+            // Simulate a 200 with Location header -> MUST be rejected!
+            cb(null, { status: 200, headers: { location: 'https://zz13.yirujs.com/' } }, '');
+            return;
+          }
+          cb(null, { status: 959, headers: {} }, '');
+        },
+      };
+      const redirectFiltered = await resolvePreferredCdnHosts(
+        { ...DEFAULT_CONFIG, enableCdnOptimize: true, cdnPreference: 'auto', cdnCacheTtlMinutes: 30 },
+        logger,
+        {
+          candidates: [
+            'upos-sz-mirrorhw.bilivideo.com', // filtered out before probing!
+            'upos-hz-mirrorakam.akamaized.net', // filtered out before probing!
+            'upos-sz-mirror08c.bilivideo.com', // 302 rejected
+            'upos-sz-mirror08h.bilivideo.com', // Location header rejected
+            'upos-sz-mirrorhwb.bilivideo.com', // clean 959 accepted
+          ],
+          now: tExpired + CDN_FAIL_COOLDOWN_MS + 3000,
+        }
+      );
+      expect(probedUrls).toHaveLength(3);
+      expect(redirectFiltered).toEqual(['upos-sz-mirrorhwb.bilivideo.com']);
+
+      // 7) Argument parsing for new CDN options
       const parsedArgs = parseArguments({
         enableCdnOptimize: false,
         cdnPreference: 'hw',

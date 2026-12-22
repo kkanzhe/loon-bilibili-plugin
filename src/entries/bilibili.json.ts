@@ -2,7 +2,14 @@ import { findSampleUposUrlFromJson, optimizePlayUrlJson } from '../cdn/optimizer
 import { resolvePreferredCdnHosts } from '../cdn/probe.js';
 import { createLogger, parseArguments, safeDone } from '../loon/runtime.js';
 import { handleReplyJson } from '../handlers/comment.js';
-import { handleFeedIndexJson, handleFeedStoryJson } from '../handlers/feed.js';
+import {
+  handleCommercialMaterialEmptyJson,
+  handleFeedIndexJson,
+  handleFeedStoryJson,
+  handlePgcActivityMaterialJson,
+  handlePgcChannelJson,
+} from '../handlers/feed.js';
+import { handlePgcSeasonJson } from '../handlers/player.js';
 import { handleSplashJson } from '../handlers/splash.js';
 import { handleTeenagerJson } from '../handlers/teenager.js';
 
@@ -58,6 +65,26 @@ async function main(): Promise<void> {
       if (config.removeFeedAd) {
         changed = handleFeedIndexJson(json);
         if (changed) logger.info('Filtered home feed index ads (JSON)');
+      }
+    } else if (/\/(?:pgc\/page\/channel|ogv\/page\/v2\/(?:bangumi|cinema))(?:\?|$)/.test(url)) {
+      if (config.removeFeedAd) {
+        changed = handlePgcChannelJson(json);
+        if (changed) logger.info('Cleaned PGC/OGV channel tip & promo banners (JSON)');
+      }
+    } else if (/\/pgc\/activity\/deliver\/material\/receive(?:\?|$)/.test(url)) {
+      if (config.removeFeedAd) {
+        changed = handlePgcActivityMaterialJson(json);
+        if (changed) logger.info('Suppressed PGC activity popup material (JSON)');
+      }
+    } else if (/\/x\/(?:vip\/ads\/materials|resource\/top\/activity)(?:\?|$)/.test(url)) {
+      if (config.removeFeedAd) {
+        changed = handleCommercialMaterialEmptyJson(json);
+        if (changed) logger.info('Cleared VIP/top activity ad materials (JSON)');
+      }
+    } else if (/\/pgc\/view\/v2\/app\/season(?:\?|$)/.test(url)) {
+      if (config.removePauseAd) {
+        changed = handlePgcSeasonJson(json);
+        if (changed) logger.info('Removed PGC season payment promo banner (JSON)');
       }
     } else if (/\/x\/v2\/reply(?:\/main)?(?:\?|$)/.test(url)) {
       if (config.removeCommentAd) {

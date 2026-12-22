@@ -150,3 +150,82 @@ export function handleDynamicGrpc(payload: Uint8Array): { payload: Uint8Array; c
   }
   return { payload: encodeFields(res.fields), changed: true };
 }
+
+const PGC_PROMO_MODULE_TYPES = new Set<string>(['TIP', 'TIP_V2']);
+const PGC_PROMO_BANNER_URL_PATTERN = /^https?:\/\/www\.bilibili\.com\/blackboard\/era\//i;
+
+/**
+ * Cleans promotional VIP/paid tip banners (`TIP` / `TIP_V2`, including iPad OGV pages)
+ * and commercial era event banners inside `/pgc/page/channel`, `/ogv/page/v2/bangumi`,
+ * and `/ogv/page/v2/cinema` JSON responses.
+ */
+export function handlePgcChannelJson(json: Record<string, unknown>): boolean {
+  if (!isRecord(json.data) || !Array.isArray(json.data.modules)) {
+    return false;
+  }
+
+  let changed = false;
+  const keptModules: unknown[] = [];
+
+  for (const mod of json.data.modules) {
+    if (isRecord(mod)) {
+      const modType = typeof mod.type === 'string' ? mod.type : '';
+      if (PGC_PROMO_MODULE_TYPES.has(modType)) {
+        changed = true;
+        continue;
+      }
+      if (modType === 'BANNER' && isRecord(mod.module_data) && Array.isArray(mod.module_data.items)) {
+        const beforeItems = mod.module_data.items.length;
+        const filteredItems = mod.module_data.items.filter((item) => {
+          if (!isRecord(item) || typeof item.url !== 'string') return true;
+          return !PGC_PROMO_BANNER_URL_PATTERN.test(item.url.trim());
+        });
+        if (filteredItems.length !== beforeItems) {
+          mod.module_data.items = filteredItems;
+          changed = true;
+        }
+      }
+    }
+    keptModules.push(mod);
+  }
+
+  if (changed) {
+    json.data.modules = keptModules;
+  }
+  return changed;
+}
+
+/**
+ * Suppresses PGC promotional activity popup overlays on `/pgc/activity/deliver/material/receive`.
+ */
+export function handlePgcActivityMaterialJson(json: Record<string, unknown>): boolean {
+  if (!isRecord(json.data)) {
+    return false;
+  }
+  const data = json.data;
+  const alreadyClean =
+    data.closeType === 'close_win' &&
+    Array.isArray(data.container) &&
+    data.container.length === 0 &&
+    data.showTime === '';
+  if (alreadyClean) {
+    return false;
+  }
+  data.closeType = 'close_win';
+  data.container = [];
+  data.showTime = '';
+  return true;
+}
+
+/**
+ * Clears dedicated ad/activity material endpoints (`/x/vip/ads/materials`, `/x/resource/top/activity`).
+ */
+export function handleCommercialMaterialEmptyJson(json: Record<string, unknown>): boolean {
+  if (json.code === -404 && json.data === null) {
+    return false;
+  }
+  json.code = -404;
+  json.message = '-404';
+  json.data = null;
+  return true;
+}

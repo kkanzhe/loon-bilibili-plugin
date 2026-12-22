@@ -186,6 +186,13 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       'https://grpc.biliapi.net/bilibili.app.splash.v1.Splash/List',
       'https://app.bilibili.com/x/v2/feed/index?idx=1',
       'https://app.bilibili.com/x/v2/feed/index/story?idx=1',
+      'https://api.bilibili.com/pgc/page/channel?mobi_app=iphone',
+      'https://api.bilibili.com/ogv/page/v2/bangumi?mobi_app=ipad',
+      'https://api.bilibili.com/ogv/page/v2/cinema?mobi_app=ipad',
+      'https://api.bilibili.com/pgc/activity/deliver/material/receive?foo=1',
+      'https://app.bilibili.com/x/vip/ads/materials?foo=1',
+      'https://app.bilibili.com/x/resource/top/activity?foo=1',
+      'https://api.bilibili.com/pgc/view/v2/app/season?season_id=123',
       'https://grpc.biliapi.net/bilibili.app.show.v1.Popular/Index',
       'https://grpc.biliapi.net/bilibili.app.show.popular.v1.Popular/Index',
       'https://grpc.biliapi.net/bilibili.app.dynamic.v2.Dynamic/DynAll',
@@ -2322,7 +2329,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
 
   it('11) CDN auto-optimization E2E across PlayViewUnite, legacy/PGC PlayView gRPC, and JSON playurl with cache hit & fallback preservation', async () => {
     const sampleUposHw =
-      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig1';
+      'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/85/24/30808542485/30808542485-1-100047.m4s?e=abc&os=hwbv&upsig=sig1';
     const sampleMcdn =
       'https://xy111.mcdn.bilivideo.cn:4483/v1/resource/30808542485-1-100047.m4s?os=mcdn&sign=m1';
     const samplePcdn =
@@ -2639,7 +2646,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const cosA =
       'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/85/24/30808542485/videoA.m4s?e=aaa&os=cosbv&upsig=sigA';
     const hwB =
-      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/85/24/30808542485/videoB.m4s?e=bbb&os=hwbv&upsig=sigB';
+      'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/85/24/30808542485/videoB.m4s?e=bbb&os=hwbv&upsig=sigB';
     const mcdn =
       'https://xy111.mcdn.bilivideo.cn:4483/v1/resource/30808542485.m4s?os=mcdn&sign=m1';
     const pcdn =
@@ -2853,13 +2860,13 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const uposA =
       'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/10/10/100/streamA.m4s?e=a&os=alibv&upsig=sigA';
     const uposB =
-      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
+      'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
     const uposCosB =
       'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/20/20/200/streamB.m4s?e=b&os=hwbv&upsig=sigB';
     const uposS1 =
       'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/30/30/300/seg1.m4s?e=s1&os=alibv&upsig=sigS1';
     const uposS2 =
-      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2';
+      'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/40/40/400/seg2.m4s?e=s2&os=hwbv&upsig=sigS2';
     const mcdn =
       'https://xy111.mcdn.bilivideo.cn:4483/v1/resource/30808542485.m4s?os=mcdn&sign=m1';
     const pcdn =
@@ -3102,5 +3109,131 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(p2bParsed.data.durl[0].backup_url).toEqual([mcdn]);
     expect(p2bParsed.data.durl[1].url).toBe(mcdn);
     expect(p2bParsed.data.durl[1].backup_url).toEqual([pcdn]);
+  });
+
+  it('15) Upstream sync E2E: iPad OGV TIP_V2/era banners, PGC season payment, AIRelateAsync AsyncModule, and CDN 302-to-P2P rescue', async () => {
+    // 1) iPad OGV /ogv/page/v2/bangumi removes TIP_V2 and blackboard/era banners
+    const ogvRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://api.bilibili.com/ogv/page/v2/bangumi?mobi_app=ipad' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            modules: [
+              { type: 'TIP_V2', title: 'Paid VIP banner' },
+              {
+                type: 'BANNER',
+                module_data: {
+                  items: [
+                    { title: 'Organic Bangumi', url: 'https://www.bilibili.com/bangumi/play/ss1' },
+                    { title: 'Era Promo', url: 'https://www.bilibili.com/blackboard/era/ad123' },
+                  ],
+                },
+              },
+            ],
+          },
+        }),
+      },
+      argument: { removeFeedAd: true, logLevel: 'off' },
+    });
+    const ogvJson = JSON.parse(ogvRes.doneResult.body as string);
+    expect(ogvJson.data.modules).toHaveLength(1);
+    expect(ogvJson.data.modules[0].module_data.items).toEqual([
+      { title: 'Organic Bangumi', url: 'https://www.bilibili.com/bangumi/play/ss1' },
+    ]);
+
+    // 2) /pgc/view/v2/app/season removes data.payment under removePauseAd
+    const seasonRes = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://api.bilibili.com/pgc/view/v2/app/season?season_id=999' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: { season_id: 999, payment: { dialog: 'buy vip' } },
+        }),
+      },
+      argument: { removePauseAd: true, logLevel: 'off' },
+    });
+    const seasonJson = JSON.parse(seasonRes.doneResult.body as string);
+    expect(seasonJson.data.season_id).toBe(999);
+    expect(seasonJson.data.payment).toBeUndefined();
+
+    // 3) AIRelateAsync real AsyncModule { repeated Module modules = 1 } drops MERCHANDISE & ad cards
+    const asyncPayload = encodeFields([
+      makeBytesField(1, new Uint8Array([0x01])),
+      makeMessageField(2, [
+        makeMessageField(1, [makeVarintField(1, 55)]), // MERCHANDISE
+        makeMessageField(1, [
+          makeVarintField(1, 28),
+          makeMessageField(22, [
+            makeMessageField(1, [makeVarintField(1, 1)]), // AV
+            makeMessageField(1, [makeVarintField(1, 5)]), // CM_TYPE
+          ]),
+        ]),
+      ]),
+    ]);
+    const aiE2e = await runInLoonVm({
+      script: RESPONSE_BUNDLE,
+      request: { url: 'https://grpc.biliapi.net/bilibili.app.viewunite.v1.View/AIRelateAsync' },
+      response: { status: 200, body: wrapGrpcFrame(asyncPayload, 0) },
+      argument: { removePauseAd: true, logLevel: 'off' },
+    });
+    const aiOutRoot = decodeFields(unwrapGrpcFrame(aiE2e.doneResult.body, 200)!.payload);
+    expect(hasField(aiOutRoot, 1)).toBe(false);
+    const aiOutAsyncMod = decodeFields(getLastBytes(aiOutRoot, 2)!);
+    expect(aiOutAsyncMod.filter((f) => f.fieldNumber === 1)).toHaveLength(1);
+
+    // 4) Stale mirrorhw cache is invalidated, HTTP 302 probe responses are rejected, and a mirrorhw stream is rescued to clean mirrorhwb
+    const mirrorHwUrl =
+      'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/85/24/30808542485/vid.m4s?e=abc&os=hwbv&upsig=sig1';
+    const newPcdnUrl = 'https://zz12.yirujs.com/v1/resource/vid.m4s?os=pcdn&sign=x1';
+    const store = new Map<string, string>([
+      [
+        'bili:cdn:best:v1',
+        JSON.stringify({
+          bestHost: 'upos-sz-mirrorhw.bilivideo.com',
+          rankedHosts: ['upos-sz-mirrorhw.bilivideo.com'],
+          latencies: { 'upos-sz-mirrorhw.bilivideo.com': 15 },
+          ts: 9_000_000,
+        }),
+      ],
+    ]);
+    const cdnRescue = await runInLoonVm({
+      script: JSON_BUNDLE,
+      store,
+      nowMs: 9_005_000,
+      request: { url: 'https://api.bilibili.com/x/player/wbi/playurl?bvid=BV1Yo3sz6EbG&cid=30808542485' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            dash: {
+              video: [{ id: 80, baseUrl: newPcdnUrl, backupUrl: [mirrorHwUrl] }],
+            },
+          },
+        }),
+      },
+      argument: { enableCdnOptimize: true, cdnPreference: 'auto', cdnCacheTtl: '30', logLevel: 'off' },
+      httpMock: (call) => {
+        // Ensure mirrorhw is NEVER probed; simulate 302 on mirror08c and clean 206 on mirrorhwb
+        if (call.url.includes('upos-sz-mirror08c.bilivideo.com')) {
+          return { status: 302, headers: { Location: 'https://zz12.yirujs.com/' }, body: '' };
+        }
+        if (call.url.includes('upos-sz-mirrorhwb.bilivideo.com')) {
+          return { status: 206, body: '' };
+        }
+        return { status: 403, body: '' };
+      },
+    });
+    expect(cdnRescue.httpCalls.some((c) => c.url.includes('upos-sz-mirrorhw.bilivideo.com'))).toBe(false);
+    const rescuedJson = JSON.parse(cdnRescue.doneResult.body as string);
+    expect(rescuedJson.data.dash.video[0].baseUrl).toBe(
+      'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/85/24/30808542485/vid.m4s?e=abc&os=hwbv&upsig=sig1'
+    );
+    expect(store.get('bili:cdn:best:v1')).toContain('upos-sz-mirrorhwb.bilivideo.com');
   });
 });

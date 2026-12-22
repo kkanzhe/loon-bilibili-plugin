@@ -45,11 +45,57 @@ const UPOS_OVERSEAS_MIRROR_REGEX =
 const UPOS_BILIVIDEO_HOST_REGEX = /^upos-[a-z0-9-]+\.bilivideo\.com$/i;
 const UPOS_AKAMAI_HOST_REGEX = /^upos-[a-z0-9-]+\.akamaized\.net$/i;
 const BCACHE_HOST_REGEX = /^cn-[a-z0-9-]+\.bilivideo\.(?:com|cn)$/i;
-const PCDN_HOST_REGEX =
-  /(?:\.szbdyd\.com$|\.mcdn\.bilivideo\.(?:cn|com)$|\.xycdn\.com$|pcdn|mcdn)/i;
-const INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache)(?:&|$)/i;
+const PCDN_HOST_SUFFIXES = [
+  'szbdyd.com',
+  'mcdn.bilivideo.cn',
+  'mcdn.bilivideo.com',
+  'mcdn.bilivideo.net',
+  'xycdn.com',
+  'nexusedgeio.com',
+  'ahdohpiechei.com',
+  'mountaintoys.cn',
+  'bvmlt.top',
+  'yirujs.com',
+] as const;
+const EXACT_PCDN_HOSTS = new Set<string>([
+  // Mirror-named node whose TLS cert / edge behavior belongs to PCDN
+  'upos-sz-mirror14b.bilivideo.com',
+]);
+const REDIRECT_TO_P2P_UPOS_HOSTS = new Set<string>([
+  // Live-verified UPOS mirrors returning HTTP 302 redirects to P2P CDN (yirujs.com)
+  'upos-sz-mirrorhw.bilivideo.com',
+  'upos-sz-mirrorhwo1.bilivideo.com',
+]);
+const PCDN_KEYWORD_REGEX = /(?:pcdn|mcdn|302ppio|302kodo)/i;
+const INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache|302ppio|302kodo)(?:&|$)/i;
 const BCACHE_OS_PARAM_REGEX = /(?:^|[?&])os=bcache(?:&|$)/i;
-const PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn)(?:&|$)/i;
+const PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|302ppio|302kodo)(?:&|$)/i;
+
+function hostMatchesDomainSuffix(host: string, suffix: string): boolean {
+  return host === suffix || host.endsWith(`.${suffix}`);
+}
+
+export function isPcdnHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/\.+$/, '');
+  if (!normalized) return false;
+  if (EXACT_PCDN_HOSTS.has(normalized)) return true;
+  if (PCDN_KEYWORD_REGEX.test(normalized)) return true;
+  for (const suffix of PCDN_HOST_SUFFIXES) {
+    if (hostMatchesDomainSuffix(normalized, suffix)) {
+      return true;
+    }
+  }
+  const firstLabel = normalized.split('.', 1)[0] ?? '';
+  if (firstLabel.includes('302')) {
+    return true;
+  }
+  return false;
+}
+
+export function isRedirectToP2pUposHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/\.+$/, '');
+  return REDIRECT_TO_P2P_UPOS_HOSTS.has(normalized);
+}
 
 const TIER_WEIGHT: Record<CdnTier, number> = {
   mirror_domestic: 0,
@@ -111,7 +157,11 @@ export function classifyCdnHost(host: string, search = ''): CdnTier {
   if (IPV4_REGEX.test(normalized) || normalized.startsWith('[')) {
     return 'pcdn';
   }
-  if (PCDN_HOST_REGEX.test(normalized) || PCDN_OS_PARAM_REGEX.test(search)) {
+  if (
+    isPcdnHost(normalized) ||
+    isRedirectToP2pUposHost(normalized) ||
+    PCDN_OS_PARAM_REGEX.test(search)
+  ) {
     return 'pcdn';
   }
   if (UPOS_OVERSEAS_MIRROR_REGEX.test(normalized)) {
@@ -145,7 +195,7 @@ export function isHostSwappableUposUrl(rawUrl: string): boolean {
   if (!parsed) return false;
   if (parsed.port !== '') return false;
   if (!UPOS_BILIVIDEO_HOST_REGEX.test(parsed.host)) return false;
-  if (PCDN_HOST_REGEX.test(parsed.host)) return false;
+  if (isPcdnHost(parsed.host)) return false;
   if (!parsed.pathname.startsWith('/upgcxcode/')) return false;
   if (INCOMPATIBLE_OS_PARAM_REGEX.test(parsed.search)) return false;
   return true;
@@ -153,8 +203,11 @@ export function isHostSwappableUposUrl(rawUrl: string): boolean {
 
 export function isValidTargetUposHost(host: string): boolean {
   const cleaned = host.trim().toLowerCase().replace(/\.+$/, '');
-  if (!cleaned || PCDN_HOST_REGEX.test(cleaned)) return false;
-  return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned) || UPOS_OVERSEAS_MIRROR_REGEX.test(cleaned);
+  if (!cleaned) return false;
+  if (isPcdnHost(cleaned) || isRedirectToP2pUposHost(cleaned)) return false;
+  // Akamai (*.akamaized.net) requires Akamai hdnts tokens and rejects bilivideo.com UPOS signatures (HTTP 403).
+  if (hostMatchesDomainSuffix(cleaned, 'akamaized.net')) return false;
+  return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned);
 }
 
 /**

@@ -16,26 +16,30 @@ const MAX_RANKED_HOSTS = 4;
 
 /**
  * Live-verified official domestic Bilibili UPOS mirror CDN nodes spanning
- * AliCloud, Tencent COS, Huawei Cloud, and Baidu BOS.
+ * AliCloud, Tencent COS, Huawei Cloud (non-redirecting edges), and Baidu BOS.
  */
 export const DEFAULT_AUTO_CDN_CANDIDATES: readonly string[] = [
   'upos-sz-mirrorali.bilivideo.com',
   'upos-sz-mirroralib.bilivideo.com',
   'upos-sz-mirrorcos.bilivideo.com',
   'upos-sz-mirrorcosb.bilivideo.com',
-  'upos-sz-mirrorhw.bilivideo.com',
   'upos-sz-mirrorhwb.bilivideo.com',
   'upos-sz-mirror08c.bilivideo.com',
+  'upos-sz-mirror08h.bilivideo.com',
   'upos-sz-mirrorbos.bilivideo.com',
 ];
 
 export const CDN_PREFERENCE_HOSTS: Readonly<Record<Exclude<CdnPreference, 'auto'>, readonly string[]>> = {
   ali: ['upos-sz-mirrorali.bilivideo.com', 'upos-sz-mirroralib.bilivideo.com'],
-  cos: ['upos-sz-mirrorcos.bilivideo.com', 'upos-sz-mirrorcosb.bilivideo.com'],
+  cos: [
+    'upos-sz-mirrorcos.bilivideo.com',
+    'upos-sz-mirrorcosb.bilivideo.com',
+    'upos-sz-mirrorcoso1.bilivideo.com',
+  ],
   hw: [
-    'upos-sz-mirrorhw.bilivideo.com',
     'upos-sz-mirrorhwb.bilivideo.com',
     'upos-sz-mirror08c.bilivideo.com',
+    'upos-sz-mirror08h.bilivideo.com',
   ],
   bos: ['upos-sz-mirrorbos.bilivideo.com', 'upos-sz-mirrorbd.bilivideo.com'],
   aliov: ['upos-sz-mirroraliov.bilivideo.com', 'upos-sz-mirrorali.bilivideo.com'],
@@ -153,10 +157,20 @@ function writeCdnFailureCooldown(now: number): void {
   });
 }
 
+function hasRedirectLocationHeader(headers: Record<string, string> | undefined): boolean {
+  if (!headers) return false;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'location' && typeof v === 'string' && v.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isReachableRootProbeStatus(status: number): boolean {
   // Official Bilibili UPOS edges return 959 (Ali/HW/BOS) or 403 (Tencent COS) on `/`.
-  // Any non-5xx HTTP response proves DNS + TLS + edge PoP RTT reachability.
-  return (status >= 200 && status < 500) || status === 959;
+  // Strictly reject 3xx redirects (e.g. mirror hosts redirecting to P2P/PCDN) and 5xx errors.
+  return (status >= 200 && status < 300) || (status >= 400 && status < 500) || status === 959;
 }
 
 function isPlayableRangeProbeStatus(status: number): boolean {
@@ -182,6 +196,11 @@ async function probeSingleHost(
   const startedAt = Date.now();
   const res = await httpGet(probeUrl, headers, timeoutMs);
   if (res.error) {
+    return null;
+  }
+
+  // Reject any HTTP 3xx or explicit Location redirect to avoid selecting P2P-redirecting edges
+  if ((res.status >= 300 && res.status < 400) || hasRedirectLocationHeader(res.headers)) {
     return null;
   }
 

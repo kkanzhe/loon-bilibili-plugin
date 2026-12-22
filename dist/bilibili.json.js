@@ -17,10 +17,54 @@
   var UPOS_BILIVIDEO_HOST_REGEX = /^upos-[a-z0-9-]+\.bilivideo\.com$/i;
   var UPOS_AKAMAI_HOST_REGEX = /^upos-[a-z0-9-]+\.akamaized\.net$/i;
   var BCACHE_HOST_REGEX = /^cn-[a-z0-9-]+\.bilivideo\.(?:com|cn)$/i;
-  var PCDN_HOST_REGEX = /(?:\.szbdyd\.com$|\.mcdn\.bilivideo\.(?:cn|com)$|\.xycdn\.com$|pcdn|mcdn)/i;
-  var INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache)(?:&|$)/i;
+  var PCDN_HOST_SUFFIXES = [
+    "szbdyd.com",
+    "mcdn.bilivideo.cn",
+    "mcdn.bilivideo.com",
+    "mcdn.bilivideo.net",
+    "xycdn.com",
+    "nexusedgeio.com",
+    "ahdohpiechei.com",
+    "mountaintoys.cn",
+    "bvmlt.top",
+    "yirujs.com"
+  ];
+  var EXACT_PCDN_HOSTS = /* @__PURE__ */ new Set([
+    // Mirror-named node whose TLS cert / edge behavior belongs to PCDN
+    "upos-sz-mirror14b.bilivideo.com"
+  ]);
+  var REDIRECT_TO_P2P_UPOS_HOSTS = /* @__PURE__ */ new Set([
+    // Live-verified UPOS mirrors returning HTTP 302 redirects to P2P CDN (yirujs.com)
+    "upos-sz-mirrorhw.bilivideo.com",
+    "upos-sz-mirrorhwo1.bilivideo.com"
+  ]);
+  var PCDN_KEYWORD_REGEX = /(?:pcdn|mcdn|302ppio|302kodo)/i;
+  var INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache|302ppio|302kodo)(?:&|$)/i;
   var BCACHE_OS_PARAM_REGEX = /(?:^|[?&])os=bcache(?:&|$)/i;
-  var PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn)(?:&|$)/i;
+  var PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|302ppio|302kodo)(?:&|$)/i;
+  function hostMatchesDomainSuffix(host, suffix) {
+    return host === suffix || host.endsWith(`.${suffix}`);
+  }
+  function isPcdnHost(host) {
+    const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+    if (!normalized) return false;
+    if (EXACT_PCDN_HOSTS.has(normalized)) return true;
+    if (PCDN_KEYWORD_REGEX.test(normalized)) return true;
+    for (const suffix of PCDN_HOST_SUFFIXES) {
+      if (hostMatchesDomainSuffix(normalized, suffix)) {
+        return true;
+      }
+    }
+    const firstLabel = normalized.split(".", 1)[0] ?? "";
+    if (firstLabel.includes("302")) {
+      return true;
+    }
+    return false;
+  }
+  function isRedirectToP2pUposHost(host) {
+    const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+    return REDIRECT_TO_P2P_UPOS_HOSTS.has(normalized);
+  }
   var TIER_WEIGHT = {
     mirror_domestic: 0,
     mirror_overseas: 1,
@@ -69,7 +113,7 @@
     if (IPV4_REGEX.test(normalized) || normalized.startsWith("[")) {
       return "pcdn";
     }
-    if (PCDN_HOST_REGEX.test(normalized) || PCDN_OS_PARAM_REGEX.test(search)) {
+    if (isPcdnHost(normalized) || isRedirectToP2pUposHost(normalized) || PCDN_OS_PARAM_REGEX.test(search)) {
       return "pcdn";
     }
     if (UPOS_OVERSEAS_MIRROR_REGEX.test(normalized)) {
@@ -96,15 +140,17 @@
     if (!parsed) return false;
     if (parsed.port !== "") return false;
     if (!UPOS_BILIVIDEO_HOST_REGEX.test(parsed.host)) return false;
-    if (PCDN_HOST_REGEX.test(parsed.host)) return false;
+    if (isPcdnHost(parsed.host)) return false;
     if (!parsed.pathname.startsWith("/upgcxcode/")) return false;
     if (INCOMPATIBLE_OS_PARAM_REGEX.test(parsed.search)) return false;
     return true;
   }
   function isValidTargetUposHost(host) {
     const cleaned = host.trim().toLowerCase().replace(/\.+$/, "");
-    if (!cleaned || PCDN_HOST_REGEX.test(cleaned)) return false;
-    return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned) || UPOS_OVERSEAS_MIRROR_REGEX.test(cleaned);
+    if (!cleaned) return false;
+    if (isPcdnHost(cleaned) || isRedirectToP2pUposHost(cleaned)) return false;
+    if (hostMatchesDomainSuffix(cleaned, "akamaized.net")) return false;
+    return UPOS_BILIVIDEO_HOST_REGEX.test(cleaned);
   }
   function swapUposHost(rawUrl, targetHost) {
     if (!isHostSwappableUposUrl(rawUrl)) return null;
@@ -756,18 +802,22 @@
     "upos-sz-mirroralib.bilivideo.com",
     "upos-sz-mirrorcos.bilivideo.com",
     "upos-sz-mirrorcosb.bilivideo.com",
-    "upos-sz-mirrorhw.bilivideo.com",
     "upos-sz-mirrorhwb.bilivideo.com",
     "upos-sz-mirror08c.bilivideo.com",
+    "upos-sz-mirror08h.bilivideo.com",
     "upos-sz-mirrorbos.bilivideo.com"
   ];
   var CDN_PREFERENCE_HOSTS = {
     ali: ["upos-sz-mirrorali.bilivideo.com", "upos-sz-mirroralib.bilivideo.com"],
-    cos: ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorcosb.bilivideo.com"],
+    cos: [
+      "upos-sz-mirrorcos.bilivideo.com",
+      "upos-sz-mirrorcosb.bilivideo.com",
+      "upos-sz-mirrorcoso1.bilivideo.com"
+    ],
     hw: [
-      "upos-sz-mirrorhw.bilivideo.com",
       "upos-sz-mirrorhwb.bilivideo.com",
-      "upos-sz-mirror08c.bilivideo.com"
+      "upos-sz-mirror08c.bilivideo.com",
+      "upos-sz-mirror08h.bilivideo.com"
     ],
     bos: ["upos-sz-mirrorbos.bilivideo.com", "upos-sz-mirrorbd.bilivideo.com"],
     aliov: ["upos-sz-mirroraliov.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"],
@@ -840,8 +890,17 @@
       cooldownUntil: now + CDN_FAIL_COOLDOWN_MS
     });
   }
+  function hasRedirectLocationHeader(headers) {
+    if (!headers) return false;
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === "location" && typeof v === "string" && v.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
   function isReachableRootProbeStatus(status) {
-    return status >= 200 && status < 500 || status === 959;
+    return status >= 200 && status < 300 || status >= 400 && status < 500 || status === 959;
   }
   function isPlayableRangeProbeStatus(status) {
     return status === 200 || status === 206;
@@ -858,6 +917,9 @@
     const startedAt = Date.now();
     const res = await httpGet(probeUrl, headers, timeoutMs);
     if (res.error) {
+      return null;
+    }
+    if (res.status >= 300 && res.status < 400 || hasRedirectLocationHeader(res.headers)) {
       return null;
     }
     const ok = swappedUrl ? isPlayableRangeProbeStatus(res.status) : isReachableRootProbeStatus(res.status);
@@ -935,7 +997,7 @@
   }
 
   // src/handlers/comment.ts
-  var COMMERCIAL_URL_PATTERN = /(?:b23\.tv\/(?:cm|mall)|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
+  var COMMERCIAL_URL_PATTERN = /(?:b23\.tv\/(?:cm|mall)|cm\.bilibili\.com|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
   function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
@@ -1099,6 +1161,77 @@
     }
     return changed;
   }
+  var PGC_PROMO_MODULE_TYPES = /* @__PURE__ */ new Set(["TIP", "TIP_V2"]);
+  var PGC_PROMO_BANNER_URL_PATTERN = /^https?:\/\/www\.bilibili\.com\/blackboard\/era\//i;
+  function handlePgcChannelJson(json) {
+    if (!isRecord2(json.data) || !Array.isArray(json.data.modules)) {
+      return false;
+    }
+    let changed = false;
+    const keptModules = [];
+    for (const mod of json.data.modules) {
+      if (isRecord2(mod)) {
+        const modType = typeof mod.type === "string" ? mod.type : "";
+        if (PGC_PROMO_MODULE_TYPES.has(modType)) {
+          changed = true;
+          continue;
+        }
+        if (modType === "BANNER" && isRecord2(mod.module_data) && Array.isArray(mod.module_data.items)) {
+          const beforeItems = mod.module_data.items.length;
+          const filteredItems = mod.module_data.items.filter((item) => {
+            if (!isRecord2(item) || typeof item.url !== "string") return true;
+            return !PGC_PROMO_BANNER_URL_PATTERN.test(item.url.trim());
+          });
+          if (filteredItems.length !== beforeItems) {
+            mod.module_data.items = filteredItems;
+            changed = true;
+          }
+        }
+      }
+      keptModules.push(mod);
+    }
+    if (changed) {
+      json.data.modules = keptModules;
+    }
+    return changed;
+  }
+  function handlePgcActivityMaterialJson(json) {
+    if (!isRecord2(json.data)) {
+      return false;
+    }
+    const data = json.data;
+    const alreadyClean = data.closeType === "close_win" && Array.isArray(data.container) && data.container.length === 0 && data.showTime === "";
+    if (alreadyClean) {
+      return false;
+    }
+    data.closeType = "close_win";
+    data.container = [];
+    data.showTime = "";
+    return true;
+  }
+  function handleCommercialMaterialEmptyJson(json) {
+    if (json.code === -404 && json.data === null) {
+      return false;
+    }
+    json.code = -404;
+    json.message = "-404";
+    json.data = null;
+    return true;
+  }
+
+  // src/handlers/player.ts
+  function handlePgcSeasonJson(json) {
+    const data = json.data;
+    if (typeof data !== "object" || data === null || Array.isArray(data)) {
+      return false;
+    }
+    const rec = data;
+    if (!("payment" in rec) || rec.payment === void 0) {
+      return false;
+    }
+    delete rec.payment;
+    return true;
+  }
 
   // src/handlers/splash.ts
   function isRecord3(value) {
@@ -1228,6 +1361,26 @@
         if (config.removeFeedAd) {
           changed = handleFeedIndexJson(json);
           if (changed) logger.info("Filtered home feed index ads (JSON)");
+        }
+      } else if (/\/(?:pgc\/page\/channel|ogv\/page\/v2\/(?:bangumi|cinema))(?:\?|$)/.test(url)) {
+        if (config.removeFeedAd) {
+          changed = handlePgcChannelJson(json);
+          if (changed) logger.info("Cleaned PGC/OGV channel tip & promo banners (JSON)");
+        }
+      } else if (/\/pgc\/activity\/deliver\/material\/receive(?:\?|$)/.test(url)) {
+        if (config.removeFeedAd) {
+          changed = handlePgcActivityMaterialJson(json);
+          if (changed) logger.info("Suppressed PGC activity popup material (JSON)");
+        }
+      } else if (/\/x\/(?:vip\/ads\/materials|resource\/top\/activity)(?:\?|$)/.test(url)) {
+        if (config.removeFeedAd) {
+          changed = handleCommercialMaterialEmptyJson(json);
+          if (changed) logger.info("Cleared VIP/top activity ad materials (JSON)");
+        }
+      } else if (/\/pgc\/view\/v2\/app\/season(?:\?|$)/.test(url)) {
+        if (config.removePauseAd) {
+          changed = handlePgcSeasonJson(json);
+          if (changed) logger.info("Removed PGC season payment promo banner (JSON)");
         }
       } else if (/\/x\/v2\/reply(?:\/main)?(?:\?|$)/.test(url)) {
         if (config.removeCommentAd) {

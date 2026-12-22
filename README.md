@@ -6,12 +6,12 @@
 
 1. **移除开屏广告**：拦截 HTTP JSON（`/x/v2/splash/*`）与 gRPC（`Splash/List`）开屏请求，并将拉取间隔拉长至一年。
 2. **移除青少年模式弹窗**：覆盖 gRPC（`Teenagers/ModeStatus`）与 HTTP JSON（`/x/v2/account/mode/status`、`/x/v2/account/teenagers/status`）。
-3. **移除主页流与动态广告**：过滤首页推荐流（`/x/v2/feed/index`）、竖屏 Story（`/x/v2/feed/index/story`）、热门（`Popular/Index`）与动态（`DynAll` / `DynVideo`）中的商业广告与挂件，保留正常视频与番剧卡片。
-4. **移除视频暂停与播放页广告**：清空暂停广告（`PlayPause`）、播完页广告（`ViewEndPage`）、免流推广（`TFInfo`），清理新版 `viewunite` / 旧版 `view.v1`（含 iPad）播放页及关联推荐中的商业模块与卡片、播放器提示条（`PlayViewUnite`）以及弹幕商业活动浮层（`DmView`）。
+3. **移除主页流、动态与番剧/影视频道推广广告**：过滤首页推荐流（`/x/v2/feed/index`）、竖屏 Story（`/x/v2/feed/index/story`）、热门（`Popular/Index`）、动态（`DynAll` / `DynVideo`）、番剧/影视频道页付费提示横幅与活动推广 Banner（`/pgc/page/channel`、iPad `/ogv/page/v2/bangumi` & `/ogv/page/v2/cinema`、`TIP`/`TIP_V2`）、PGC 活动弹窗与 VIP 广告素材，保留正常视频与番剧卡片。
+4. **移除视频暂停与播放页广告**：清空暂停广告（`PlayPause`）、播完页广告（`ViewEndPage`）、免流推广（`TFInfo`），清理新版 `viewunite`（含 `AIRelateAsync` `AsyncModule` 与 `UGC_HEADLINE` 推广标签）/ 旧版 `view.v1`（含 iPad）播放页及关联推荐中的商业模块与卡片、番剧详情页付费横幅（`/pgc/view/v2/app/season`）、播放器提示条（`PlayViewUnite`）以及弹幕商业活动浮层（`DmView`）。
 5. **移除评论区上方与置顶广告**：清理评论区上方横幅广告、混合商业卡片、商业置顶卡片（保留投票与 UP 主精选等正常卡片）以及商业带货/应用下载置顶评论（保留正常 UP 主置顶评论）。
 6. **集成空降助手（SponsorBlock）**：默认对接社区公共节点 `https://bsb.mugendaimewtype.com`，通过 `x-bili-trace-id` 单请求精确关联（独立分键存储并带冲突保护，不修改发往 B 站的请求头，兼容响应阶段无二进制 `$request.body` 场景），在 `ViewProgress` 注入连续进度条章节分段（兼容已有 UP 主分段并完整保留正常互动/引导数据；无 UP 分段时自动补齐从 `00:00` 开始的正片区间），在 `DmSegMobile` 采用零分配流式线缆扫描与原位拼接注入可点击直达的滚动降落伞空降弹幕（兼容 6 分钟分段与跳转区间拉取 `pull_mode=1`，完整保留原始弹幕、未知字段与响应头一致性），并支持可选系统通知提醒（`bsbNotify`）。
-7. **B 站 CDN 自动测速优选**：拦截 `PlayViewUnite`、`PlayView`（UGC/PGC gRPC）及 JSON `playurl` 播放流接口，自动对主流官方 `upos` 镜像 CDN（阿里/腾讯/华为/百度等）执行并发低开销探测并缓存最优节点至本地 `$persistentStore`（支持自定义缓存时长与手动偏好覆盖），自动降权 `*.szbdyd.com`、`*.mcdn.bilivideo.*` 等 PCDN/MCDN 节点，严格校验 `/upgcxcode/` 签名兼容性（绝不盲目改写不兼容的 PCDN/MCDN URL），并保留原始/官方节点在 `backup_url` 兜底回退。
-8. **反绕过规则内置**：插件 `[Rule]` 仅针对 B 站专属域名与路径内置 QUIC（UDP 443）及 HTTPDNS（`httpdns.bilivideo.com`、`/x/resource/ip`）拦截规则（不包含可能误伤其他 App 的全局共享 IP 段规则），在流量经过 Loon 规则引擎时协助客户端回退至可解密的域名级 TCP HTTP/2。
+7. **B 站 CDN 自动测速优选**：拦截 `PlayViewUnite`、`PlayView`（UGC/PGC gRPC）及 JSON `playurl` 播放流接口，自动对已实测无 302 跳转的主流官方 `upos` 镜像 CDN（阿里/腾讯/华为 `mirrorhwb`·`08c`·`08h`/百度等）执行并发低开销探测并缓存最优节点至本地 `$persistentStore`（支持自定义缓存时长与手动偏好覆盖，自动过滤 HTTP 3xx/P2P 跳转节点），自动降权 `*.szbdyd.com`、`*.mcdn.bilivideo.*`、`*.yirujs.com`、`*.nexusedgeio.com`、`*.ahdohpiechei.com`、`*.mountaintoys.cn`、`*.bvmlt.top`、`upos-sz-mirror14b`、`302*` 子域及已知 302 跳 P2P 的 `mirrorhw`/`mirrorhwo1` 节点，严格校验 `/upgcxcode/` 签名兼容性并规避 Akamai（`*.akamaized.net`）跨签名替换 403，保留原始/官方节点在 `backup_url` 兜底回退。
+8. **反绕过规则内置**：插件 `[Rule]` 仅针对 B 站专属域名与路径内置 QUIC（UDP 443）、HTTPDNS（`httpdns.bilivideo.com`、`/x/resource/ip`）及 `chat.bilibili.com` 域内 P2P/STUN/Tracker 拦截规则（不包含可能误伤其他 App 的全局端口或共享 IP 段规则），在流量经过 Loon 规则引擎时协助客户端回退至可解密的域名级 TCP HTTP/2。
 
 ---
 
