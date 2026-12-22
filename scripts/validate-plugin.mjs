@@ -111,6 +111,27 @@ function stripTrailingSyntaxDelimiters(token) {
   return out;
 }
 
+function getMatchedCloseDelimiter(openChar) {
+  if (openChar === '"' || openChar === "'" || openChar === '`') return openChar;
+  if (openChar === '<') return '>';
+  return '';
+}
+
+function extractMatchedDelimiterToken(content, outerStart, valueStart, scanFrom, extraStopRegex = null) {
+  const openChar = outerStart > 0 ? content[outerStart - 1] : '';
+  const closeChar = getMatchedCloseDelimiter(openChar);
+  let end = scanFrom;
+  while (end < content.length) {
+    const ch = content[end];
+    if (/[\u0000-\u001f\u007f\s]/.test(ch)) break;
+    if (closeChar && ch === closeChar) break;
+    if (extraStopRegex && extraStopRegex.test(ch)) break;
+    end += 1;
+  }
+  const rawToken = content.slice(valueStart, end);
+  return closeChar ? rawToken : stripTrailingSyntaxDelimiters(rawToken);
+}
+
 export function findForbiddenReferencesInContent(content, relPath) {
   const errors = [];
   for (const rule of FORBIDDEN_PATTERNS) {
@@ -120,9 +141,9 @@ export function findForbiddenReferencesInContent(content, relPath) {
   }
 
   // Strictly forbid every raw.githubusercontent.com occurrence EXCEPT this repository's own HTTPS path.
-  // Extract the full URL token stopping ONLY on whitespace, quotes, or angle brackets (never mid-path `,`, `;`, or `)`),
-  // then strip only trailing syntax delimiters (`,` / `.` and unmatched trailing `)`).
-  // Also allow `loon://import?plugin=<percent-encoded own raw URL>` ONLY when its decoded plugin URL passes `isAllowedOwnGithubRawUrl`.
+  // Match outer opening delimiter (`"`, `'`, `` ` ``, `<`) to its exact closing delimiter so embedded
+  // mismatched quotes/angle brackets are preserved verbatim and rejected by `isAllowedOwnGithubRawUrl`.
+  // When unquoted, stop only on whitespace/control chars and strip only trailing `,`/`.` and unmatched `)`.
   const LOON_IMPORT_PREFIX = 'loon://import?plugin=';
   const LOON_ENCODED_HTTPS_PREFIX = `${LOON_IMPORT_PREFIX}https%3a%2f%2f`;
   const rawHostRegex = /raw\.githubusercontent\.com/gi;
@@ -136,12 +157,12 @@ export function findForbiddenReferencesInContent(content, relPath) {
     const hasCleanSchemeBoundary = !charBeforeScheme || !/[a-z0-9+.\-/]/i.test(charBeforeScheme);
 
     if (hasHttpsScheme && hasCleanSchemeBoundary) {
-      let end = hostStart + match[0].length;
-      while (end < content.length && !/[\s"'`<>]/.test(content[end])) {
-        end += 1;
-      }
-      const rawToken = content.slice(prefixStart, end);
-      const candidateUrl = stripTrailingSyntaxDelimiters(rawToken);
+      const candidateUrl = extractMatchedDelimiterToken(
+        content,
+        prefixStart,
+        prefixStart,
+        hostStart + match[0].length
+      );
       if (!isAllowedOwnGithubRawUrl(candidateUrl)) {
         errors.push(
           `${relPath}: contains forbidden external GitHub raw script URL '${candidateUrl}'`
@@ -160,11 +181,13 @@ export function findForbiddenReferencesInContent(content, relPath) {
 
     if (hasLoonImportPrefix && hasCleanLoonBoundary) {
       const encodedParamStart = loonStart + LOON_IMPORT_PREFIX.length;
-      let end = hostStart + match[0].length;
-      while (end < content.length && !/[\s"'`<>&#]/.test(content[end])) {
-        end += 1;
-      }
-      const rawEncodedToken = stripTrailingSyntaxDelimiters(content.slice(encodedParamStart, end));
+      const rawEncodedToken = extractMatchedDelimiterToken(
+        content,
+        loonStart,
+        encodedParamStart,
+        hostStart + match[0].length,
+        /[&#]/
+      );
       let decodedPluginUrl = '';
       try {
         decodedPluginUrl = decodeURIComponent(rawEncodedToken);

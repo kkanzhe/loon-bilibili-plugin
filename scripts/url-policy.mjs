@@ -70,7 +70,7 @@ export function hasUnsafePathTraversal(rawPath) {
   return false;
 }
 
-const FORBIDDEN_RAW_URL_CHARS = /[\u0000-\u001f\u007f\s"'`\\,]/;
+const FORBIDDEN_RAW_URL_CHARS = /[\u0000-\u001f\u007f\s"'`<>\\,]/;
 
 /**
  * Parses and strictly validates an HTTPS URL without credentials, query, fragment,

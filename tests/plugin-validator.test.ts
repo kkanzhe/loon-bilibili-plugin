@@ -218,9 +218,27 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
   it('allows ONLY this repository own GitHub raw URL and strictly rejects third-party raw/gist/jsdelivr/bsbsb/myinfo URLs', async () => {
     const ownUrl = `${EXPECTED_PUBLIC_BASE_URL}/bilibili.response.js`;
     expect(isAllowedOwnGithubRawUrl(ownUrl)).toBe(true);
-    // Positive cases: trailing comma in Loon [Script] rule and Markdown link wrapped in (...)
+    // Positive cases: trailing comma in Loon [Script] rule, Markdown link wrapped in (...), and outer single-quoted own URL
     expect(findForbiddenReferencesInContent(`script-path=${ownUrl}, timeout=10`, 'test.lpx')).toEqual([]);
     expect(findForbiddenReferencesInContent(`[链接](${ownUrl})`, 'README.md')).toEqual([]);
+    expect(findForbiddenReferencesInContent(`const u = '${ownUrl}';`, 'test.js')).toEqual([]);
+
+    // Matched-delimiter negative cases:
+    // 1) Double-quoted URL containing an internal single quote + traversal MUST NOT truncate at the single quote
+    expect(
+      findForbiddenReferencesInContent(
+        `const u = "https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dir'sub/../../../other/repo/main/a.js";`,
+        'test.js'
+      ).length
+    ).toBeGreaterThan(0);
+
+    // 2) Unquoted loon://import?plugin= containing an internal single quote + traversal MUST NOT truncate at the single quote
+    expect(
+      findForbiddenReferencesInContent(
+        `loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdir'sub%2F..%2F..%2F..%2Fother%2Frepo%2Fa.lpx`,
+        'README.md'
+      ).length
+    ).toBeGreaterThan(0);
 
     // Ensure README.md itself passes forbidden reference scanning cleanly, while poisoned loon://import links are rejected
     const readmeContent = readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
