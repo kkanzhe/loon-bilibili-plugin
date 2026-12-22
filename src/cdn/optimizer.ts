@@ -67,6 +67,8 @@ const REDIRECT_TO_P2P_UPOS_HOSTS = new Set<string>([
   'upos-sz-mirrorhwo1.bilivideo.com',
 ]);
 const PCDN_KEYWORD_REGEX = /(?:pcdn|mcdn|302ppio|302kodo)/i;
+const BILIVIDEO_DOMAIN_SUFFIX_REGEX = /\.bilivideo\.[a-z0-9-]+$/i;
+const PCDN_302_SUBDOMAIN_LABEL_REGEX = /^(?:upos-[a-z0-9-]+-)?302[a-z0-9-]*$/i;
 const INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache|302ppio|302kodo)(?:&|$)/i;
 const BCACHE_OS_PARAM_REGEX = /(?:^|[?&])os=bcache(?:&|$)/i;
 const PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|302ppio|302kodo)(?:&|$)/i;
@@ -85,9 +87,13 @@ export function isPcdnHost(host: string): boolean {
       return true;
     }
   }
-  const firstLabel = normalized.split('.', 1)[0] ?? '';
-  if (firstLabel.includes('302')) {
-    return true;
+  // Scope 302-redirect PCDN subdomain matching strictly to bilivideo.* with separator boundaries
+  // so numbered BCache nodes like `cn-gdgz-cu-01-0302.bilivideo.com` are never false-matched.
+  if (BILIVIDEO_DOMAIN_SUFFIX_REGEX.test(normalized)) {
+    const firstLabel = normalized.split('.', 1)[0] ?? '';
+    if (PCDN_302_SUBDOMAIN_LABEL_REGEX.test(firstLabel)) {
+      return true;
+    }
   }
   return false;
 }

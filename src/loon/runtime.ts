@@ -330,10 +330,39 @@ export interface HttpGetResult {
   error?: string;
 }
 
+export interface HttpGetOptions {
+  /** Maps to Loon's `'auto-redirect'` option (Loon Build 660+ defaults to `true`) */
+  autoRedirect?: boolean;
+}
+
+export function normalizeHttpStatus(rawStatus: unknown, rawStatusCode?: unknown): number {
+  for (const candidate of [rawStatus, rawStatusCode]) {
+    if (
+      typeof candidate === 'number' &&
+      Number.isFinite(candidate) &&
+      Number.isInteger(candidate) &&
+      candidate >= 0
+    ) {
+      return candidate;
+    }
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed) && Number.isInteger(parsed)) {
+          return parsed;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 export function httpGet(
   url: string,
   headers: Record<string, string> = {},
-  timeoutMs = 3000
+  timeoutMs = 3000,
+  extraOptions?: HttpGetOptions
 ): Promise<HttpGetResult> {
   return new Promise((resolve) => {
     if (typeof $httpClient === 'undefined' || typeof $httpClient.get !== 'function') {
@@ -345,6 +374,9 @@ export function httpGet(
       headers,
       timeout: getHttpTimeoutValue(timeoutMs),
     };
+    if (extraOptions?.autoRedirect !== undefined) {
+      opts['auto-redirect'] = extraOptions.autoRedirect;
+    }
     const timers = globalThis as unknown as {
       setTimeout?: (handler: () => void, timeout?: number) => unknown;
       clearTimeout?: (handle: unknown) => void;
@@ -381,9 +413,10 @@ export function httpGet(
 
     try {
       $httpClient.get(opts, (error, response, data) => {
+        const normalizedStatus = normalizeHttpStatus(response?.status, response?.statusCode);
         if (error) {
           finish({
-            status: response?.status ?? response?.statusCode ?? 0,
+            status: normalizedStatus,
             headers: response?.headers ?? {},
             body: typeof data === 'string' ? data : '',
             error: error instanceof Error ? error.message : String(error),
@@ -391,7 +424,7 @@ export function httpGet(
           return;
         }
         finish({
-          status: response?.status ?? response?.statusCode ?? 0,
+          status: normalizedStatus,
           headers: response?.headers ?? {},
           body: typeof data === 'string' ? data : '',
         });

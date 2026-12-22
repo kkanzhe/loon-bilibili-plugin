@@ -263,7 +263,24 @@
   function getHttpTimeoutValue(timeoutMs = 3e3) {
     return isLoonRuntime() ? timeoutMs : Math.max(1, Math.ceil(timeoutMs / 1e3));
   }
-  function httpGet(url, headers = {}, timeoutMs = 3e3) {
+  function normalizeHttpStatus(rawStatus, rawStatusCode) {
+    for (const candidate of [rawStatus, rawStatusCode]) {
+      if (typeof candidate === "number" && Number.isFinite(candidate) && Number.isInteger(candidate) && candidate >= 0) {
+        return candidate;
+      }
+      if (typeof candidate === "string") {
+        const trimmed = candidate.trim();
+        if (/^\d+$/.test(trimmed)) {
+          const parsed = Number(trimmed);
+          if (Number.isFinite(parsed) && Number.isInteger(parsed)) {
+            return parsed;
+          }
+        }
+      }
+    }
+    return 0;
+  }
+  function httpGet(url, headers = {}, timeoutMs = 3e3, extraOptions) {
     return new Promise((resolve) => {
       if (typeof $httpClient === "undefined" || typeof $httpClient.get !== "function") {
         resolve({ status: 0, headers: {}, body: "", error: "$httpClient is unavailable" });
@@ -274,6 +291,9 @@
         headers,
         timeout: getHttpTimeoutValue(timeoutMs)
       };
+      if (extraOptions?.autoRedirect !== void 0) {
+        opts["auto-redirect"] = extraOptions.autoRedirect;
+      }
       const timers = globalThis;
       let settled = false;
       let timer;
@@ -304,9 +324,10 @@
       }
       try {
         $httpClient.get(opts, (error, response, data) => {
+          const normalizedStatus = normalizeHttpStatus(response?.status, response?.statusCode);
           if (error) {
             finish({
-              status: response?.status ?? response?.statusCode ?? 0,
+              status: normalizedStatus,
               headers: response?.headers ?? {},
               body: typeof data === "string" ? data : "",
               error: error instanceof Error ? error.message : String(error)
@@ -314,7 +335,7 @@
             return;
           }
           finish({
-            status: response?.status ?? response?.statusCode ?? 0,
+            status: normalizedStatus,
             headers: response?.headers ?? {},
             body: typeof data === "string" ? data : ""
           });

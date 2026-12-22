@@ -285,12 +285,21 @@ describe('Feed ad handlers (JSON & gRPC)', () => {
               ],
             },
           },
+          {
+            type: 'BANNER',
+            module_data: {
+              items: [
+                { title: 'Only era promo', url: 'https://www.bilibili.com/blackboard/era/only-promo.html' },
+              ],
+            },
+          },
           { type: 'FEED', items: [{ title: 'Season 1' }] },
         ],
       },
     };
     expect(handlePgcChannelJson(ogvChannel)).toBe(true);
     const outMods = (ogvChannel.data as Record<string, unknown>).modules as Array<Record<string, unknown>>;
+    // Empty BANNER container after filtering is removed completely!
     expect(outMods.map((m) => m.type)).toEqual(['BANNER', 'FEED']);
     const bannerItems = (outMods[0]!.module_data as Record<string, unknown>).items as Array<
       Record<string, unknown>
@@ -311,15 +320,57 @@ describe('Feed ad handlers (JSON & gRPC)', () => {
     expect(vipAds).toEqual({ code: -404, message: '-404', data: null });
     expect(handleCommercialMaterialEmptyJson(vipAds)).toBe(false);
 
-    const pgcSeason: Record<string, unknown> = {
+    // P1-2: PGC season payment keeps normal purchase/ticket structures while stripping only VIP promotion copy
+    const pgcSeasonWithPromo: Record<string, unknown> = {
       code: 0,
-      data: { season_id: 12345, title: 'Test Anime', payment: { tip: 'VIP promo' } },
+      data: {
+        season_id: 12345,
+        title: 'Test Anime',
+        payment: {
+          price: '6.0',
+          pay_type: { allow_discount: 1, allow_ticket: 1, allow_pack: 1 },
+          pay_pack: { id: 77, title: '单点打包' },
+          dialog: { title: '付费观看提示', desc: '可使用观影券' },
+          vip_promotion: '开通大会员免费看',
+          vip_first_promotion: '首月特惠 9 元',
+        },
+      },
     };
-    expect(handlePgcSeasonJson(pgcSeason)).toBe(true);
-    expect(pgcSeason.data).toEqual({ season_id: 12345, title: 'Test Anime' });
-    expect(handlePgcSeasonJson(pgcSeason)).toBe(false);
+    expect(handlePgcSeasonJson(pgcSeasonWithPromo)).toBe(true);
+    expect((pgcSeasonWithPromo.data as Record<string, unknown>).payment).toEqual({
+      price: '6.0',
+      pay_type: { allow_discount: 1, allow_ticket: 1, allow_pack: 1 },
+      pay_pack: { id: 77, title: '单点打包' },
+      dialog: { title: '付费观看提示', desc: '可使用观影券' },
+    });
+    expect(handlePgcSeasonJson(pgcSeasonWithPromo)).toBe(false);
 
+    // Negative check: payment with only normal purchase/ticket fields is left completely untouched
+    const pgcSeasonLegitOnly: Record<string, unknown> = {
+      code: 0,
+      data: {
+        season_id: 67890,
+        payment: {
+          price: '12.0',
+          pay_type: { allow_ticket: 1 },
+          pay_pack: { id: 88 },
+          dialog: { title: '购买正片' },
+        },
+      },
+    };
+    expect(handlePgcSeasonJson(pgcSeasonLegitOnly)).toBe(false);
+    expect((pgcSeasonLegitOnly.data as Record<string, unknown>).payment).toEqual({
+      price: '12.0',
+      pay_type: { allow_ticket: 1 },
+      pay_pack: { id: 88 },
+      dialog: { title: '购买正片' },
+    });
+
+    // P2-5: left hostname boundary for cm.bilibili.com
     expect(hasCommercialUrl('https://cm.bilibili.com/ad-showcase-h5/#/goods-select')).toBe(true);
+    expect(hasCommercialUrl('https://sub.cm.bilibili.com/promo')).toBe(true);
+    expect(hasCommercialUrl('https://notcm.bilibili.com/video/BV123')).toBe(false);
+    expect(hasCommercialUrl('https://foo-cm.bilibili.com/page')).toBe(false);
   });
 
   it('filters Popular/Index and Dynamic gRPC ads while keeping normal cards', () => {
@@ -399,17 +450,36 @@ describe('Player & Comment ad handlers', () => {
     const relates = decodeFields(getLastBytes(decodeFields(intro[1]!.bytes!), 22)!);
     expect(relates).toHaveLength(1);
 
-    // AIRelateAsync (legacy flat shape + real AsyncModule { repeated Module modules = 1 } shape)
+    // AIRelateAsync (legacy flat shape + collision guard for ModuleType 4/5 vs RelateCardType 4/5 + real AsyncModule shape)
     const aiPayload = encodeFields([
       makeBytesField(1, new Uint8Array([1])), // cm
-      makeMessageField(2, [makeVarintField(1, 1)]), // good RelateCard
-      makeMessageField(2, [makeVarintField(1, 5)]), // CM_TYPE RelateCard
+      makeMessageField(2, [makeVarintField(1, 1)]), // good RelateCard (AV)
+      makeMessageField(2, [makeVarintField(1, 5)]), // CM_TYPE RelateCard -> drop
+      makeMessageField(2, [
+        makeVarintField(1, 4), // GAME RelateCard (field 5 = game) -> drop
+        makeBytesField(5, new Uint8Array([0x0a, 0x01, 0x67])),
+      ]),
+      makeMessageField(2, [
+        makeVarintField(1, 4), // UGC_INTRODUCTION Module (field 6 = ugc_introduction, colliding type=4) -> PRESERVE!
+        makeBytesField(6, new Uint8Array([0x0a, 0x04, 0x69, 0x6e, 0x74, 0x72])),
+      ]),
+      makeMessageField(2, [
+        makeVarintField(1, 5), // KING_POSITION Module (field 7 = king_position, colliding type=5) -> PRESERVE!
+        makeBytesField(7, new Uint8Array([0x0a, 0x04, 0x6b, 0x69, 0x6e, 0x67])),
+      ]),
+      makeMessageField(2, [
+        makeVarintField(1, 4), // Module with varint id=42 (field 2 varint) -> PRESERVE!
+        makeVarintField(2, 42),
+      ]),
     ]);
     const aiRes = handleViewUniteAIRelateAsyncGrpc(aiPayload);
     expect(aiRes.changed).toBe(true);
     const aiFields = decodeFields(aiRes.payload);
     expect(hasField(aiFields, 1)).toBe(false);
-    expect(aiFields.filter((f) => f.fieldNumber === 2)).toHaveLength(1);
+    // Kept: good AV RelateCard + UGC_INTRODUCTION(4) + KING_POSITION(5) + varint-id Module(4) = 4 items
+    const keptFlatItems = aiFields.filter((f) => f.fieldNumber === 2);
+    expect(keptFlatItems).toHaveLength(4);
+    expect(keptFlatItems.map((f) => getLastVarint(decodeFields(f.bytes!), 1))).toEqual([1n, 4n, 5n, 4n]);
 
     const asyncModulePayload = encodeFields([
       makeBytesField(1, new Uint8Array([2])), // cm

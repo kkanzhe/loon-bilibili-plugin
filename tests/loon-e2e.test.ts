@@ -32,6 +32,7 @@ interface MockHttpCall {
   url: string;
   timeout?: number;
   headers?: Record<string, string>;
+  'auto-redirect'?: boolean;
 }
 
 interface LoonVmRunOptions {
@@ -42,7 +43,12 @@ interface LoonVmRunOptions {
   store?: Map<string, string>;
   failStringWrites?: boolean;
   nowMs?: number;
-  httpMock?: (opts: MockHttpCall) => { status: number; body: string; error?: string };
+  httpMock?: (opts: MockHttpCall) => {
+    status: number | string;
+    body: string;
+    headers?: Record<string, string>;
+    error?: string;
+  };
   isLoon?: boolean;
 }
 
@@ -123,7 +129,7 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
       $httpClient: {
         get: (
           opts: MockHttpCall | string,
-          cb: (err: unknown, resp: { status: number; headers: Record<string, string> }, data: string) => void
+          cb: (err: unknown, resp: { status: number | string; headers: Record<string, string> }, data: string) => void
         ) => {
           const call: MockHttpCall = typeof opts === 'string' ? { url: opts } : opts;
           httpCalls.push(call);
@@ -131,7 +137,7 @@ function runInLoonVm(options: LoonVmRunOptions): Promise<{
             ? options.httpMock(call)
             : { status: 404, body: 'Not Found' };
           queueMicrotask(() => {
-            cb(mockRes.error ?? null, { status: mockRes.status, headers: {} }, mockRes.body);
+            cb(mockRes.error ?? null, { status: mockRes.status, headers: mockRes.headers ?? {} }, mockRes.body);
           });
         },
       },
@@ -3111,8 +3117,8 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     expect(p2bParsed.data.durl[1].backup_url).toEqual([pcdn]);
   });
 
-  it('15) Upstream sync E2E: iPad OGV TIP_V2/era banners, PGC season payment, AIRelateAsync AsyncModule, and CDN 302-to-P2P rescue', async () => {
-    // 1) iPad OGV /ogv/page/v2/bangumi removes TIP_V2 and blackboard/era banners
+  it('15) Upstream sync E2E: iPad OGV TIP_V2/era banners, PGC season promo-only strip, AIRelateAsync AsyncModule, and CDN 302/Location + auto-redirect=false rescue', async () => {
+    // 1) iPad OGV /ogv/page/v2/bangumi removes TIP_V2, era promo banners, and drops empty BANNER container
     const ogvRes = await runInLoonVm({
       script: JSON_BUNDLE,
       request: { url: 'https://api.bilibili.com/ogv/page/v2/bangumi?mobi_app=ipad' },
@@ -3132,6 +3138,12 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
                   ],
                 },
               },
+              {
+                type: 'BANNER',
+                module_data: {
+                  items: [{ title: 'Era Only', url: 'https://www.bilibili.com/blackboard/era/only1' }],
+                },
+              },
             ],
           },
         }),
@@ -3144,7 +3156,7 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       { title: 'Organic Bangumi', url: 'https://www.bilibili.com/bangumi/play/ss1' },
     ]);
 
-    // 2) /pgc/view/v2/app/season removes data.payment under removePauseAd
+    // 2) /pgc/view/v2/app/season strips ONLY promotional fields inside data.payment and preserves purchase/ticket structures
     const seasonRes = await runInLoonVm({
       script: JSON_BUNDLE,
       request: { url: 'https://api.bilibili.com/pgc/view/v2/app/season?season_id=999' },
@@ -3152,14 +3164,47 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
         status: 200,
         body: JSON.stringify({
           code: 0,
-          data: { season_id: 999, payment: { dialog: 'buy vip' } },
+          data: {
+            season_id: 999,
+            payment: {
+              price: '6.0',
+              pay_type: { allow_ticket: 1, allow_pack: 1 },
+              pay_pack: { id: 10, title: '打包购买' },
+              dialog: { title: '使用观影券' },
+              vip_promotion: '开通大会员免费看',
+              vip_first_promotion: '首月特惠',
+            },
+          },
         }),
       },
       argument: { removePauseAd: true, logLevel: 'off' },
     });
     const seasonJson = JSON.parse(seasonRes.doneResult.body as string);
     expect(seasonJson.data.season_id).toBe(999);
-    expect(seasonJson.data.payment).toBeUndefined();
+    expect(seasonJson.data.payment).toEqual({
+      price: '6.0',
+      pay_type: { allow_ticket: 1, allow_pack: 1 },
+      pay_pack: { id: 10, title: '打包购买' },
+      dialog: { title: '使用观影券' },
+    });
+
+    // Negative check: season with only purchase/ticket payment fields passes through untouched
+    const seasonLegitOnly = await runInLoonVm({
+      script: JSON_BUNDLE,
+      request: { url: 'https://api.bilibili.com/pgc/view/v2/app/season?season_id=1000' },
+      response: {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            season_id: 1000,
+            payment: { price: '12.0', pay_type: { allow_ticket: 1 }, dialog: { title: '购买正片' } },
+          },
+        }),
+      },
+      argument: { removePauseAd: true, logLevel: 'off' },
+    });
+    expect(seasonLegitOnly.doneResult).toEqual({});
 
     // 3) AIRelateAsync real AsyncModule { repeated Module modules = 1 } drops MERCHANDISE & ad cards
     const asyncPayload = encodeFields([
@@ -3186,7 +3231,8 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
     const aiOutAsyncMod = decodeFields(getLastBytes(aiOutRoot, 2)!);
     expect(aiOutAsyncMod.filter((f) => f.fieldNumber === 1)).toHaveLength(1);
 
-    // 4) Stale mirrorhw cache is invalidated, HTTP 302 probe responses are rejected, and a mirrorhw stream is rescued to clean mirrorhwb
+    // 4) Stale mirrorhw cache is invalidated; every probe passes 'auto-redirect': false;
+    //    302 AND 200+Location responses are rejected; string '206' is normalized and rescues mirrorhw -> mirrorhwb
     const mirrorHwUrl =
       'https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/85/24/30808542485/vid.m4s?e=abc&os=hwbv&upsig=sig1';
     const newPcdnUrl = 'https://zz12.yirujs.com/v1/resource/vid.m4s?os=pcdn&sign=x1';
@@ -3219,21 +3265,32 @@ describe('Simulated Loon VM E2E tests against built dist/*.js bundles', () => {
       },
       argument: { enableCdnOptimize: true, cdnPreference: 'auto', cdnCacheTtl: '30', logLevel: 'off' },
       httpMock: (call) => {
-        // Ensure mirrorhw is NEVER probed; simulate 302 on mirror08c and clean 206 on mirrorhwb
+        // Ensure mirrorhw is NEVER probed; simulate 302 on mirror08c, 200+Location on mirror08h, and string '206' on mirrorhwb
         if (call.url.includes('upos-sz-mirror08c.bilivideo.com')) {
-          return { status: 302, headers: { Location: 'https://zz12.yirujs.com/' }, body: '' };
+          return { status: '302', headers: { Location: 'https://zz12.yirujs.com/' }, body: '' };
+        }
+        if (call.url.includes('upos-sz-mirror08h.bilivideo.com')) {
+          return { status: 200, headers: { Location: 'https://zz13.yirujs.com/' }, body: '' };
         }
         if (call.url.includes('upos-sz-mirrorhwb.bilivideo.com')) {
-          return { status: 206, body: '' };
+          return { status: '206', body: '' };
         }
         return { status: 403, body: '' };
       },
     });
+    expect(cdnRescue.httpCalls.length).toBeGreaterThan(0);
+    // P1-1 & P2-2: every CDN probe call explicitly disables Loon auto-redirect
+    for (const call of cdnRescue.httpCalls) {
+      expect(call['auto-redirect']).toBe(false);
+    }
     expect(cdnRescue.httpCalls.some((c) => c.url.includes('upos-sz-mirrorhw.bilivideo.com'))).toBe(false);
     const rescuedJson = JSON.parse(cdnRescue.doneResult.body as string);
     expect(rescuedJson.data.dash.video[0].baseUrl).toBe(
       'https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/85/24/30808542485/vid.m4s?e=abc&os=hwbv&upsig=sig1'
     );
+    // Both 302 (mirror08c) and 200+Location (mirror08h) were rejected -> only mirrorhwb cached!
     expect(store.get('bili:cdn:best:v1')).toContain('upos-sz-mirrorhwb.bilivideo.com');
+    expect(store.get('bili:cdn:best:v1')).not.toContain('upos-sz-mirror08c.bilivideo.com');
+    expect(store.get('bili:cdn:best:v1')).not.toContain('upos-sz-mirror08h.bilivideo.com');
   });
 });

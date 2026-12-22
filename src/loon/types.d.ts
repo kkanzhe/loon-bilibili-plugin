@@ -12,8 +12,8 @@ export interface LoonResponse {
 }
 
 export interface LoonHttpResponse {
-  status?: number;
-  statusCode?: number;
+  status?: number | string;
+  statusCode?: number | string;
   headers?: Record<string, string>;
 }
 
@@ -22,6 +22,7 @@ export interface LoonHttpClientOptions {
   headers?: Record<string, string>;
   timeout?: number;
   body?: string | Uint8Array;
+  'auto-redirect'?: boolean;
 }
 
 export interface LoonHttpClient {

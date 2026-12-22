@@ -183,6 +183,10 @@ export function handlePgcChannelJson(json: Record<string, unknown>): boolean {
         if (filteredItems.length !== beforeItems) {
           mod.module_data.items = filteredItems;
           changed = true;
+          // Drop the now-empty BANNER container so the UI does not render a blank placeholder.
+          if (filteredItems.length === 0) {
+            continue;
+          }
         }
       }
     }

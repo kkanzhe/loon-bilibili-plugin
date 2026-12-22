@@ -10,6 +10,7 @@ import {
   mapNestedMessageFields,
   removeFields,
   WIRE_TYPE_BYTES,
+  WIRE_TYPE_VARINT,
   type ProtoField,
 } from '../proto/wire.js';
 
@@ -129,6 +130,51 @@ export function handleViewUniteViewGrpc(payload: Uint8Array): { payload: Uint8Ar
   return changed ? { payload: encodeFields(fields), changed: true } : { payload, changed: false };
 }
 
+// Expected `RelateCard` payload field numbers for RelateCardType values that collide with
+// ViewUnite ModuleType (4=GAME vs UGC_INTRODUCTION, 5=CM_TYPE vs KING_POSITION, 6=LIVE, 11=COURSE).
+const RELATE_CARD_ALLOWED_EXTRA_FIELDS: Readonly<Record<number, ReadonlySet<number>>> = {
+  4: new Set([5, 11, 12]), // GAME -> field 5 (game), 11 (cm_stock), 12 (basic_info)
+  5: new Set([6, 11, 12]), // CM_TYPE -> field 6 (cm), 11 (cm_stock), 12 (basic_info)
+  6: new Set([7, 11, 12]), // LIVE -> field 7 (live), 11 (cm_stock), 12 (basic_info)
+  11: new Set([14, 11, 12]), // COURSE -> field 14 (course), 11 (cm_stock), 12 (basic_info)
+};
+
+function isLikelyFlatViewUniteModule(
+  itemFields: readonly ProtoField[],
+  typeVal: bigint | undefined
+): boolean {
+  if (typeVal === undefined) return false;
+  if (
+    VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) ||
+    typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND ||
+    typeVal === VIEWUNITE_MODULE_UGC_HEADLINE
+  ) {
+    return true;
+  }
+  // Module.id is field 2 (varint), whereas RelateCard field 2 is RelateAVCard (bytes);
+  // RelateCard only defines fields 1..14, while Module uses fields >= 15 (e.g. 22 relates).
+  if (
+    itemFields.some(
+      (f) => (f.fieldNumber === 2 && f.wireType === WIRE_TYPE_VARINT) || f.fieldNumber >= 15
+    )
+  ) {
+    return true;
+  }
+  // For colliding enum values (4/5/6/11), if any non-type field falls outside that
+  // RelateCardType's own schema (e.g. UGC_INTRODUCTION(4) field 6, KING_POSITION(5) field 7,
+  // or Module.title field 3), treat it as a normal ViewUnite Module and preserve it.
+  const allowedFields = RELATE_CARD_ALLOWED_EXTRA_FIELDS[Number(typeVal)];
+  if (allowedFields) {
+    const hasNonRelateCardField = itemFields.some(
+      (f) => f.fieldNumber !== 1 && !allowedFields.has(f.fieldNumber)
+    );
+    if (hasNonRelateCardField) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function handleViewUniteAIRelateAsyncGrpc(
   payload: Uint8Array
 ): { payload: Uint8Array; changed: boolean } {
@@ -143,7 +189,8 @@ export function handleViewUniteAIRelateAsyncGrpc(
   }
 
   // Filter field 2: real wire schema is `AsyncModule { repeated Module modules = 1; }`;
-  // also retain backward-compatible handling when field 2 directly holds a Module or RelateCard.
+  // also retain backward-compatible handling when field 2 directly holds a Module or RelateCard
+  // while preventing ModuleType/RelateCardType enum collisions (4/5/6/11).
   const listRes = mapNestedMessageFields(fields, 2, (itemFields) => {
     const hasNestedAsyncModules = itemFields.some(
       (f) => f.fieldNumber === 1 && f.wireType === WIRE_TYPE_BYTES && f.bytes !== undefined
@@ -153,12 +200,7 @@ export function handleViewUniteAIRelateAsyncGrpc(
     }
 
     const typeVal = getLastVarint(itemFields, 1);
-    if (
-      typeVal !== undefined &&
-      (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) ||
-        typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND ||
-        typeVal === VIEWUNITE_MODULE_UGC_HEADLINE)
-    ) {
+    if (isLikelyFlatViewUniteModule(itemFields, typeVal)) {
       return transformViewUniteModule(itemFields);
     }
     if (shouldDropRelateCard(itemFields)) {
@@ -656,18 +698,35 @@ export function handleDmViewGrpc(payload: Uint8Array): { payload: Uint8Array; ch
   return changed ? { payload: encodeFields(fields), changed: true } : { payload, changed: false };
 }
 
+const PGC_PAYMENT_PROMO_KEYS = [
+  'vip_promotion',
+  'vip_first_promotion',
+  'vip_discount_promotion',
+  'promotion',
+  'coupon_promotion',
+] as const;
+
 /**
- * Removes VIP/payment promotional strip (`data.payment`) on `/pgc/view/v2/app/season`.
+ * Strips ONLY purely promotional VIP marketing copy fields inside `data.payment`
+ * on `/pgc/view/v2/app/season`, preserving legitimate purchase/ticket structures
+ * (`price`, `pay_type` including `allow_ticket`, `pay_pack`, `dialog`, etc.).
  */
 export function handlePgcSeasonJson(json: Record<string, unknown>): boolean {
   const data = json.data;
   if (typeof data !== 'object' || data === null || Array.isArray(data)) {
     return false;
   }
-  const rec = data as Record<string, unknown>;
-  if (!('payment' in rec) || rec.payment === undefined) {
+  const payment = (data as Record<string, unknown>).payment;
+  if (typeof payment !== 'object' || payment === null || Array.isArray(payment)) {
     return false;
   }
-  delete rec.payment;
-  return true;
+  const paymentRec = payment as Record<string, unknown>;
+  let changed = false;
+  for (const key of PGC_PAYMENT_PROMO_KEYS) {
+    if (key in paymentRec && paymentRec[key] !== undefined) {
+      delete paymentRec[key];
+      changed = true;
+    }
+  }
+  return changed;
 }

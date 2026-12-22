@@ -382,6 +382,8 @@
     "upos-sz-mirrorhwo1.bilivideo.com"
   ]);
   var PCDN_KEYWORD_REGEX = /(?:pcdn|mcdn|302ppio|302kodo)/i;
+  var BILIVIDEO_DOMAIN_SUFFIX_REGEX = /\.bilivideo\.[a-z0-9-]+$/i;
+  var PCDN_302_SUBDOMAIN_LABEL_REGEX = /^(?:upos-[a-z0-9-]+-)?302[a-z0-9-]*$/i;
   var INCOMPATIBLE_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|bcache|302ppio|302kodo)(?:&|$)/i;
   var BCACHE_OS_PARAM_REGEX = /(?:^|[?&])os=bcache(?:&|$)/i;
   var PCDN_OS_PARAM_REGEX = /(?:^|[?&])os=(?:mcdn|pcdn|302ppio|302kodo)(?:&|$)/i;
@@ -398,9 +400,11 @@
         return true;
       }
     }
-    const firstLabel = normalized.split(".", 1)[0] ?? "";
-    if (firstLabel.includes("302")) {
-      return true;
+    if (BILIVIDEO_DOMAIN_SUFFIX_REGEX.test(normalized)) {
+      const firstLabel = normalized.split(".", 1)[0] ?? "";
+      if (PCDN_302_SUBDOMAIN_LABEL_REGEX.test(firstLabel)) {
+        return true;
+      }
     }
     return false;
   }
@@ -1230,7 +1234,24 @@
   function getHttpTimeoutValue(timeoutMs = 3e3) {
     return isLoonRuntime() ? timeoutMs : Math.max(1, Math.ceil(timeoutMs / 1e3));
   }
-  function httpGet(url, headers = {}, timeoutMs = 3e3) {
+  function normalizeHttpStatus(rawStatus, rawStatusCode) {
+    for (const candidate of [rawStatus, rawStatusCode]) {
+      if (typeof candidate === "number" && Number.isFinite(candidate) && Number.isInteger(candidate) && candidate >= 0) {
+        return candidate;
+      }
+      if (typeof candidate === "string") {
+        const trimmed = candidate.trim();
+        if (/^\d+$/.test(trimmed)) {
+          const parsed = Number(trimmed);
+          if (Number.isFinite(parsed) && Number.isInteger(parsed)) {
+            return parsed;
+          }
+        }
+      }
+    }
+    return 0;
+  }
+  function httpGet(url, headers = {}, timeoutMs = 3e3, extraOptions) {
     return new Promise((resolve) => {
       if (typeof $httpClient === "undefined" || typeof $httpClient.get !== "function") {
         resolve({ status: 0, headers: {}, body: "", error: "$httpClient is unavailable" });
@@ -1241,6 +1262,9 @@
         headers,
         timeout: getHttpTimeoutValue(timeoutMs)
       };
+      if (extraOptions?.autoRedirect !== void 0) {
+        opts["auto-redirect"] = extraOptions.autoRedirect;
+      }
       const timers = globalThis;
       let settled = false;
       let timer;
@@ -1271,9 +1295,10 @@
       }
       try {
         $httpClient.get(opts, (error, response, data) => {
+          const normalizedStatus = normalizeHttpStatus(response?.status, response?.statusCode);
           if (error) {
             finish({
-              status: response?.status ?? response?.statusCode ?? 0,
+              status: normalizedStatus,
               headers: response?.headers ?? {},
               body: typeof data === "string" ? data : "",
               error: error instanceof Error ? error.message : String(error)
@@ -1281,7 +1306,7 @@
             return;
           }
           finish({
-            status: response?.status ?? response?.statusCode ?? 0,
+            status: normalizedStatus,
             headers: response?.headers ?? {},
             body: typeof data === "string" ? data : ""
           });
@@ -1467,14 +1492,15 @@
       Referer: "https://www.bilibili.com"
     };
     const startedAt = Date.now();
-    const res = await httpGet(probeUrl, headers, timeoutMs);
+    const res = await httpGet(probeUrl, headers, timeoutMs, { autoRedirect: false });
     if (res.error) {
       return null;
     }
-    if (res.status >= 300 && res.status < 400 || hasRedirectLocationHeader(res.headers)) {
+    const status = Number.isInteger(res.status) ? res.status : 0;
+    if (status >= 300 && status < 400 || hasRedirectLocationHeader(res.headers)) {
       return null;
     }
-    const ok = swappedUrl ? isPlayableRangeProbeStatus(res.status) : isReachableRootProbeStatus(res.status);
+    const ok = swappedUrl ? isPlayableRangeProbeStatus(status) : isReachableRootProbeStatus(status);
     if (!ok) {
       return null;
     }
@@ -2527,7 +2553,7 @@
   }
 
   // src/handlers/comment.ts
-  var COMMERCIAL_URL_PATTERN = /(?:b23\.tv\/(?:cm|mall)|cm\.bilibili\.com|gaoneng\.bilibili\.com|mall\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com|ad_cb=)/i;
+  var COMMERCIAL_URL_PATTERN = /(?:(?:^|[^a-z0-9-])(?:b23\.tv\/(?:cm|mall)|(?:cm|gaoneng|mall)\.bilibili\.com|uland\.taobao\.com|u\.jd\.com|pinduoduo\.com)|ad_cb=)/i;
   var DROP_SUBJECT_TOP_CARD_TYPES = /* @__PURE__ */ new Set([3n, 5n]);
   function hasCommercialUrl(text) {
     return typeof text === "string" && COMMERCIAL_URL_PATTERN.test(text);
@@ -2760,6 +2786,37 @@
     }
     return changed ? { payload: encodeFields(fields), changed: true } : { payload, changed: false };
   }
+  var RELATE_CARD_ALLOWED_EXTRA_FIELDS = {
+    4: /* @__PURE__ */ new Set([5, 11, 12]),
+    // GAME -> field 5 (game), 11 (cm_stock), 12 (basic_info)
+    5: /* @__PURE__ */ new Set([6, 11, 12]),
+    // CM_TYPE -> field 6 (cm), 11 (cm_stock), 12 (basic_info)
+    6: /* @__PURE__ */ new Set([7, 11, 12]),
+    // LIVE -> field 7 (live), 11 (cm_stock), 12 (basic_info)
+    11: /* @__PURE__ */ new Set([14, 11, 12])
+    // COURSE -> field 14 (course), 11 (cm_stock), 12 (basic_info)
+  };
+  function isLikelyFlatViewUniteModule(itemFields, typeVal) {
+    if (typeVal === void 0) return false;
+    if (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) || typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND || typeVal === VIEWUNITE_MODULE_UGC_HEADLINE) {
+      return true;
+    }
+    if (itemFields.some(
+      (f) => f.fieldNumber === 2 && f.wireType === WIRE_TYPE_VARINT || f.fieldNumber >= 15
+    )) {
+      return true;
+    }
+    const allowedFields = RELATE_CARD_ALLOWED_EXTRA_FIELDS[Number(typeVal)];
+    if (allowedFields) {
+      const hasNonRelateCardField = itemFields.some(
+        (f) => f.fieldNumber !== 1 && !allowedFields.has(f.fieldNumber)
+      );
+      if (hasNonRelateCardField) {
+        return true;
+      }
+    }
+    return false;
+  }
   function handleViewUniteAIRelateAsyncGrpc(payload) {
     let fields = decodeFields(payload);
     let changed = false;
@@ -2776,7 +2833,7 @@
         return mapNestedMessageFields(itemFields, 1, transformViewUniteModule);
       }
       const typeVal = getLastVarint(itemFields, 1);
-      if (typeVal !== void 0 && (VIEWUNITE_DROP_MODULE_TYPES.has(typeVal) || typeVal === VIEWUNITE_MODULE_RELATED_RECOMMEND || typeVal === VIEWUNITE_MODULE_UGC_HEADLINE)) {
+      if (isLikelyFlatViewUniteModule(itemFields, typeVal)) {
         return transformViewUniteModule(itemFields);
       }
       if (shouldDropRelateCard(itemFields)) {

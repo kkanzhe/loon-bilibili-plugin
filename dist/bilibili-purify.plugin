@@ -27,7 +27,9 @@ DOMAIN, ad.bilibili.com, REJECT
 DOMAIN, cm.bilibili.com, REJECT
 DOMAIN, httpdns.bilivideo.com, REJECT
 URL-REGEX, ^https?:\/\/(?:app\.(?:bilibili\.com|biliapi\.net|biliapi\.com)|api\.(?:bilibili\.com|biliapi\.net))\/x\/resource\/ip(?:\?.*)?$, REJECT
-AND,((DOMAIN-SUFFIX,chat.bilibili.com),(OR,((DOMAIN-KEYWORD,stun),(DOMAIN-KEYWORD,tracker),(DOMAIN-KEYWORD,p2p)))),REJECT
+AND,((DOMAIN-SUFFIX,chat.bilibili.com),(DOMAIN-KEYWORD,stun)),REJECT
+AND,((DOMAIN-SUFFIX,chat.bilibili.com),(DOMAIN-KEYWORD,tracker)),REJECT
+AND,((DOMAIN-SUFFIX,chat.bilibili.com),(DOMAIN-KEYWORD,p2p)),REJECT
 AND,((DOMAIN-SUFFIX,biliapi.net),(PROTOCOL,QUIC)),REJECT
 AND,((DOMAIN-SUFFIX,biliapi.net),(DEST-PORT,443),(PROTOCOL,UDP)),REJECT
 AND,((DOMAIN-SUFFIX,bilibili.com),(PROTOCOL,QUIC)),REJECT

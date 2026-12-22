@@ -194,19 +194,21 @@ async function probeSingleHost(
       };
 
   const startedAt = Date.now();
-  const res = await httpGet(probeUrl, headers, timeoutMs);
+  // Explicitly disable Loon Build 660+ default auto-redirect so 302-to-P2P redirects are observed and rejected.
+  const res = await httpGet(probeUrl, headers, timeoutMs, { autoRedirect: false });
   if (res.error) {
     return null;
   }
 
+  const status = Number.isInteger(res.status) ? res.status : 0;
   // Reject any HTTP 3xx or explicit Location redirect to avoid selecting P2P-redirecting edges
-  if ((res.status >= 300 && res.status < 400) || hasRedirectLocationHeader(res.headers)) {
+  if ((status >= 300 && status < 400) || hasRedirectLocationHeader(res.headers)) {
     return null;
   }
 
   const ok = swappedUrl
-    ? isPlayableRangeProbeStatus(res.status)
-    : isReachableRootProbeStatus(res.status);
+    ? isPlayableRangeProbeStatus(status)
+    : isReachableRootProbeStatus(status);
   if (!ok) {
     return null;
   }

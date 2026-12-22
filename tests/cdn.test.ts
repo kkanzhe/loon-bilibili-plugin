@@ -22,7 +22,12 @@ import {
   readCdnCache,
   resolvePreferredCdnHosts,
 } from '../src/cdn/probe.js';
-import { createLogger, DEFAULT_CONFIG, parseArguments } from '../src/loon/runtime.js';
+import {
+  createLogger,
+  DEFAULT_CONFIG,
+  normalizeHttpStatus,
+  parseArguments,
+} from '../src/loon/runtime.js';
 import {
   decodeFields,
   encodeFields,
@@ -72,6 +77,15 @@ describe('Bilibili CDN host classification & signature-safe URL optimization', (
     expect(classifyCdnHost('upos-sz-302ppio.bilivideo.com')).toBe('pcdn');
     expect(classifyCdnHost('upos-sz-302kodo.bilivideo.com')).toBe('pcdn');
     expect(classifyCdnHost('upos-hz-302edge.bilivideo.com')).toBe('pcdn');
+    expect(classifyCdnHost('302edge.bilivideo.com')).toBe('pcdn');
+    expect(classifyCdnHost('upos-sz-302.bilivideo.cn')).toBe('pcdn');
+    // Numbered official BCache nodes containing '302' and non-bilivideo domains MUST NOT false-match!
+    expect(isPcdnHost('cn-gdgz-cu-01-0302.bilivideo.com')).toBe(false);
+    expect(classifyCdnHost('cn-gdgz-cu-01-0302.bilivideo.com')).toBe('bcache');
+    expect(isPcdnHost('cn-sh-ct-0302.bilivideo.com')).toBe(false);
+    expect(classifyCdnHost('cn-sh-ct-0302.bilivideo.com')).toBe('bcache');
+    expect(isPcdnHost('cdn302.example.com')).toBe(false);
+    expect(classifyCdnHost('cdn302.example.com')).toBe('other');
     expect(classifyCdnHost('node1.nexusedgeio.com')).toBe('pcdn');
     expect(classifyCdnHost('node2.ahdohpiechei.com')).toBe('pcdn');
     expect(classifyCdnHost('cdn.mountaintoys.cn')).toBe('pcdn');
@@ -992,7 +1006,15 @@ describe('Bilibili CDN auto-probe, persistent cache, TTL, cooldown & manual over
       expect(recovered).toEqual(['upos-sz-mirrorali.bilivideo.com']);
       expect(probedUrls).toEqual(['https://upos-sz-mirrorali.bilivideo.com/']);
 
-      // 6) Rejects HTTP 302 and Location-redirecting edges during root & range probes, and invalidates stale mirrorhw cache
+      // 6) Rejects HTTP 302 and Location-redirecting edges during root & range probes,
+      // passes 'auto-redirect': false on every probe, normalizes string status codes, and invalidates stale mirrorhw cache
+      expect(normalizeHttpStatus('206')).toBe(206);
+      expect(normalizeHttpStatus(undefined, '959')).toBe(959);
+      expect(normalizeHttpStatus(' 302 ')).toBe(302);
+      expect(normalizeHttpStatus('abc')).toBe(0);
+      expect(normalizeHttpStatus(-1)).toBe(0);
+      expect(normalizeHttpStatus(200.5)).toBe(0);
+
       backing[CDN_CACHE_STORE_KEY] = JSON.stringify({
         bestHost: 'upos-sz-mirrorhw.bilivideo.com',
         rankedHosts: ['upos-sz-mirrorhw.bilivideo.com'],
@@ -1002,14 +1024,16 @@ describe('Bilibili CDN auto-probe, persistent cache, TTL, cooldown & manual over
       expect(readCdnCache(30 * 60 * 1000, tExpired + CDN_FAIL_COOLDOWN_MS + 2500).hit).toBe(false);
 
       probedUrls.length = 0;
+      const autoRedirectFlags: Array<boolean | undefined> = [];
       globalThis.$httpClient = {
         get: (opts, cb) => {
           const url = typeof opts === 'string' ? opts : opts.url;
           probedUrls.push(url);
+          autoRedirectFlags.push(typeof opts === 'string' ? undefined : opts['auto-redirect']);
           const host = parseStreamUrl(url)?.host ?? '';
           if (host === 'upos-sz-mirror08c.bilivideo.com') {
-            // Simulate a 302 redirect to PCDN -> MUST be rejected even on root probe!
-            cb(null, { status: 302, headers: { Location: 'https://zz12.yirujs.com/' } }, '');
+            // Simulate string status '302' redirect to PCDN -> MUST be rejected even on root probe!
+            cb(null, { status: '302', headers: { Location: 'https://zz12.yirujs.com/' } }, '');
             return;
           }
           if (host === 'upos-sz-mirror08h.bilivideo.com') {
@@ -1017,7 +1041,8 @@ describe('Bilibili CDN auto-probe, persistent cache, TTL, cooldown & manual over
             cb(null, { status: 200, headers: { location: 'https://zz13.yirujs.com/' } }, '');
             return;
           }
-          cb(null, { status: 959, headers: {} }, '');
+          // Simulate string status '959' from compatibility layer -> normalized to 959 and accepted!
+          cb(null, { status: '959', headers: {} }, '');
         },
       };
       const redirectFiltered = await resolvePreferredCdnHosts(
@@ -1027,14 +1052,15 @@ describe('Bilibili CDN auto-probe, persistent cache, TTL, cooldown & manual over
           candidates: [
             'upos-sz-mirrorhw.bilivideo.com', // filtered out before probing!
             'upos-hz-mirrorakam.akamaized.net', // filtered out before probing!
-            'upos-sz-mirror08c.bilivideo.com', // 302 rejected
+            'upos-sz-mirror08c.bilivideo.com', // string '302' rejected
             'upos-sz-mirror08h.bilivideo.com', // Location header rejected
-            'upos-sz-mirrorhwb.bilivideo.com', // clean 959 accepted
+            'upos-sz-mirrorhwb.bilivideo.com', // string '959' normalized & accepted
           ],
           now: tExpired + CDN_FAIL_COOLDOWN_MS + 3000,
         }
       );
       expect(probedUrls).toHaveLength(3);
+      expect(autoRedirectFlags).toEqual([false, false, false]);
       expect(redirectFiltered).toEqual(['upos-sz-mirrorhwb.bilivideo.com']);
 
       // 7) Argument parsing for new CDN options
