@@ -69,23 +69,40 @@ Loon 属于网络层代理插件（非越狱 Tweak / 非 LSPosed Hook），**不
 
 ## 导入方式
 
-构建产物同时提供现代 `.lpx` 与通用 `.plugin` 两种格式：
+### GitHub 公开订阅与 Loon 一键安装（推荐）
+
+本仓库已在 GitHub 公开托管完整构建产物（`dist/` 下的 `.lpx`、`.plugin` 与 3 份 `.js` 脚本，均引用本仓库自有路径，无任何第三方外链）：
+
+- **现代 `.lpx` 插件（推荐，Loon >= 3.5.1(992)）**
+  - **订阅链接**：`https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili-purify.lpx`
+  - **Loon 一键安装**：[点击在 Loon 中安装 `.lpx`](loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.lpx)
+    ```text
+    loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.lpx
+    ```
+- **通用 `.plugin` 插件（兼容旧版 Loon）**
+  - **订阅链接**：`https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili-purify.plugin`
+  - **Loon 一键安装**：[点击在 Loon 中安装 `.plugin`](loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.plugin)
+    ```text
+    loon://import?plugin=https%3A%2F%2Fraw.githubusercontent.com%2Fkkanzhe%2Floon-bilibili-plugin%2Floon-bilibili-mvp%2Fdist%2Fbilibili-purify.plugin
+    ```
+
+### 产物说明与自托管构建
 
 | 文件 | 适用版本 | 说明 |
 | --- | --- | --- |
-| `dist/bilibili-purify.lpx` | **Loon >= 3.5.1(992)** | 推荐。与同目录 `dist/bilibili.*.js` 配套，可直接将 `dist/` 整体拷贝至 Loon 本地目录导入 |
-| `dist/bilibili-purify.plugin` | **通用 Loon 版本** | 兼容旧版 `.plugin` 参数语法，同样与 `dist/bilibili.*.js` 配套 |
-| `plugin/bilibili-purify.lpx` / `.plugin` | 仓库根目录引用 | 默认指向相对路径 `dist/bilibili.*.js` |
+| `dist/bilibili-purify.lpx` | **Loon >= 3.5.1(992)** | 推荐。默认指向本仓库公开托管脚本 `https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili.*.js` |
+| `dist/bilibili-purify.plugin` | **通用 Loon 版本** | 兼容旧版 `.plugin` 参数语法，默认同样指向本仓库公开托管脚本 |
+| `plugin/bilibili-purify.lpx` / `.plugin` | 仓库根目录镜像 | 与 `dist/` 同步生成，便于直接从 `plugin/` 路径订阅 |
 
-### 远程托管构建（`--base-url`）
-
-如需将脚本托管到你自己的 HTTPS 静态服务（如对象存储、个人域名等），可使用 `--base-url` 参数重新生成插件文件，脚本路径会自动改写为 `<base-url>/bilibili.*.js`：
-
-```bash
-node scripts/build.mjs --base-url https://your-domain.example/loon-bilibili
-```
-
-随后将 `dist/` 中的三个 `.js` 脚本与 `.lpx`（或 `.plugin`）上传至对应目录，即可在 Loon 中通过远程 URL 直接安装插件。
+- **本地离线目录导入（`--local`）**：如需将 `dist/` 整体拷贝至 Loon 本地目录离线导入，可运行：
+  ```bash
+  node scripts/build.mjs --local
+  ```
+- **自定义远程托管构建（`--base-url`）**：如需将脚本托管到你自己的 HTTPS 静态服务（如对象存储、个人域名等），可使用 `--base-url` 参数改写脚本路径为 `<base-url>/bilibili.*.js`：
+  ```bash
+  node scripts/build.mjs --base-url https://your-domain.example/loon-bilibili
+  ```
+  随后将 `dist/` 中的三个 `.js` 脚本与 `.lpx`（或 `.plugin`）上传至对应目录，即可在 Loon 中通过远程 URL 直接安装插件。
 
 ---
 

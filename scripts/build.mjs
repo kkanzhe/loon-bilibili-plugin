@@ -9,17 +9,35 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const PLUGIN_DIR = path.join(ROOT_DIR, 'plugin');
 
+export const DEFAULT_PUBLIC_BASE_URL =
+  'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist';
+
 function parseCliArgs(argv) {
-  let baseUrl = '';
+  let baseUrl = DEFAULT_PUBLIC_BASE_URL;
+  let explicitBaseUrl = false;
+  let localMode = false;
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--base-url' && i + 1 < argv.length) {
+    if (arg === '--local') {
+      localMode = true;
+    } else if (arg === '--base-url' && i + 1 < argv.length) {
       baseUrl = argv[i + 1];
+      explicitBaseUrl = true;
       i += 1;
     } else if (arg.startsWith('--base-url=')) {
       baseUrl = arg.slice('--base-url='.length);
+      explicitBaseUrl = true;
     }
   }
+
+  if (localMode && explicitBaseUrl) {
+    throw new Error('Cannot combine --local and --base-url.');
+  }
+  if (localMode) {
+    return { baseUrl: '' };
+  }
+
   if (baseUrl) {
     baseUrl = baseUrl.trim().replace(/\/+$/, '');
     if (!/^https?:\/\/[^/\s?#]+/i.test(baseUrl)) {
@@ -253,6 +271,7 @@ export function generatePluginContent(format, scriptPrefix) {
     '#!name = 哔哩哔哩净化与空降助手',
     '#!desc = 移除开屏广告、青少年模式弹窗、主页流与动态广告、视频暂停与播放页广告、评论区上方与置顶广告，集成空降助手（SponsorBlock）与 B 站 CDN 自动测速优选。',
     '#!openUrl = https://www.bilibili.com',
+    '#!homepage = https://github.com/kkanzhe/loon-bilibili-plugin',
     '#!author = loon-bilibili-plugin (MIT)',
     '#!tag = 去广告, 哔哩哔哩, 空降助手, CDN优选',
     '#!system = iOS, iPadOS',

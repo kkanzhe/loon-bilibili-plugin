@@ -2,9 +2,11 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error JS ESM validator module
-import { extractHostsFromPattern, validateClassicScriptArgument, validatePluginContent, validateRuleLine } from '../scripts/validate-plugin.mjs';
+import { extractHostsFromPattern, findForbiddenReferencesInContent, isAllowedOwnGithubRawUrl, validateClassicScriptArgument, validatePluginContent, validateRuleLine } from '../scripts/validate-plugin.mjs';
 
 const ROOT_DIR = path.resolve(process.cwd());
+const EXPECTED_PUBLIC_BASE_URL =
+  'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist';
 
 describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () => {
   it('accepts all 4 generated plugin artifacts (.lpx and .plugin in plugin/ and dist/)', async () => {
@@ -22,6 +24,9 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
         rootDir: ROOT_DIR,
       });
       expect(errors, `Expected 0 validation errors for ${filePath}`).toEqual([]);
+      expect(content).toContain(`script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.request.js`);
+      expect(content).toContain(`script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.response.js`);
+      expect(content).toContain(`script-path=${EXPECTED_PUBLIC_BASE_URL}/bilibili.json.js`);
       expect(content).toContain(
         'bsbCategories = select, "sponsor,selfpromo,intro,outro,interaction,preview", "sponsor,selfpromo", "sponsor"'
       );
@@ -206,5 +211,52 @@ describe('Plugin validator (validate-plugin.mjs) positive & negative cases', () 
     expect(redundantErrors.some((e: string) => e.includes('redundant host') && e.includes('api.vc.bilibili.com'))).toBe(
       true
     );
+  });
+
+  it('allows ONLY this repository own GitHub raw URL and strictly rejects third-party raw/gist/jsdelivr/bsbsb/myinfo URLs', async () => {
+    const ownUrl = `${EXPECTED_PUBLIC_BASE_URL}/bilibili.response.js`;
+    expect(isAllowedOwnGithubRawUrl(ownUrl)).toBe(true);
+    expect(findForbiddenReferencesInContent(`script-path=${ownUrl}, timeout=10`, 'test.lpx')).toEqual([]);
+
+    // Strictly reject third-party raw.githubusercontent.com, prefix-spoofing, traversal, non-HTTPS, and embedded URLs
+    const forbiddenCases = [
+      'https://raw.githubusercontent.com/otheruser/otherrepo/main/bilibili.js',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin-evil/main/bilibili.js',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/../../other/repo/a.js',
+      'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/%2e%2e/other/a.js',
+      'http://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili.json.js',
+      'https://evil.example/https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/loon-bilibili-mvp/dist/bilibili.json.js',
+      'https://raw.githubusercontent.com.evil.example/kkanzhe/loon-bilibili-plugin/dist/bilibili.json.js',
+      'https://gist.githubusercontent.com/kkanzhe/deadbeef0123456789/raw/bilibili.json.js',
+      'https://gist.github.com/kkanzhe/deadbeef0123456789',
+      'https://cdn.jsdelivr.net/gh/kkanzhe/loon-bilibili-plugin/dist/bilibili.json.js',
+      'https://bsbsb.top/api/skipSegments',
+      'https://app.bilibili.com/x/v2/account/myinfo',
+    ];
+
+    for (const badUrl of forbiddenCases) {
+      const errs = findForbiddenReferencesInContent(`script-path=${badUrl}, timeout=10`, 'test.lpx');
+      expect(errs.length, `Expected forbidden error for ${badUrl}`).toBeGreaterThan(0);
+    }
+
+    // Verify validatePluginContent itself rejects a plugin referencing a third-party raw URL or Gist URL
+    const validLpx = readFileSync(path.join(ROOT_DIR, 'dist/bilibili-purify.lpx'), 'utf8');
+    const withThirdPartyRaw = validLpx.replace(
+      `${EXPECTED_PUBLIC_BASE_URL}/bilibili.json.js`,
+      'https://raw.githubusercontent.com/someone/else/main/bilibili.json.js'
+    );
+    const thirdPartyErrs = await validatePluginContent(withThirdPartyRaw, 'dist/bilibili-purify.lpx', {
+      checkLocalPaths: false,
+    });
+    expect(thirdPartyErrs.some((e: string) => e.includes('external GitHub raw script URL'))).toBe(true);
+
+    const withGistUrl = validLpx.replace(
+      `${EXPECTED_PUBLIC_BASE_URL}/bilibili.json.js`,
+      'https://gist.githubusercontent.com/kkanzhe/deadbeef/raw/bilibili.json.js'
+    );
+    const gistErrs = await validatePluginContent(withGistUrl, 'dist/bilibili-purify.lpx', {
+      checkLocalPaths: false,
+    });
+    expect(gistErrs.some((e: string) => e.includes('GitHub Gist URL'))).toBe(true);
   });
 });

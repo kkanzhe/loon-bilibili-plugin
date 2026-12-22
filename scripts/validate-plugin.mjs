@@ -47,12 +47,66 @@ const VALID_PROTOCOLS = new Set(['HTTP', 'HTTPS', 'TCP', 'QUIC', 'STUN', 'UDP'])
 const IPV4_CIDR_REGEX =
   /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\/(?:3[0-2]|[12]?\d)$/;
 
+const ALLOWED_OWN_RAW_PREFIX = 'https://raw.githubusercontent.com/kkanzhe/loon-bilibili-plugin/';
+
 const FORBIDDEN_PATTERNS = [
   { label: 'deleted bsbsb.top domain', regex: /bsbsb\.top/i },
-  { label: 'external GitHub raw script URL', regex: /raw\.githubusercontent\.com/i },
   { label: 'external jsDelivr URL', regex: /cdn\.jsdelivr\.net/i },
+  { label: 'GitHub Gist URL', regex: /gist\.github(?:usercontent)?\.com/i },
   { label: 'unrequested account/myinfo tampering', regex: /account\/myinfo/i },
 ];
+
+export function isAllowedOwnGithubRawUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.toLowerCase().startsWith(ALLOWED_OWN_RAW_PREFIX.toLowerCase())) {
+    return false;
+  }
+  const rest = trimmed.slice(ALLOWED_OWN_RAW_PREFIX.length);
+  if (!rest || /[\s@#?\\]/.test(rest)) return false;
+  if (/(?:^|\/)\.\.(?:\/|$)|%2e%2e/i.test(rest)) return false;
+  return true;
+}
+
+export function findForbiddenReferencesInContent(content, relPath) {
+  const errors = [];
+  for (const rule of FORBIDDEN_PATTERNS) {
+    if (rule.regex.test(content)) {
+      errors.push(`${relPath}: contains forbidden ${rule.label}`);
+    }
+  }
+
+  // Strictly forbid every raw.githubusercontent.com occurrence EXCEPT this repository's own HTTPS path.
+  const rawHostRegex = /raw\.githubusercontent\.com/gi;
+  let match;
+  while ((match = rawHostRegex.exec(content)) !== null) {
+    const hostStart = match.index;
+    const prefixStart = hostStart - 8;
+    const hasHttpsScheme =
+      prefixStart >= 0 && content.slice(prefixStart, hostStart).toLowerCase() === 'https://';
+    const charBeforeScheme = prefixStart > 0 ? content[prefixStart - 1] : '';
+    const hasCleanSchemeBoundary = !charBeforeScheme || !/[a-z0-9+.\-/]/i.test(charBeforeScheme);
+
+    if (!hasHttpsScheme || !hasCleanSchemeBoundary) {
+      errors.push(`${relPath}: contains forbidden external GitHub raw script URL`);
+      break;
+    }
+
+    let end = hostStart + match[0].length;
+    while (end < content.length && !/[\s"'`,)\]>};]/.test(content[end])) {
+      end += 1;
+    }
+    const candidateUrl = content.slice(prefixStart, end);
+    if (!isAllowedOwnGithubRawUrl(candidateUrl)) {
+      errors.push(
+        `${relPath}: contains forbidden external GitHub raw script URL '${candidateUrl}'`
+      );
+      break;
+    }
+  }
+
+  return errors;
+}
 
 const IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
@@ -763,6 +817,8 @@ export async function validatePluginContent(content, filePath, options = {}) {
     }
   }
 
+  errors.push(...findForbiddenReferencesInContent(content, relPath));
+
   return errors;
 }
 
@@ -787,11 +843,7 @@ async function scanForbiddenReferences() {
     const files = await collectFiles(dir);
     for (const file of files) {
       const content = await readFile(file, 'utf8');
-      for (const rule of FORBIDDEN_PATTERNS) {
-        if (rule.regex.test(content)) {
-          errors.push(`${path.relative(ROOT_DIR, file)}: contains forbidden ${rule.label}`);
-        }
-      }
+      errors.push(...findForbiddenReferencesInContent(content, path.relative(ROOT_DIR, file)));
     }
   }
   return errors;
